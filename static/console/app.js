@@ -26,10 +26,10 @@ const drafts = new Map();  // Page memory only, never persisted on a borrowed de
 const listActivity = new Map();
 const previewSegmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, {granularity:"grapheme"}) : null;
 let listActivityFrame = null;
-function clipPreview(text) {
+function clipPreview(text, max = 140) {
   let result = "", count = 0;
   for (const part of previewSegmenter ? previewSegmenter.segment(text) : text) {
-    if (count++ === 140) return result + "…";
+    if (count++ === max) return result + "…";
     result += part.segment ?? part;
   }
   return result;
@@ -1664,7 +1664,7 @@ function handleMessageAction(act, cardId) {
     // (wire 契約與 iOS composeWithQuote 一致,模型拿到的形狀不變)。
     const d = draftFor(state.current);
     const clean = typeof stripPasteWrap === "function" ? stripPasteWrap(text) : text;
-    d.quote = clean.trim().slice(0, 600);
+    d.quote = clipPreview(clean.trim(), 600);   // grapheme 安全 + 省略號(棘輪 js-naked-truncation)
     showDraft(state.current);
     $("input").focus();
     return;

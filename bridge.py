@@ -14383,8 +14383,10 @@ async def _relay_loop() -> None:
                 _log_event("relay_token_stale", action="reclaim")
                 try:
                     os.remove(_relay_grant_path())
-                except OSError:
-                    pass
+                except FileNotFoundError:
+                    pass   # 已經不在 = 目的已達(本來就是要它消失)
+                except OSError as exc:
+                    _log_exc("relay_grant_remove", exc, expected=True)
                 continue
             if any(h in low for h in _RELAY_UNENTITLED_HINTS):
                 raise _RelayUnentitled()
@@ -38355,7 +38357,8 @@ async def _hermes_validate_key(key: str) -> bool:
         try:
             with _u.urlopen(req, timeout=12) as r:
                 return 200 <= r.status < 300
-        except Exception:
+        except Exception as exc:
+            _log_exc("hermes_key_probe", exc, expected=True)
             return False
     return await asyncio.to_thread(_probe)
 
