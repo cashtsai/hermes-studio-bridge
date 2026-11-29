@@ -15134,6 +15134,15 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
             except (WebSocketDisconnect, RuntimeError):
                 return
 
+    # hello 先於 screencast task:第一幀永遠不會跑在 hello 前面。
+    try:
+        await send_json({"type": "hello",
+                         "target": {"id": page["id"], "title": page["title"],
+                                    "url": page["url"]},
+                         "takeover": browser_liveview.takeover_active(target_id)})
+    except Exception:  # noqa: BLE001 — client 掛在握手後第一包,直接收攤
+        await cdp.close()
+        return
     cast = asyncio.create_task(browser_liveview.run_screencast(
         cdp, send_json,
         quality=_qint("quality", 60, 10, 90),
@@ -15142,10 +15151,6 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
         every_nth=_qint("every_nth", 1, 1, 10)))
     reader = asyncio.create_task(client_reader())
     try:
-        await send_json({"type": "hello",
-                         "target": {"id": page["id"], "title": page["title"],
-                                    "url": page["url"]},
-                         "takeover": browser_liveview.takeover_active(target_id)})
         done, pending = await asyncio.wait({cast, reader},
                                            return_when=asyncio.FIRST_COMPLETED)
         for t in pending:

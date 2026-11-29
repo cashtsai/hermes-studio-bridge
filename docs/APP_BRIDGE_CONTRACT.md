@@ -2756,6 +2756,121 @@ session(首訊 = 交接 prompt)→ rebind(舊綁定標 `detached`,不是 `dead`
 provider 會讓他以為還在 CC 上,然後困惑為什麼風格變了 —— 那正是這個 repo
 最忌諱的那種病。
 
+## 20. Agent 瀏覽器即時檢視(`/app/v2/browser/*`,2026-11-29)
+
+> **狀態:候選(candidate)** —— bridge 端已落地,app 消費面未接;
+> 形狀若因 app 首刀實測要改,改這裡並同步 `tests/test_browser_liveview.py`。
+
+> 動機:agent(Hermes)會開 Chrome 查資料、操作網頁,使用者在 Pocket 裡
+> 只看得到文字轉述。這一節讓使用者**即時看到 agent 的瀏覽器畫面**,並能
+> 出手操作(接管)。機主拍板的正式產品功能(方案 A:agent Chrome live
+> view,CDP screencast)。
+
+### 20.1 架構與邊界
+
+- Hermes 以 CDP 駕駛 agent 的 Chrome(`hermes_cli/browser_connect.py`:
+  `--remote-debugging-port`,預設 `9222`,profile 在 hermes home 的
+  `chrome-debug/`;`config.yaml` 的 `browser.cdp_url` 可覆寫)。bridge
+  **不碰 Hermes 內核**,從同一個 debug 端口旁聽同一顆 Chrome。
+- CDP base 解析優先序(與 Hermes 找 Chrome 的邏輯一致,才保證看到同一顆):
+  `POCKET_BROWSER_CDP_URL`(env)→ hermes `config.yaml` 的
+  `browser.cdp_url` → 預設雙棧探測 `http://127.0.0.1:9222` /
+  `http://[::1]:9222`。
+- 殺掉開關:`POCKET_BROWSER_LIVEVIEW_ENABLED=0` → 三端點一律
+  403 `BROWSER_LIVEVIEW_DISABLED`(WS 1008)。
+- **權限:三端點全部 owner 面**(`_check_auth` / WS 用
+  `_ws_token_authorized`)。console 借用面(`console-remote`)的路徑
+  白名單不含 `/app/v2/browser/*`,WS 端明確拒 `console-remote` scope;
+  guest link 是獨立 HMAC 面,進不了這三條。
+- Capability 探測:`GET /capabilities` 的 `features` 含
+  `browser_liveview`,另有 `browser` 區塊:
+  `{"enabled", "stream": "ws-jpeg", "input": ["tap","scroll","type"],
+  "takeover": "advisory", "takeover_window_s": 30}`。
+  **app 讀 capability,不要猜端點在不在**(Provider 對齊機制的客戶端原則)。
+- **為什麼不進 `_V2_SESSION_OPS` 守門表**:那張表的格子是
+  (op × provider session),瀏覽器是 **host 層資源**(一台機器一顆
+  agent Chrome,由 Hermes 駕駛),不掛在任何一條 provider session 底下 ——
+  硬塞進表會逼七家 provider 各寫一條假缺格理由。對齊機制照走的部分是
+  capability 宣告(上一條)與本節契約;哪天「每條 session 自己的瀏覽器」
+  成立時,再把 op 進表、進守門。
+
+### 20.2 列可檢視分頁
+
+```
+GET /app/v2/browser/sessions
+→ 200 {"status": "ok",
+       "cdp": {"base": "http://127.0.0.1:9222", "source": "default|config|env"},
+       "sessions": [{"id": "<targetId>", "title": "…", "url": "…",
+                     "takeover": false}]}
+→ 200 {"status": "cdp_unreachable", "detail": "<逐候選的失敗原因>",
+       "cdp": {"source": "…", "candidates": ["…"]}, "sessions": []}
+```
+
+- 沒有分頁 = `status:"ok"` + 空陣列;Chrome 沒開/CDP 不可達 =
+  `status:"cdp_unreachable"` + `detail` —— **兩者長得不一樣,不准靜默**。
+- 只列 `type == "page"`、排除 `devtools://`/`chrome-extension://`;
+  缺 `webSocketDebuggerUrl` 的分頁(已被別的 debugger 獨佔)不列 ——
+  列了就是按下去必死的鈕。
+
+### 20.3 幀流(WebSocket)
+
+```
+WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=1200&every_nth=1
+```
+
+- 認證同 `/app/v1/terminal`:`Authorization: Bearer` 或 `?token=` fallback;
+  不過 = 1008 關閉。
+- 下行信封(JSON text frames):
+  - `{"type":"hello","target":{"id","title","url"},"takeover":bool}` —— 開場一次。
+  - `{"type":"frame","seq":n,"ts":…,"width":…,"height":…,"page_scale":…,
+     "offset_top":…,"data":"<base64 JPEG>"}` —— `seq` 是 bridge 側遞增序號,
+    `ts`/尺寸來自 CDP screencast metadata(CSS 像素)。
+  - `{"type":"error","code":"BROWSER_TARGET_NOT_FOUND|BROWSER_CDP_UNREACHABLE|
+     BROWSER_CDP_CLOSED","message":"…"}` —— 之後連線就關;app 顯示原因,
+    不要無腦重連 `TARGET_NOT_FOUND`(分頁已被 agent 關掉)。
+- 上行:**不收輸入**(輸入走 §20.4 的 POST,單一入口才能統一過 takeover
+  記號與審計);收到的文字只拿來當保活。
+- 收攤保證:app 斷線或 bridge 端任一側結束,bridge **一定關閉 CDP 連線**
+  —— CDP screencast 綁在 debugger session 上,連線一關 Chrome 必停,
+  不存在殭屍訂閱(另外盡力補送 `Page.stopScreencast`)。
+
+### 20.4 輸入(接管)
+
+```
+POST /app/v2/browser/{id}/input
+  {"type":"tap",    "x":…, "y":…}                 → mousePressed+mouseReleased
+  {"type":"scroll", "x":…, "y":…, "dx":…, "dy":…} → mouseWheel
+  {"type":"type",   "text":"…"}                   → Input.insertText(≤4096 字)
+→ 200 {"ok": true, "takeover_until": <epoch 秒>}
+```
+
+- 座標是 **CSS 像素、相對 viewport**,與 §20.3 幀的 `width`/`height` 同
+  座標系 —— app 按畫面比例換算即可。
+- 錯誤面:壞 body → 400 `BROWSER_INPUT_BAD_JSON`/`BROWSER_INPUT_INVALID`;
+  分頁沒了 → 404 `BROWSER_TARGET_NOT_FOUND`;CDP 不可達/中斷 → 503
+  `BROWSER_CDP_UNREACHABLE`;Chrome 拒絕指令 → 502 `BROWSER_CDP_ERROR`。
+- **接管(takeover)語意**:每次輸入在 bridge 留下記號並續期(預設 30 秒,
+  `POCKET_BROWSER_TAKEOVER_WINDOW` 可調)。窗內:
+  - `GET /app/v2/browser/sessions` 的該分頁 `takeover: true`;
+  - 任何**經 bridge** 替 agent 操作瀏覽器的路徑必須先過
+    `browser_liveview.guard_agent_op()` → 409「使用者接管中」。
+- **已知限制(互斥做到哪一層,2026-11-29)**:Hermes 的 browser 工具是
+  Hermes 行程**直連 CDP,不經 bridge**,所以上面那道 409 閘擋不到 Hermes
+  自己的操作 —— 本刀的互斥只到「觀看 + 接管提示」:使用者輸入與 agent
+  操作可能交錯,app 要在接管模式上明示「agent 可能同時在操作」。真正的
+  工具層互斥需要 Hermes 側的配合(gateway plugin/hook 在 browser 工具前
+  查 bridge 的 takeover 旗標),屬 Hermes 線的後續刀;bridge 側的接縫
+  (`guard_agent_op`)已備好。**不准在 bridge 硬湊**(例如去殺 Hermes 的
+  CDP 連線)。
+
+### 20.5 驗收
+
+`tests/test_browser_liveview.py`:mock CDP(本地假 WS server + 假
+`/json/list`)覆蓋 —— 幀轉發與 ack 節流、斷線後 CDP 連線必關(無殭屍)、
+tap/scroll/type 轉譯、未配置/不可達的明確回報、owner 面權限、takeover
+記號生滅。真 Chrome 的端到端(Hermes 開 Chrome → Pocket 看畫面)在
+app 首刀接上後走實機驗收,不在單元層假裝。
+
 ## 附註 A:pocket-id 心跳 `notices` 下行(backup orphan 提醒,2026-11-06)
 
 > 這一節描述的是 **bridge ↔ pocket-id** 的機器間契約(不是 app ↔ bridge),

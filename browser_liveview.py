@@ -88,14 +88,20 @@ def config_cdp_url(config_path: str) -> str:
 
 
 def _normalize_base(url: str) -> str:
+    """cdp_url → `/json/list` 所在的 HTTP root。hermes 允許 ws:// 形式
+    (甚至帶 /devtools/browser/<id> 路徑)—— discovery 端點永遠在 root,
+    所以一律化約成 scheme://netloc。"""
     url = url.strip().rstrip("/")
-    # hermes 允許 ws:// 形式的 cdp_url;/json/list 是 HTTP 面。
     if url.startswith("ws://"):
         url = "http://" + url[len("ws://"):]
     elif url.startswith("wss://"):
         url = "https://" + url[len("wss://"):]
     elif "://" not in url:
         url = "http://" + url
+    from urllib.parse import urlsplit
+    parts = urlsplit(url)
+    if parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}"
     return url
 
 
