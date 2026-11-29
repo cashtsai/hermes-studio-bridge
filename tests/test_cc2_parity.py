@@ -60,7 +60,9 @@ class CC2ParityTest(unittest.TestCase):
 
     def test_last_event_at_exposed_in_rows(self):
         self.s.digest.turn_begin("turn-1")
-        row = self.r.v2_rows()[0]
+        # 不拿 [0]:registry state 檔是行程共用的,全套裡前面的檔(b2 等)會留
+        # 自己的 session 進來,字母序排前面就頂掉本測試那條(2026-11-29)。
+        row = next(r for r in self.r.v2_rows() if r["id"] == "cc2:t1")
         self.assertIsNotNone(row.get("last_event_at"), "原本硬寫 None → 列表排序永遠墊底")
 
     def test_model_persisted_and_restored(self):
