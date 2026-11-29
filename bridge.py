@@ -13,6 +13,7 @@ Run:  uvicorn bridge:app --host 0.0.0.0 --port 8081
 """
 import asyncio
 import base64
+import browser_liveview
 import carddigest
 import cjk_text
 import codecs
@@ -14981,6 +14982,189 @@ async def app_v1_terminal(websocket: WebSocket):
         except Exception as _exc:  # noqa: BLE001
             _log_exc("app_v1_terminal#3", _exc, expected=True)
             pass
+
+
+# ── Agent 瀏覽器即時檢視(browser liveview,2026-11-29)─────────────────────
+# 契約:docs/APP_BRIDGE_CONTRACT.md §20(候選)。Hermes 以 CDP 駕駛 agent 的
+# Chrome(hermes_cli/browser_connect.py,預設 9222);bridge 從同一個 debug
+# 端口旁聽,不碰 Hermes 內核。純邏輯在 browser_liveview.py,這裡只接線。
+#
+# 權限:三條都是 owner 面 ——
+#   - HTTP 兩條走 _check_auth;console-remote 的路徑白名單(_console_remote
+#     _allowed,default deny)本來就不含 /app/v2/browser/*,借用面自動進不來;
+#     guest link 是獨立 HMAC 面,過不了 _check_auth。
+#   - WS 用 _ws_token_authorized(同 terminal:明確拒 console-remote scope)。
+
+def _browser_liveview_enabled() -> bool:
+    """Default ON。POCKET_BROWSER_LIVEVIEW_ENABLED=0/false/no/off/'' → 403。"""
+    return os.environ.get("POCKET_BROWSER_LIVEVIEW_ENABLED", "1").strip().lower() \
+        not in ("0", "false", "no", "off", "")
+
+
+def _browser_liveview_capabilities() -> dict:
+    """/capabilities 的宣告塊 —— app 讀 capability 不讀硬編碼(Provider 對齊
+    機制的客戶端原則)。takeover=advisory:互斥只做到 bridge 這層的記號+
+    guard_agent_op 接縫,Hermes 工具不經 bridge,擋不到(契約 §20 已知限制)。"""
+    return {
+        "enabled": _browser_liveview_enabled(),
+        "stream": "ws-jpeg",
+        "input": list(browser_liveview.INPUT_TYPES),
+        "takeover": "advisory",
+        "takeover_window_s": browser_liveview.TAKEOVER_WINDOW_S,
+    }
+
+
+@app.get("/app/v2/browser/sessions")
+async def v2_browser_sessions(request: Request):
+    """目前 agent Chrome 的可檢視分頁。沒有分頁=空陣列;Chrome 沒開/CDP
+    不可達=**明確的 status + detail**,不准看起來跟「沒分頁」一樣。"""
+    _check_auth(request)
+    if not _browser_liveview_enabled():
+        raise http_err(403, "BROWSER_LIVEVIEW_DISABLED", "瀏覽器即時檢視已停用")
+    try:
+        base, source, pages = await browser_liveview.fetch_pages(home_root=HOME_ROOT)
+    except browser_liveview.CDPUnreachable as e:
+        return {"status": "cdp_unreachable", "detail": str(e),
+                "cdp": {"source": e.source, "candidates": e.candidates},
+                "sessions": []}
+    return {"status": "ok",
+            "cdp": {"base": base, "source": source},
+            "sessions": [{"id": p["id"], "title": p["title"], "url": p["url"],
+                          "takeover": browser_liveview.takeover_active(p["id"])}
+                         for p in pages]}
+
+
+@app.post("/app/v2/browser/{target_id}/input")
+async def v2_browser_input(target_id: str, request: Request):
+    """使用者對 liveview 畫面的輸入(tap/scroll/type → CDP Input)。
+    每次輸入都續期 takeover 記號 —— 經 bridge 的 agent 瀏覽器操作在窗內
+    會被 guard_agent_op 以 409 擋下(目前 Hermes 工具不經 bridge,見契約 §20)。"""
+    _check_auth(request)
+    if not _browser_liveview_enabled():
+        raise http_err(403, "BROWSER_LIVEVIEW_DISABLED", "瀏覽器即時檢視已停用")
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        raise http_err(400, "BROWSER_INPUT_BAD_JSON", "body 不是合法 JSON")
+    try:
+        commands = browser_liveview.input_commands(body if isinstance(body, dict) else {})
+    except ValueError as e:
+        raise http_err(400, "BROWSER_INPUT_INVALID", str(e))
+    try:
+        page = await browser_liveview.find_page(target_id, home_root=HOME_ROOT)
+    except browser_liveview.CDPUnreachable as e:
+        raise http_err(503, "BROWSER_CDP_UNREACHABLE",
+                       "agent Chrome 的 CDP 不可達", str(e))
+    if page is None:
+        raise http_err(404, "BROWSER_TARGET_NOT_FOUND",
+                       f"找不到分頁 {target_id}(可能已被 agent 關掉)")
+    takeover_until = browser_liveview.takeover_mark(target_id)
+    try:
+        async with browser_liveview.CDPPage(page["ws_url"]) as cdp:
+            for method, params in commands:
+                await cdp.call(method, params, timeout=10)
+    except browser_liveview.CDPUnreachable as e:
+        raise http_err(503, "BROWSER_CDP_UNREACHABLE", "CDP 連線中斷", str(e))
+    except browser_liveview.CDPError as e:
+        raise http_err(502, "BROWSER_CDP_ERROR", "Chrome 拒絕了輸入指令", str(e))
+    _log_event("browser_input", target=_short_hash(target_id),
+               kind=str(body.get("type"))[:16])  # 不記座標/文字內容
+    return {"ok": True, "takeover_until": takeover_until}
+
+
+@app.websocket("/app/v2/browser/{target_id}/stream")
+async def v2_browser_stream(websocket: WebSocket, target_id: str):
+    """screencast 幀流:JSON 信封 {type:"frame", seq, ts, width, height, data}
+    (data=base64 JPEG)。斷線收攤的保證:finally 一定 close CDP 連線 ——
+    screencast 綁在 debugger session 上,連線一關 Chrome 必停,無殭屍訂閱。"""
+    if not _browser_liveview_enabled():
+        _log_event("browser_stream_rejected", reason="disabled")
+        await websocket.close(code=1008)
+        return
+    token = _ws_bearer_token(websocket)
+    if not _ws_token_authorized(token):
+        _log_event("browser_stream_rejected", reason="auth")
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+
+    async def send_json(obj: dict) -> None:
+        await websocket.send_text(json.dumps(obj))
+
+    try:
+        page = await browser_liveview.find_page(target_id, home_root=HOME_ROOT)
+    except browser_liveview.CDPUnreachable as e:
+        await send_json({"type": "error", "code": "BROWSER_CDP_UNREACHABLE",
+                         "message": str(e)})
+        await websocket.close()
+        return
+    if page is None:
+        await send_json({"type": "error", "code": "BROWSER_TARGET_NOT_FOUND",
+                         "message": f"找不到分頁 {target_id}(可能已被 agent 關掉)"})
+        await websocket.close()
+        return
+
+    qp = websocket.query_params
+
+    def _qint(name: str, dflt: int, lo: int, hi: int) -> int:
+        try:
+            v = int(qp.get(name) or dflt)
+        except (TypeError, ValueError):
+            v = dflt
+        return max(lo, min(v, hi))
+
+    cdp = browser_liveview.CDPPage(page["ws_url"])
+    try:
+        await cdp.open()
+    except browser_liveview.CDPUnreachable as e:
+        await send_json({"type": "error", "code": "BROWSER_CDP_UNREACHABLE",
+                         "message": str(e)})
+        await websocket.close()
+        return
+    _log_event("browser_stream_open", target=_short_hash(target_id),
+               device=_short_hash(token))
+    started_at = time.time()
+
+    async def client_reader():
+        # app→bridge 只拿來偵測斷線/保活;輸入一律走 POST /input(單一入口,
+        # takeover 記號與審計才不會有旁路)。
+        while True:
+            try:
+                await websocket.receive_text()
+            except (WebSocketDisconnect, RuntimeError):
+                return
+
+    cast = asyncio.create_task(browser_liveview.run_screencast(
+        cdp, send_json,
+        quality=_qint("quality", 60, 10, 90),
+        max_width=_qint("max_width", 1200, 320, 2560),
+        max_height=_qint("max_height", 1200, 320, 2560),
+        every_nth=_qint("every_nth", 1, 1, 10)))
+    reader = asyncio.create_task(client_reader())
+    try:
+        await send_json({"type": "hello",
+                         "target": {"id": page["id"], "title": page["title"],
+                                    "url": page["url"]},
+                         "takeover": browser_liveview.takeover_active(target_id)})
+        done, pending = await asyncio.wait({cast, reader},
+                                           return_when=asyncio.FIRST_COMPLETED)
+        for t in pending:
+            t.cancel()
+        for t in pending:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await t
+    finally:
+        await cdp.close()  # ← 殭屍訂閱的硬保證:detach 即停 screencast
+        _log_event("browser_stream_close", target=_short_hash(target_id),
+                   duration_s=round(time.time() - started_at, 3))
+    # screencast 那端先結束(CDP 死了/startScreencast 被拒)→ 告訴 client 為什麼
+    if cast.done() and not cast.cancelled() and \
+            websocket.client_state == WebSocketState.CONNECTED:
+        with contextlib.suppress(Exception):
+            exc = cast.exception()
+            await send_json({"type": "error", "code": "BROWSER_CDP_CLOSED",
+                             "message": str(exc) if exc else "CDP 連線結束"})
+            await websocket.close()
 
 
 @app.post("/clientlog")
@@ -33457,12 +33641,14 @@ async def capabilities(request: Request):
                          "push_register", "dashboard", "openclaw_config",
                          "subscription_entitlement"] +
                         (["terminal"] if POCKET_TERMINAL_ENABLED else []) +
+                        (["browser_liveview"] if _browser_liveview_enabled() else []) +
                         (["openclaw_provider"] if OPENCLAW.configured() else []) +
                         (["gemini_provider"] if GEMINI.configured() else []) +
                         (["grok_provider"] if GROK.configured() else []) +
                         (["calendar_proposals"]
                          if _calendar_proposals_enabled() else []),
             "terminal": _terminal_capabilities(),
+            "browser": _browser_liveview_capabilities(),
             "endpoints": ["/app/v1/sessions", "/app/v1/messages", "/reports",
                           "/app/v1/uploads",
                           "/app/v1/reactions", "/app/v1/pins",
@@ -33485,6 +33671,9 @@ async def capabilities(request: Request):
                           "/app/v2/hermes/media-capabilities",
                           "/app/v2/hermes/media-settings",
                           "/app/v2/sessions/{id}/approve", "/app/v1/terminal",
+                          "/app/v2/browser/sessions",
+                          "/app/v2/browser/{id}/stream",
+                          "/app/v2/browser/{id}/input",
                           "/app/v2/taskboard",
                           "/app/v1/usage", "/app/v1/dashboard",
                           "/app/v1/openclaw/config",
