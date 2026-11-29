@@ -11,6 +11,7 @@ import os
 import plistlib
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -59,7 +60,11 @@ class PlistDiscoveryTests(unittest.TestCase):
             os.environ["POCKET_BRIDGE_PLIST"] = path
             try:
                 self.assertEqual(smoke.bridge_plist_path(), path)
-                self.assertEqual(smoke.read_token(), "t")
+                # read_token 偏好 env;_isolation 現在恆給測試行程一把
+                # BRIDGE_TOKEN(2026-11-29),驗「讀 plist」要先清掉 env。
+                with mock.patch.dict(os.environ):
+                    os.environ.pop("BRIDGE_TOKEN", None)
+                    self.assertEqual(smoke.read_token(), "t")
             finally:
                 if old is None:
                     os.environ.pop("POCKET_BRIDGE_PLIST", None)

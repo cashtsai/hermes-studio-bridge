@@ -69,14 +69,21 @@ class _FakeClient:
 
 
 def _patch_httpx():
+    """換掉 httpx.AsyncClient 並回傳還原函式 —— **模組層**的替換不還原的話,
+    同行程後面所有用 ASGITransport 打 bridge 的測試檔全滅
+    (2026-11-29 全套裡 test_cx_send_queue 三條就是這樣紅的)。"""
     import httpx
+    orig = httpx.AsyncClient
     httpx.AsyncClient = _FakeClient
+    def _restore():
+        httpx.AsyncClient = orig
+    return _restore
 
 
 class ClaudeOAuthLoginTest(unittest.TestCase):
     def setUp(self):
         bridge._CC_LOGIN.clear()
-        _patch_httpx()
+        self.addCleanup(_patch_httpx())   # 還原函式掛 cleanup,測後必還
         _FakeClient.resp = _FakeResp(
             200, {"access_token": "sk-ant-oat01-REALtokenABCDEF"})
         _FakeClient.captured = {}
