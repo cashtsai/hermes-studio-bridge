@@ -5,7 +5,7 @@
 set -u
 PLIST=~/Library/LaunchAgents/ai.studio.hermes-bridge.plist
 LABEL=gui/502/ai.studio.hermes-bridge
-BACKUP=$(mktemp /tmp/hermes-bridge-plist-backup.XXXXXX.plist)
+BACKUP=$(mktemp /tmp/hermes-bridge-plist-backup.XXXXXX)   # macOS mktemp:X 必須在結尾
 
 cp "$PLIST" "$BACKUP" || { echo "❌ 備份 plist 失敗,中止(什麼都沒動)"; exit 1; }
 
@@ -28,6 +28,7 @@ verify() {  # 驗「狀態」:launchctl 看得到 + /health 真的 200
 }
 
 launchctl bootout "$LABEL" 2>/dev/null
+sleep 4   # bootout 是異步的:不等它收乾淨,bootstrap 會吃 I/O error(11-21 connect 正名教訓)
 launchctl bootstrap gui/502 "$PLIST"
 if verify; then
   rm -f /tmp/hermes-bridge-watchdog.fails "$BACKUP"
@@ -38,6 +39,7 @@ fi
 echo "⚠️ 新 plist 啟不來,回滾原 plist 重新 bootstrap…"
 cp "$BACKUP" "$PLIST"
 launchctl bootout "$LABEL" 2>/dev/null
+sleep 4
 launchctl bootstrap gui/502 "$PLIST"
 if verify; then
   rm -f /tmp/hermes-bridge-watchdog.fails
