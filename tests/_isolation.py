@@ -115,6 +115,12 @@ _ENV_TMP_DEFAULTS = {
     # 兩支都是 import 時綁死的 ~/.pocket 檔,各自的測試檔原本靠「自己先設 env
     # + 模組層 assert」當安全閂 —— 全套裡 bridge/tg_outbound 幾乎一定被別檔
     # 先 import,閂就炸成 collection error。導進表裡,閂留著但不再誤炸。
+    # BRIDGE_TOKEN(2026-11-29 補):bridge import 時綁死;沒設的話「誰先
+    # import 誰拿到 CHANGE-ME」,後面測試檔的 setdefault 全部太晚,帶
+    # test-unit-token 的請求一律 401(cx_send_queue 先跑時 guest_links 就是
+    # 這樣紅的)。統一給測試行程一把已知的 token;要測「沒配 token」情境的
+    # 檔自己 patch bridge.BRIDGE_TOKEN。
+    "BRIDGE_TOKEN":                "test-unit-token",
     "POCKET_HOSTS_PUSH_STATE":     os.path.join(_TMP, "last-pushed-hosts.json"),
     "POCKET_TG_SYNC_FILE":         os.path.join(_TMP, "telegram-sync.json"),
     # 本機 Ollama lane:測試一律**關掉**。不關的話每個走到 text_gen 的測試

@@ -30,6 +30,23 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bridge  # noqa: E402
 
+# ── import 順序免疫(2026-11-29)──────────────────────────────────────
+# POCKET_ID_URL 是 bridge **import 時綁死**的模組常數;全套跑時 bridge 幾乎
+# 一定被別檔先 import(當時沒這把 env),上面那行 os.environ 就太晚了 ——
+# enroll 一律 503「沒有設定 pocket-id」。對齊常數、收工還原,不毒後面
+# 依賴「未配置→404」行為的檔。
+_SAVED_ID_URL = None
+
+
+def setUpModule():
+    global _SAVED_ID_URL
+    _SAVED_ID_URL = bridge.POCKET_ID_URL
+    bridge.POCKET_ID_URL = os.environ["POCKET_ID_URL"]
+
+
+def tearDownModule():
+    bridge.POCKET_ID_URL = _SAVED_ID_URL
+
 
 class RelayEnrollHandoverTest(unittest.TestCase):
     def setUp(self):

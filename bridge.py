@@ -9640,7 +9640,11 @@ def _codex_is_child_thread(thread: dict) -> bool:
     source_label = _codex_source_label(source).lower()
     thread_source = str(thread.get("threadSource") or
                         thread.get("thread_source") or "").lower()
-    cwd = os.path.realpath(str(thread.get("cwd") or ""))
+    # 沒有 cwd 就是沒有 —— realpath("") 會回「行程當前目錄」,等於用 bridge
+    # 自己站的位置替 thread 補 cwd:行程若在 /private/tmp 底下(測試、或未來
+    # 換個啟動方式),所有 cwd 缺漏的對話會被整批誤判成子執行緒而消失。
+    _cwd_raw = str(thread.get("cwd") or "")
+    cwd = os.path.realpath(_cwd_raw) if _cwd_raw else ""
     if "guardian" in source_text or "subagent" in source_text:
         return True
     if source_label in {"subagent", "guardian"} or thread_source == "subagent":
@@ -9648,7 +9652,7 @@ def _codex_is_child_thread(thread: dict) -> bool:
     # The translation test burst was launched from /private/tmp. Keep this
     # rule narrow so normal exec-backed maintenance under /Users/you stays
     # visible in the main list.
-    return cwd == "/private/tmp" or cwd.startswith("/private/tmp/")
+    return bool(cwd) and (cwd == "/private/tmp" or cwd.startswith("/private/tmp/"))
 
 
 async def _codex_v2_visible_threads(wanted: int = 20) -> list[dict]:
