@@ -363,7 +363,9 @@ def make_input_accepted_card(source: str, client_id: str | None, text: str,
     """
     source_key = _safe_source(source)
     cid_raw = str(client_id or "").strip()
-    visible = str(text or typed_text or "").strip()
+    # visible 回退到 typed_text 時要剝附件註記:純發照片(text 空)的場合,
+    # 否則「[附件已存到本機…]」整串變成使用者泡泡文字(2026-11-29 機主回報)。
+    visible = _strip_attachment_note(text or typed_text or "")
     typed = str(typed_text or text or "").strip()
     stamp = ts if ts is not None else time.time()
     key = cid_raw or f"{visible}\0{typed}\0{stamp:.6f}"
@@ -625,6 +627,18 @@ def _strip_image_caveat(text: str) -> str:
     return _IMG_CAVEAT_RE.sub("", text).strip()
 
 
+# bridge 夾給 CLI 的附件註記(「[附件已存到本機…]」,含單行帶路徑與多行列路徑
+# 兩種形)——同樣是給模型的導航,不是給人看的。機主 2026-11-29 回報:純發照片
+# (無說明文字)時 accepted 卡的 visible 回退到 typed_text,整串註記變成第二顆
+# 泡泡。display 一律剝;typed_text 保留原文,去重匹配不受影響。
+_ATT_NOTE_RE = re.compile(
+    r"\s*\[附件已存到本機[^\]]*\]\n?(?:[ \t]*/\S+\n?)*")
+
+
+def _strip_attachment_note(text: str) -> str:
+    return _ATT_NOTE_RE.sub("", str(text or "")).strip()
+
+
 class CCNativeAncestry:
     """Bounded links through non-rendered transcript metadata, never user turns."""
     def __init__(self, limit: int = 4096):
@@ -675,7 +689,8 @@ def cc_event_to_cards(d: dict, uid: str, turn_id: str = "",
             if any(tag in head for tag in PLUMBING_TAGS):
                 return []
             content = _strip_image_caveat(content)
-            if not content:            # 整則只有座標說明 → 不出卡
+            content = _strip_attachment_note(content)
+            if not content:            # 整則只有座標/附件註記 → 不出卡
                 return []
             cards.append(make_card(cid(0), turn_id, "user", "text",
                                    {"text": content, "fallback_text": content}, ts))
@@ -773,6 +788,8 @@ def cc_status_label(busy: bool, prompt, last_tool: str = "",
                     saw_output: bool = False) -> str:
     """契約 §1 session.status 的人話 label —— UI 原樣顯示，不再自己猜。"""
     if prompt:
+        if isinstance(prompt, dict) and prompt.get("semantic") == "notice":
+            return "等待操作"
         return "等待核准"
     if not busy:
         return "待命"
