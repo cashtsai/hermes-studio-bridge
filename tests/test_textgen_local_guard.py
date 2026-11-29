@@ -2,7 +2,9 @@
 ① harness.model.ollama_text 預設關思考(think=False),不支援的模型 400 自動退;
 ② text_gen 本機 lane 連續逾時 3 次就冷卻,堵住「棄單佔滿 slot → 永遠逾時」迴圈。
 """
+import _isolation  # noqa: F401  (本倉規約:每個測試檔的第一個 import)
 import asyncio
+import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -80,6 +82,10 @@ class OllamaThinkTests(unittest.TestCase):
 
 class LocalTimeoutStreakTests(unittest.TestCase):
     def setUp(self):
+        # _isolation 把 POCKET_TEXTGEN_LOCAL 關成 0(測試不准真打 Ollama);
+        # 本類測的就是本機 lane 本身,照規約「自己打開 + mock ollama_text」。
+        env = patch.dict(os.environ, {"POCKET_TEXTGEN_LOCAL": "1"})
+        env.start(); self.addCleanup(env.stop)
         text_gen.reset_local_cooldown()
         self.addCleanup(text_gen.reset_local_cooldown)
 
