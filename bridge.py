@@ -26733,7 +26733,10 @@ def _provider_caps_payload() -> dict:
 # 連結自動生新鑰)。密鑰獨立檔案,不用 BRIDGE_TOKEN(那把是全功率 API
 # 鑰,guest 面一旦出事不能陪葬)。
 
-_GUEST_SECRET_PATH = Path(os.path.expanduser("~/.pocket/guest-link-secret"))
+# env 把手 POCKET_GUEST_SECRET_FILE:跟 openclaw/gemini/textgen 同一課 ——
+# import 時綁死的 production 路徑要有把手,_isolation 才導得開(詳 tests/_isolation.py)。
+_GUEST_SECRET_PATH = Path(os.path.expanduser(
+    os.environ.get("POCKET_GUEST_SECRET_FILE", "~/.pocket/guest-link-secret")))
 
 
 def _guest_secret() -> bytes:

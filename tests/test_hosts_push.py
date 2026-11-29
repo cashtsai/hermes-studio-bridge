@@ -41,8 +41,10 @@ def _read_state():
         return json.load(f)
 
 
-# 模組常數在 import 時就綁了 env,確認真的指到暫存檔(不要污染機主的 ~/.pocket)。
-assert bridge._HOSTS_PUSH_STATE == STATE, bridge._HOSTS_PUSH_STATE
+# import 順序免疫(2026-11-29):全套裡 bridge 幾乎一定被別檔先 import,
+# 常數早綁好(_isolation 的 tmp)—— 直接對齊本檔專屬 tmp;閂只守「非 production」。
+bridge._HOSTS_PUSH_STATE = STATE
+assert ".pocket" not in STATE, STATE
 
 
 class SilentPayloadTest(unittest.TestCase):

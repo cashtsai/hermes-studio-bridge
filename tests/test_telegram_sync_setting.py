@@ -30,8 +30,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import tg_outbound  # noqa: E402
 
 SYNC = os.environ["POCKET_TG_SYNC_FILE"]
-# 模組常數在 import 時綁 env —— 確認指到暫存檔,不要污染機主的 ~/.pocket。
-assert tg_outbound._SYNC_FILE == SYNC, tg_outbound._SYNC_FILE
+# import 順序免疫(2026-11-29):同 test_hosts_push —— 常數對齊本檔 tmp,
+# 閂只守「非 production」。
+tg_outbound._SYNC_FILE = SYNC
+assert ".pocket" not in SYNC, SYNC
 
 
 class ModePrecedenceTest(unittest.TestCase):
