@@ -43,6 +43,22 @@ STATEDB_FIXTURE = os.path.join(_TMP, "hermes-state.db")
 NOW = time.time()
 
 
+class _FreshNow(unittest.IsolatedAsyncioTestCase):
+    """每個測試重抓 NOW。
+
+    fixture 用「NOW ± 秒」佈局,受測碼卻拿**真正的現在**比對門檻
+    (待核准超過 10 分鐘 = 卡住、claim_expires 過了 = 心跳斷)。NOW 原本在
+    import 時抓一次 —— 單檔 7 秒跑完沒事,全套跑到這裡已經過了十幾分鐘,
+    於是「2 分鐘前的待核准」被算成逾時、「還有 5 分鐘到期的認領」被算成
+    心跳斷,整批欄位判定錯位(2026-11-30 全套紅、單檔綠的原因)。
+    """
+
+    def setUp(self):
+        global NOW
+        NOW = time.time()
+        super().setUp()
+
+
 def _init_statedb(rows=()):
     """hermes state.db 的 async_delegations fixture(修 ①:委派持久兜底)。
     只建看板 SELECT 會摸到的欄位。每次重建;預設空表=持久層活著但沒委派。"""
@@ -169,7 +185,7 @@ def _col_ids(res, col):
     return [c["id"] for c in res["columns"][col]]
 
 
-class TestEmptySources(unittest.IsolatedAsyncioTestCase):
+class TestEmptySources(_FreshNow):
     async def test_all_empty_sources_alive_columns_empty(self):
         _init_kanban()
         _clear_canon()
@@ -183,7 +199,7 @@ class TestEmptySources(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(res["columns"]), {"queued", "running", "stuck", "done"})
 
 
-class TestKanbanColumns(unittest.IsolatedAsyncioTestCase):
+class TestKanbanColumns(_FreshNow):
     """kanban 四欄判定:queued/未認領、claimed 心跳未過期、逾期/連續失敗、近 24h 完成。"""
 
     async def test_kanban_four_column_mapping(self):
@@ -233,7 +249,7 @@ class TestKanbanColumns(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(card["since_ts"], NOW - 10, delta=2)
 
 
-class TestDelegationColumns(unittest.IsolatedAsyncioTestCase):
+class TestDelegationColumns(_FreshNow):
     async def test_delegation_status_mapping(self):
         _init_kanban()
         _clear_canon()
@@ -282,7 +298,7 @@ class TestDelegationColumns(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cx:tid-777", running)   # 已由 delegation 卡代表
 
 
-class TestHermesDelegationPersistence(unittest.IsolatedAsyncioTestCase):
+class TestHermesDelegationPersistence(_FreshNow):
     """修 ①:委派源的持久兜底 —— bridge 重啟後 canonical/記憶體是空的,
     hermes state.db 的 async_delegations 必須把失敗委派留在 stuck 欄。"""
 
@@ -381,7 +397,7 @@ class TestHermesDelegationPersistence(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_col_ids(res, "running"), ["delegation:d-ok"])
 
 
-class TestRegistryAndLiveColumns(unittest.IsolatedAsyncioTestCase):
+class TestRegistryAndLiveColumns(_FreshNow):
     async def test_registry_running_call(self):
         _init_kanban()
         _clear_canon()
@@ -449,7 +465,7 @@ class TestRegistryAndLiveColumns(unittest.IsolatedAsyncioTestCase):
                          _col_ids(res, "running") + _col_ids(res, "done"))
 
 
-class TestApprovalStuck(unittest.IsolatedAsyncioTestCase):
+class TestApprovalStuck(_FreshNow):
     async def test_pending_approval_over_10min_is_stuck(self):
         _init_kanban()
         _clear_canon()
@@ -488,7 +504,7 @@ class TestApprovalStuck(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_col_ids(res, "running"), [])   # running 卡被 stuck 吃掉
 
 
-class TestDegradation(unittest.IsolatedAsyncioTestCase):
+class TestDegradation(_FreshNow):
     """單一源壞掉不能拖垮整個端點 —— 缺席 + sources_ok=false,其他源照常。"""
 
     async def test_kanban_missing_file_degrades_only_kanban(self):
@@ -558,7 +574,7 @@ class TestDegradation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_col_ids(res, "running"), ["cx:tid-solo"])
 
 
-class TestOrdering(unittest.IsolatedAsyncioTestCase):
+class TestOrdering(_FreshNow):
     async def test_stuck_sorted_oldest_first(self):
         """stuck 欄卡最久的排最上面(最該先看);queued/done 新的在前。"""
         _init_kanban([
