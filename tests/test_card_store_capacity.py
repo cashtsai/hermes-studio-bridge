@@ -10,6 +10,7 @@
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import(2026-08-15 事故防線,見 tests/_isolation.py)
 import importlib
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -45,6 +46,13 @@ class DefaultsTests(unittest.TestCase):
                 self.assertEqual((s.ring_max, s.cards_max), (123, 45))
         finally:
             importlib.reload(cd)
+            # reload 會把 bridge import 時注入的跨模組接線炸掉(reload 原地
+            # 改寫同一個 module 物件,MILESTONE_SINK 歸回 None)—— 不接回去,
+            # 後面整包靠 milestone 落地的測試檔都安靜變紅(2026-11-29 全套
+            # test_event_milestone_mirror/v2_events 就是這樣紅的)。
+            br = sys.modules.get("bridge")
+            if br is not None:
+                cd.MILESTONE_SINK = br._milestone_sink
 
 
 class RingBehaviourTests(unittest.TestCase):

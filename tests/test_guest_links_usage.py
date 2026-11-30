@@ -11,7 +11,6 @@ from unittest.mock import patch
 _TMP = tempfile.mkdtemp(prefix="guest-")
 os.environ.setdefault("POCKET_CANON_DB", os.path.join(_TMP, "canonical.db"))
 os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
-os.environ["HOME"] = _TMP      # guest secret 落 ~/.pocket,測試隔離
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bridge  # noqa: E402
@@ -72,6 +71,14 @@ class TestGuestToken(unittest.TestCase):
 
 
 class TestUsageSummary(unittest.TestCase):
+    def setUp(self):
+        # 本測試斷言**絕對**計數,但 event_log 在行程共用的 CANON_DB ——
+        # 全套裡前面的檔(cx_send_queue 等)也寫 codex 回合事件,不清場
+        # 就會數到別人的帳(2026-11-29 全套紅的原因之一)。
+        import sqlite3 as _sq
+        with _sq.connect(bridge.CANON_DB) as con:
+            con.execute("DELETE FROM event_log")
+
     def test_counts_by_provider(self):
         bridge._event_append("codex:u1", "turn", {"state": "begin"})
         bridge._event_append("codex:u1", "turn", {"state": "end"})
@@ -80,6 +87,7 @@ class TestUsageSummary(unittest.TestCase):
         import asyncio
 
         class _Req:
+            client = None    # 限流路徑會讀 request.client(同倉替身慣例)
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {}
 

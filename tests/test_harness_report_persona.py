@@ -121,4 +121,8 @@ class TestHarnessReportStability(unittest.TestCase):
                 a = bridge._persona_harness_reports("xcash")
                 b = bridge._persona_harness_reports("xcash")
         self.assertEqual(a[0]["ts"], b[0]["ts"])
-        self.assertNotAlmostEqual(a[0]["ts"], time.time(), delta=3600)
+        # 原本斷言「不在現在 ±1h」—— 每天 00:00–01:00 之間跑必紅(零點錨
+        # 本來就離現在不到一小時)。直接驗「= 當日零點」,意圖相同且不看錶。
+        import datetime
+        midnight = time.mktime(datetime.date.today().timetuple())
+        self.assertEqual(a[0]["ts"], midnight)

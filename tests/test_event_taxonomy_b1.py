@@ -141,9 +141,13 @@ class TestTransientNeverStampsSeq(unittest.TestCase):
     def _store(self, sink_calls: list) -> "carddigest.SessionCardStore":
         store = carddigest.SessionCardStore(ring_max=64, cards_max=64)
         store.media_session_id = "test:b1"
+        # 還原要還回**原值**,不是 None:bridge import 時把真 sink 注進來,
+        # 清成 None 等於替後面所有檔關掉持久鏡射(全套裡
+        # test_v2_events_durable_resume 會變成「一筆里程碑都沒落地」)。
+        _orig_sink = carddigest.MILESTONE_SINK
         carddigest.MILESTONE_SINK = (
             lambda sid, etype, payload, ext: sink_calls.append(etype) or 7)
-        self.addCleanup(lambda: setattr(carddigest, "MILESTONE_SINK", None))
+        self.addCleanup(lambda: setattr(carddigest, "MILESTONE_SINK", _orig_sink))
         return store
 
     def test_streaming_delta_has_no_durable_seq(self):

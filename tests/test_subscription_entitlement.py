@@ -163,6 +163,16 @@ OTHER_CHAIN = FakeAppleChain()          # 別人的 root:鏈接不到我們的�
 
 import bridge  # noqa: E402  (import 即跑 _canon_init / _accounts_init)
 
+# import 順序免疫(2026-11-30):APPLE_STOREKIT_* 是 bridge **import 時**綁死的
+# 模組常數,而 pytest 會先 import 完所有測試模組才開跑 —— 只要有任何檔比本檔
+# 先 import bridge(字母序前面的一大票都會),上面那幾行 os.environ 就太晚,
+# notify/verify 一律當成「未配置」而回靜默 200,本檔在收集階段就 KeyError。
+# 直接把常數對齊本檔的 env。
+bridge.APPLE_STOREKIT_BUNDLE_ID = os.environ["APPLE_STOREKIT_BUNDLE_ID"]
+bridge.APPLE_STOREKIT_ROOT_CA_PATH = os.environ["APPLE_STOREKIT_ROOT_CA_PATH"]
+bridge.APPLE_STOREKIT_ENVIRONMENTS = tuple(
+    e.strip() for e in os.environ["APPLE_STOREKIT_ENVIRONMENTS"].split(",") if e.strip())
+
 from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(bridge.app)

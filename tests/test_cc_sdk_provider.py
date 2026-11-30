@@ -1287,6 +1287,16 @@ class TestApprovalForSession(CC2Base):
 # ───────────────────────── 重啟孤兒審批列(gap #3)─────────────────────────
 
 class TestStartupReconcile(CC2Base):
+    def setUp(self):
+        super().setUp()
+        # 斷言的是**絕對**筆數,但 approvals 表在行程共用的 CANON_DB ——
+        # 全套裡前面的檔也會留 pending 下來,不清場 reconcile 會一併過期
+        # 數到別人的(2026-11-29 全套紅的原因之一)。
+        import sqlite3
+        con = sqlite3.connect(bridge.CANON_DB)
+        con.execute("DELETE FROM approvals")
+        con.commit(); con.close()
+
     def _insert(self, aid, source, provider, status):
         import sqlite3
         con = sqlite3.connect(bridge.CANON_DB)

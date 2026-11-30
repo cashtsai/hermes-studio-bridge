@@ -1862,20 +1862,36 @@ class SessionCardStore(ApprovalCardMixin):
         sid = getattr(self, "media_session_id", "") or ""
         if sink is None or not sid:
             return None
+
+        def _ext(local: str) -> str:
+            """里程碑的 external_id **一律掛上 session**。
+
+            event_log 的 `external_id` 是**全域** UNIQUE,但這裡鑄的 id
+            (`turn:<turn_id>:<state>`、卡片內容雜湊)只在單一 session 內
+            唯一 —— turn_id 來自客戶端的 cid、不同 session 撞名是常態,
+            同樣內容的卡片更是。撞到的那一筆會被 INSERT OR IGNORE **靜默
+            吞掉**:該 session 的持久脊椎少一節,重啟後的補洞就少一張卡/
+            少一次 turn,而且沒有任何痕跡(2026-11-30 查出,症狀先出現在
+            跨檔測試:兩個 session 都用 turn_id="t1" 時第二個永遠補不回)。
+            前綴後跨 session 不再互吃;同一 session 內的重放冪等不變。
+            """
+            return f"{sid}|{local}"
         if etype == "card.upsert":
             card = (data or {}).get("card") or {}
             if not card.get("final"):
                 return None
             body = card.get("body") or {}
             basis = f"{card.get('id')}|{body.get('text') or body.get('fallback_text') or ''}"
-            ext = "card:" + hashlib.sha1(basis.encode("utf-8", "replace")).hexdigest()[:20]
+            ext = _ext("card:" + hashlib.sha1(
+                basis.encode("utf-8", "replace")).hexdigest()[:20])
             return sink(sid, "card.milestone", {"card": card}, ext) or None
         if etype == "session.status":
             return sink(sid, "session.status", data, None) or None
         if etype == "turn":
             tid = (data or {}).get("turn_id") or ""
             st = (data or {}).get("state") or ""
-            return sink(sid, "turn", data, f"turn:{tid}:{st}" if tid else None) or None
+            return sink(sid, "turn", data,
+                        _ext(f"turn:{tid}:{st}") if tid else None) or None
         return None
 
     def attach_waker(self) -> "asyncio.Event":

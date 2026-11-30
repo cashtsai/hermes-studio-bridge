@@ -32,6 +32,30 @@ import gemini_provider  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(bridge.app)
+
+# ── import 順序免疫(2026-11-29)──────────────────────────────────────
+# gemini_provider 的路徑常數在「第一次被 import」時綁死;全套跑時幾乎一定
+# 是別的檔先 import 它(吃 _isolation 的共用 tmp 路徑),上面那幾行 env 就
+# 太晚了 —— 本檔的測試會讀寫到**共用**設定檔,吃到前面測試留下的 key。
+# 這裡把常數對齊本檔專屬 tmp,收工再還原,不毒後面的檔。
+_SAVED_CONSTS = {}
+
+
+def setUpModule():
+    for name, value in (
+        ("_CONFIG_FILE", os.environ["GEMINI_CONFIG_FILE"]),
+        ("_STATE_DIR", os.environ["GEMINI_STATE_DIR"]),
+        ("_SESSIONS_FILE", os.path.join(os.environ["GEMINI_STATE_DIR"], "sessions.json")),
+        ("_DEFAULT_CWD", os.environ["GEMINI_WORKDIR"]),
+    ):
+        _SAVED_CONSTS[name] = getattr(gemini_provider, name)
+        setattr(gemini_provider, name, value)
+
+
+def tearDownModule():
+    for name, value in _SAVED_CONSTS.items():
+        setattr(gemini_provider, name, value)
+
 AUTH = {"Authorization": "Bearer " + os.environ.get("BRIDGE_TOKEN", "test-unit-token")}
 
 

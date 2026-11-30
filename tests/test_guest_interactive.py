@@ -14,7 +14,6 @@ import unittest
 _TMP = tempfile.mkdtemp(prefix="guest-interactive-")
 os.environ.setdefault("POCKET_CANON_DB", os.path.join(_TMP, "canonical.db"))
 os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
-os.environ["HOME"] = _TMP      # guest secret 落 ~/.pocket,測試隔離
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bridge  # noqa: E402

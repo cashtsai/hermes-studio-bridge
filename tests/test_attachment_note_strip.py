@@ -14,9 +14,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import carddigest as cd  # noqa: E402
 
-NOTE_INLINE = "[附件已存到本機,請用 Read 讀取/檢視: /Users/x/uploads/a-photo.jpg]"
-NOTE_INLINE2 = "[附件已存到本機,請讀取: /Users/x/uploads/f.pdf /Users/x/uploads/g.pdf]"
-NOTE_BLOCK = "[附件已存到本機,請用 Read 讀取/檢視]\n/Users/x/uploads/a.pdf\n/Users/x/uploads/b.pdf"
+NOTE_INLINE = "[附件已存到本機,請用 Read 讀取/檢視: /Users/you/uploads/a-photo.jpg]"
+NOTE_INLINE2 = "[附件已存到本機,請讀取: /Users/you/uploads/f.pdf /Users/you/uploads/g.pdf]"
+NOTE_BLOCK = "[附件已存到本機,請用 Read 讀取/檢視]\n/Users/you/uploads/a.pdf\n/Users/you/uploads/b.pdf"
 
 
 class TestAcceptedCardVisible(unittest.TestCase):
