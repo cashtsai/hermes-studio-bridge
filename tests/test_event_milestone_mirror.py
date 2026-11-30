@@ -36,6 +36,32 @@ def _store(sid: str) -> "carddigest.SessionCardStore":
     return st
 
 
+class TestCrossSessionIsolation(unittest.TestCase):
+    """external_id 是全域 UNIQUE —— 里程碑的 id 必須帶 session,否則
+    兩個 session 用同一個 turn_id(客戶端 cid 撞名是常態)時,第二個
+    的里程碑會被 INSERT OR IGNORE 靜默吞掉、重啟後補不回來。"""
+
+    def test_same_turn_id_in_two_sessions_both_persist(self):
+        for sid in ("codex:iso-a", "codex:iso-b"):
+            _store(sid).push_turn("end", "t1")
+        self.assertEqual(len(_events("codex:iso-a")), 1)
+        self.assertEqual(len(_events("codex:iso-b")), 1, "第二個 session 被吞了")
+
+    def test_same_card_content_in_two_sessions_both_persist(self):
+        card = carddigest.make_card("c1", "t1", "assistant", "text",
+                                    {"text": "一樣的內容"}, final=True)
+        for sid in ("codex:iso-c", "codex:iso-d"):
+            _store(sid).upsert_card(dict(card))
+        self.assertEqual(len(_events("codex:iso-c")), 1)
+        self.assertEqual(len(_events("codex:iso-d")), 1, "第二個 session 被吞了")
+
+    def test_replay_within_one_session_is_still_idempotent(self):
+        st = _store("codex:iso-e")
+        st.push_turn("end", "t1")
+        st.push_turn("end", "t1")
+        self.assertEqual(len(_events("codex:iso-e")), 1, "同 session 重放要冪等")
+
+
 class TestMilestoneMirror(unittest.TestCase):
     def test_sink_is_wired_on_import(self):
         self.assertIs(carddigest.MILESTONE_SINK, bridge._milestone_sink)
