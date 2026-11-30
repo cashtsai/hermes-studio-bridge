@@ -63,10 +63,19 @@ def _call(body=None, token=None):
     return asyncio.run(bridge.app_gemini_set_key(_Req(body, token)))
 
 
+# 單一真相是**模組常數**,不是 env(2026-11-30):pytest 會先 import 完所有
+# 測試模組才開始跑,而 test_gemini_provider.py 在 import 當下硬指派
+# `GEMINI_CONFIG_FILE` —— 輪到本檔的測試執行時,env 早就指向別人的 tmp,
+# 但 gemini_provider._CONFIG_FILE 仍是首次 import 綁定的那個。對 env 取路徑
+# 會檢查到一個根本沒人寫的檔(全套紅、單檔綠的原因)。
+def _cfg_path() -> str:
+    return gemini_provider._CONFIG_FILE
+
+
 class GeminiKeyEndpointTest(unittest.TestCase):
     def setUp(self):
         try:
-            os.remove(os.environ["GEMINI_CONFIG_FILE"])
+            os.remove(_cfg_path())
         except FileNotFoundError:
             pass
 
@@ -80,7 +89,7 @@ class GeminiKeyEndpointTest(unittest.TestCase):
 
     def test_config_file_is_0600(self):
         _call({"api_key": _SECRET_KEY})
-        mode = os.stat(os.environ["GEMINI_CONFIG_FILE"]).st_mode & 0o777
+        mode = os.stat(_cfg_path()).st_mode & 0o777
         self.assertEqual(mode, 0o600, "憑證檔必須 0600")
 
     def test_empty_key_rejected(self):
@@ -88,7 +97,7 @@ class GeminiKeyEndpointTest(unittest.TestCase):
         with self.assertRaises(HTTPException) as cm:
             _call({"api_key": "   "})
         self.assertEqual(cm.exception.status_code, 400)
-        self.assertFalse(os.path.exists(os.environ["GEMINI_CONFIG_FILE"]),
+        self.assertFalse(os.path.exists(_cfg_path()),
                          "空 key 不可以寫出任何設定檔")
 
     def test_console_remote_scope_forbidden(self):
@@ -105,7 +114,7 @@ class GeminiKeyEndpointTest(unittest.TestCase):
             with self.assertRaises(HTTPException) as cm:
                 _call({"api_key": _SECRET_KEY}, token=tok)
             self.assertEqual(cm.exception.status_code, 403)
-            self.assertFalse(os.path.exists(os.environ["GEMINI_CONFIG_FILE"]),
+            self.assertFalse(os.path.exists(_cfg_path()),
                              "被 scope 擋下就不該寫出設定")
         finally:
             with bridge._PAIR_LOCK:
