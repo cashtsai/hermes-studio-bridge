@@ -15140,7 +15140,11 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
                          "target": {"id": page["id"], "title": page["title"],
                                     "url": page["url"]},
                          "takeover": browser_liveview.takeover_active(target_id)})
-    except Exception:  # noqa: BLE001 — client 掛在握手後第一包,直接收攤
+    except Exception as exc:  # noqa: BLE001 — client 掛在握手後第一包,直接收攤
+        # 留痕:無痕 except 會被 robustness 棘輪擋下,而且「app 開了 LiveView
+        # 卻一片黑」最需要的就是這行——沒有它只能靠猜是 CDP 還是 WS 斷。
+        _log_event("browser_liveview_hello_failed",
+                   error=type(exc).__name__, target=_short_hash(target_id))
         await cdp.close()
         return
     cast = asyncio.create_task(browser_liveview.run_screencast(
