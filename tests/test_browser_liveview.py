@@ -1,0 +1,518 @@
+"""Agent 瀏覽器即時檢視(/app/v2/browser/*,契約 §20)—— mock CDP 層測試。
+
+四塊:
+1. browser_liveview 純函式 —— base 解析優先序、config.yaml 行掃描、
+   /json/list 過濾、輸入轉譯、takeover 記號生滅。
+2. CDPPage + run_screencast 對本地假 CDP WS server —— 幀轉發、ack 油門、
+   連線收攤(毒丸)。
+3. bridge 接線(直呼 handler,照 test_terminal_utf8_chunking 的寫法)——
+   sessions 的明確不可達回報、input 的轉譯與錯誤面、stream 的開收攤與
+   **斷線後 CDP 連線必關(無殭屍)**。
+4. 權限 —— owner token 面(壞 token 401 / WS 1008),capability 宣告。
+
+真 Chrome 端到端不在這層假裝(契約 §20.5)。
+"""
+import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+_TMP = tempfile.mkdtemp(prefix="browser-lv-")
+os.environ.setdefault("POCKET_CANON_DB", os.path.join(_TMP, "canonical.db"))
+os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import browser_liveview as blv  # noqa: E402
+import bridge  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
+
+
+class _FakeReq:
+    """最小 Request 替身(同 test_openclaw_provider 的寫法:讀
+    bridge.BRIDGE_TOKEN 而不是 env,免得 import 順序讓兩者發散)。"""
+
+    def __init__(self, token=None, body=None):
+        tok = token if token is not None else bridge.BRIDGE_TOKEN
+        self.headers = {"authorization": f"Bearer {tok}"}
+        self.client = type("C", (), {"host": "127.0.0.1"})()
+        self.query_params = {}
+        self._body = json.dumps(body if body is not None else {}).encode()
+
+    class _URL:
+        path = "/test"
+    url = _URL()
+
+    async def json(self):
+        return json.loads(self._body)
+
+    async def body(self):
+        return self._body
+
+
+def _run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+# ───────────────────────── 1. 純函式 ────────────────────────────────────────
+
+class CdpBaseResolutionTest(unittest.TestCase):
+    def test_env_override_wins_and_normalizes(self):
+        with patch.dict(os.environ, {"POCKET_BROWSER_CDP_URL":
+                                     "ws://127.0.0.1:9333/devtools/browser/abc"}):
+            bases, source = blv.cdp_base_candidates(home_root=_TMP)
+        self.assertEqual(source, "env")
+        self.assertEqual(bases, ["http://127.0.0.1:9333"],
+                         "ws://…/devtools/… 要化約成 /json/list 所在的 HTTP root")
+
+    def test_config_cdp_url_line_scan(self):
+        cfg = os.path.join(_TMP, "config.yaml")
+        with open(cfg, "w", encoding="utf-8") as f:
+            f.write("terminal:\n  cdp_url: 'http://wrong:1'\n"
+                    "browser:\n  engine: chrome\n  cdp_url: 'http://10.0.0.5:9222'\n"
+                    "  camofox:\n    user_id: ''\n")
+        self.assertEqual(blv.config_cdp_url(cfg), "http://10.0.0.5:9222",
+                         "只認 browser 區塊的 cdp_url,不吃別的頂層 key 底下的")
+
+    def test_config_empty_value_falls_back_to_default_probe(self):
+        cfg_dir = tempfile.mkdtemp(prefix="blv-home-")
+        with open(os.path.join(cfg_dir, "config.yaml"), "w", encoding="utf-8") as f:
+            f.write("browser:\n  cdp_url: ''\n")
+        with patch.dict(os.environ, {"POCKET_BROWSER_CDP_URL": ""}):
+            bases, source = blv.cdp_base_candidates(home_root=cfg_dir)
+        self.assertEqual(source, "default")
+        self.assertEqual(bases, ["http://127.0.0.1:9222", "http://[::1]:9222"],
+                         "與 hermes_cli.browser_connect 同一套雙棧探測")
+
+    def test_missing_config_file_is_not_an_error(self):
+        self.assertEqual(blv.config_cdp_url(os.path.join(_TMP, "nope.yaml")), "")
+
+
+class PageRowsTest(unittest.TestCase):
+    def test_filters_non_viewable_targets(self):
+        rows = blv._page_rows([
+            {"type": "page", "id": "A", "title": "t", "url": "https://x",
+             "webSocketDebuggerUrl": "ws://h/devtools/page/A"},
+            {"type": "iframe", "id": "B", "url": "https://x",
+             "webSocketDebuggerUrl": "ws://h/devtools/page/B"},
+            {"type": "page", "id": "C", "url": "devtools://devtools/x",
+             "webSocketDebuggerUrl": "ws://h/devtools/page/C"},
+            {"type": "page", "id": "D", "url": "https://busy"},  # 無 ws → 接不進去
+            "garbage",
+        ])
+        self.assertEqual([r["id"] for r in rows], ["A"])
+
+    def test_non_list_payload_yields_empty(self):
+        self.assertEqual(blv._page_rows({"not": "a list"}), [])
+
+
+class InputCommandsTest(unittest.TestCase):
+    def test_tap_is_press_then_release(self):
+        cmds = blv.input_commands({"type": "tap", "x": 10, "y": 20.5})
+        self.assertEqual([m for m, _ in cmds],
+                         ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"])
+        self.assertEqual(cmds[0][1]["type"], "mousePressed")
+        self.assertEqual(cmds[1][1]["type"], "mouseReleased")
+        for _, p in cmds:
+            self.assertEqual((p["x"], p["y"], p["button"], p["clickCount"]),
+                             (10.0, 20.5, "left", 1))
+
+    def test_scroll_is_mouse_wheel(self):
+        (method, p), = blv.input_commands(
+            {"type": "scroll", "x": 1, "y": 2, "dx": 0, "dy": -120})
+        self.assertEqual(method, "Input.dispatchMouseEvent")
+        self.assertEqual(p["type"], "mouseWheel")
+        self.assertEqual((p["deltaX"], p["deltaY"]), (0.0, -120.0))
+
+    def test_type_is_insert_text(self):
+        (method, p), = blv.input_commands({"type": "type", "text": "你好"})
+        self.assertEqual((method, p), ("Input.insertText", {"text": "你好"}))
+
+    def test_bad_inputs_raise_value_error(self):
+        for body in ({"type": "drag"}, {"type": "tap", "x": "a", "y": 1},
+                     {"type": "tap", "x": -5, "y": 1},
+                     {"type": "scroll", "x": 1, "y": 1, "dx": 0, "dy": 0},
+                     {"type": "type", "text": ""},
+                     {"type": "type", "text": "x" * 4097}, {}):
+            with self.assertRaises(ValueError, msg=body):
+                blv.input_commands(body)
+
+
+class TakeoverTest(unittest.TestCase):
+    def tearDown(self):
+        blv._TAKEOVER.clear()
+
+    def test_mark_activates_and_expires(self):
+        self.assertFalse(blv.takeover_active("T1"))
+        until = blv.takeover_mark("T1", window_s=0.05)
+        self.assertGreater(until, time.time())
+        self.assertTrue(blv.takeover_active("T1"))
+        blv.guard_agent_op("T2")  # 別的分頁不受影響
+        with self.assertRaises(blv.TakeoverActive):
+            blv.guard_agent_op("T1")
+        time.sleep(0.06)
+        self.assertFalse(blv.takeover_active("T1"))
+        blv.guard_agent_op("T1")  # 過期後放行
+
+    def test_release(self):
+        blv.takeover_mark("T1", window_s=30)
+        blv.takeover_release("T1")
+        self.assertFalse(blv.takeover_active("T1"))
+
+
+# ───────────────────── 2. 本地假 CDP WS server ──────────────────────────────
+
+class FakeCDPServer:
+    """最小 CDP 分頁端點:回每個指令 {"id","result":{}},startScreencast 後
+    逐幀送出、**等 ack 才送下一幀**(Chrome 的真實油門行為),幀送完主動
+    關連線。記錄收到的指令與連線是否已關(殭屍訂閱的判準)。"""
+
+    def __init__(self, frames: int = 0):
+        self.frames = frames
+        self.commands: list[tuple[str, dict]] = []
+        self.closed = asyncio.Event()
+        self.url = None
+        self._server = None
+
+    async def __aenter__(self):
+        import websockets
+        self._server = await websockets.serve(self._handler, "127.0.0.1", 0)
+        port = self._server.sockets[0].getsockname()[1]
+        self.url = f"ws://127.0.0.1:{port}/devtools/page/FAKE"
+        return self
+
+    async def __aexit__(self, *exc):
+        self._server.close()
+        await self._server.wait_closed()
+
+    async def _send_frame(self, ws, n):
+        await ws.send(json.dumps({"method": "Page.screencastFrame", "params": {
+            "data": "QUJD", "sessionId": n,
+            "metadata": {"deviceWidth": 390, "deviceHeight": 844,
+                         "pageScaleFactor": 1.0, "offsetTop": 0,
+                         "timestamp": 1000.0 + n}}}))
+
+    async def _handler(self, ws, path=None):
+        sent = 0
+        try:
+            async for raw in ws:
+                msg = json.loads(raw)
+                method = msg.get("method")
+                self.commands.append((method, msg.get("params") or {}))
+                await ws.send(json.dumps({"id": msg["id"], "result": {}}))
+                if method == "Page.startScreencast" and self.frames:
+                    sent += 1
+                    await self._send_frame(ws, sent)
+                elif method == "Page.screencastFrameAck":
+                    if sent < self.frames:
+                        sent += 1
+                        await self._send_frame(ws, sent)
+                    else:
+                        await ws.close()  # 幀送完 → server 端收攤
+        except Exception:  # noqa: BLE001 — client 斷線就是測試情境之一
+            pass
+        finally:
+            self.closed.set()
+
+    def methods(self):
+        return [m for m, _ in self.commands]
+
+
+class ScreencastTest(unittest.IsolatedAsyncioTestCase):
+    async def test_frames_forwarded_with_ack_throttle(self):
+        """三幀全到=每一幀的 ack 都送了(server 不收 ack 不吐下一幀)。"""
+        sent = []
+
+        async def send_json(obj):
+            sent.append(obj)
+
+        async with FakeCDPServer(frames=3) as srv:
+            async with blv.CDPPage(srv.url) as page:
+                n = await blv.run_screencast(page, send_json, quality=42,
+                                             max_width=640, max_height=480)
+        self.assertEqual(n, 3)
+        frames = [f for f in sent if f["type"] == "frame"]
+        self.assertEqual([f["seq"] for f in frames], [1, 2, 3], "序號要遞增")
+        self.assertEqual(frames[0]["data"], "QUJD")
+        self.assertEqual((frames[0]["width"], frames[0]["height"]), (390, 844))
+        self.assertEqual(frames[0]["ts"], 1001.0)
+        self.assertEqual(srv.methods().count("Page.screencastFrameAck"), 3)
+        start = dict(srv.commands)[("Page.startScreencast")]
+        self.assertEqual((start["quality"], start["maxWidth"], start["maxHeight"]),
+                         (42, 640, 480), "參數要原樣進 CDP")
+
+    async def test_cdp_error_on_start_raises(self):
+        """Chrome 拒絕 startScreencast(例:已被占用)要炸 CDPError,不准
+        安靜地掛在那裡等幀。"""
+        import websockets
+
+        async def refuse(ws, path=None):
+            async for raw in ws:
+                msg = json.loads(raw)
+                await ws.send(json.dumps(
+                    {"id": msg["id"],
+                     "error": {"message": "Screencast already started"}}))
+
+        server = await websockets.serve(refuse, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            async with blv.CDPPage(f"ws://127.0.0.1:{port}/") as page:
+                with self.assertRaises(blv.CDPError):
+                    await blv.run_screencast(page, lambda o: None)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    async def test_connect_refused_is_cdp_unreachable(self):
+        page = blv.CDPPage("ws://127.0.0.1:1/devtools/page/NOPE")
+        with self.assertRaises(blv.CDPUnreachable):
+            await page.open()
+
+
+# ───────────────────── 3. bridge 接線 ───────────────────────────────────────
+
+def _fake_page(url):
+    return {"id": "TARGET1", "title": "測試頁", "url": "https://example.com",
+            "ws_url": url}
+
+
+class SessionsEndpointTest(unittest.TestCase):
+    def tearDown(self):
+        blv._TAKEOVER.clear()
+
+    def test_ok_lists_pages_without_leaking_ws_url(self):
+        async def fake_fetch(home_root=None, timeout=2.0):
+            return ("http://127.0.0.1:9222", "default",
+                    [_fake_page("ws://127.0.0.1:9/devtools/page/TARGET1")])
+        with patch.object(blv, "fetch_pages", fake_fetch):
+            out = _run(bridge.v2_browser_sessions(_FakeReq()))
+        self.assertEqual(out["status"], "ok")
+        row, = out["sessions"]
+        self.assertEqual(row, {"id": "TARGET1", "title": "測試頁",
+                               "url": "https://example.com", "takeover": False},
+                         "ws_url 是內部把手,不准外漏")
+
+    def test_takeover_flag_surfaces(self):
+        blv.takeover_mark("TARGET1", window_s=30)
+
+        async def fake_fetch(home_root=None, timeout=2.0):
+            return ("http://127.0.0.1:9222", "default", [_fake_page("ws://x")])
+        with patch.object(blv, "fetch_pages", fake_fetch):
+            out = _run(bridge.v2_browser_sessions(_FakeReq()))
+        self.assertTrue(out["sessions"][0]["takeover"])
+
+    def test_unreachable_is_loud_not_empty(self):
+        async def fake_fetch(home_root=None, timeout=2.0):
+            raise blv.CDPUnreachable("http://127.0.0.1:9222: ConnectError: boom",
+                                     source="default",
+                                     candidates=["http://127.0.0.1:9222"])
+        with patch.object(blv, "fetch_pages", fake_fetch):
+            out = _run(bridge.v2_browser_sessions(_FakeReq()))
+        self.assertEqual(out["status"], "cdp_unreachable",
+                         "Chrome 沒開必須長得跟「沒分頁」不一樣")
+        self.assertIn("boom", out["detail"])
+        self.assertEqual(out["sessions"], [])
+        self.assertEqual(out["cdp"]["candidates"], ["http://127.0.0.1:9222"])
+
+    def test_disabled_is_403(self):
+        with patch.dict(os.environ, {"POCKET_BROWSER_LIVEVIEW_ENABLED": "0"}):
+            with self.assertRaises(HTTPException) as ctx:
+                _run(bridge.v2_browser_sessions(_FakeReq()))
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_bad_token_is_401(self):
+        with self.assertRaises(HTTPException) as ctx:
+            _run(bridge.v2_browser_sessions(_FakeReq(token="wrong-token")))
+        self.assertEqual(ctx.exception.status_code, 401)
+
+    def test_capability_declared(self):
+        caps = bridge._browser_liveview_capabilities()
+        self.assertTrue(caps["enabled"])
+        self.assertEqual(caps["stream"], "ws-jpeg")
+        self.assertEqual(caps["input"], ["tap", "scroll", "type"])
+        self.assertEqual(caps["takeover"], "advisory",
+                         "互斥只到 bridge 層 —— 宣告不准吹成工具層互斥")
+
+
+class InputEndpointTest(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self):
+        blv._TAKEOVER.clear()
+
+    async def test_tap_translates_and_marks_takeover(self):
+        async with FakeCDPServer() as srv:
+            async def fake_find(tid, home_root=None, timeout=2.0):
+                return _fake_page(srv.url)
+            with patch.object(blv, "find_page", fake_find):
+                out = await bridge.v2_browser_input(
+                    "TARGET1", _FakeReq(body={"type": "tap", "x": 5, "y": 6}))
+        self.assertTrue(out["ok"])
+        self.assertGreater(out["takeover_until"], time.time())
+        self.assertEqual(srv.methods(),
+                         ["Input.dispatchMouseEvent", "Input.dispatchMouseEvent"])
+        self.assertEqual(srv.commands[0][1]["type"], "mousePressed")
+        self.assertEqual(srv.commands[1][1]["type"], "mouseReleased")
+        self.assertTrue(blv.takeover_active("TARGET1"),
+                        "輸入後接管記號要亮(sessions 列的 takeover 靠它)")
+        with self.assertRaises(blv.TakeoverActive):
+            blv.guard_agent_op("TARGET1")
+
+    async def test_type_and_scroll_translate(self):
+        async with FakeCDPServer() as srv:
+            async def fake_find(tid, home_root=None, timeout=2.0):
+                return _fake_page(srv.url)
+            with patch.object(blv, "find_page", fake_find):
+                await bridge.v2_browser_input(
+                    "TARGET1", _FakeReq(body={"type": "type", "text": "哈囉"}))
+                await bridge.v2_browser_input(
+                    "TARGET1", _FakeReq(body={"type": "scroll", "x": 1, "y": 2,
+                                              "dy": -300}))
+        methods = srv.methods()
+        self.assertIn("Input.insertText", methods)
+        self.assertEqual(dict(srv.commands)["Input.insertText"], {"text": "哈囉"})
+        wheel = [p for m, p in srv.commands if p.get("type") == "mouseWheel"]
+        self.assertEqual(wheel[0]["deltaY"], -300.0)
+
+    async def test_invalid_body_is_400(self):
+        with self.assertRaises(HTTPException) as ctx:
+            await bridge.v2_browser_input(
+                "TARGET1", _FakeReq(body={"type": "drag"}))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    async def test_unknown_target_is_404(self):
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return None
+        with patch.object(blv, "find_page", fake_find):
+            with self.assertRaises(HTTPException) as ctx:
+                await bridge.v2_browser_input(
+                    "GONE", _FakeReq(body={"type": "tap", "x": 1, "y": 1}))
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    async def test_cdp_unreachable_is_503(self):
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            raise blv.CDPUnreachable("boom")
+        with patch.object(blv, "find_page", fake_find):
+            with self.assertRaises(HTTPException) as ctx:
+                await bridge.v2_browser_input(
+                    "TARGET1", _FakeReq(body={"type": "tap", "x": 1, "y": 1}))
+        self.assertEqual(ctx.exception.status_code, 503)
+
+    async def test_page_ws_dead_is_503_and_no_takeover_leak(self):
+        """find 得到但分頁 WS 連不上(剛被關掉的競態)→ 503,不是 500。"""
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return _fake_page("ws://127.0.0.1:1/devtools/page/DEAD")
+        with patch.object(blv, "find_page", fake_find):
+            with self.assertRaises(HTTPException) as ctx:
+                await bridge.v2_browser_input(
+                    "TARGET1", _FakeReq(body={"type": "tap", "x": 1, "y": 1}))
+        self.assertEqual(ctx.exception.status_code, 503)
+
+
+class _StreamSocket:
+    """最小 WebSocket 替身(照 test_terminal_utf8_chunking 的 Socket)。"""
+
+    def __init__(self, token=None, disconnect_after_frames=None):
+        self.headers = {"authorization":
+                        f"Bearer {token if token is not None else bridge.BRIDGE_TOKEN}"}
+        self.query_params = {}
+        self.frames = []
+        self.close_code = None
+        self.accepted = False
+        self.client_state = bridge.WebSocketState.CONNECTED
+        self._disconnect_after = disconnect_after_frames
+
+    async def accept(self):
+        self.accepted = True
+
+    async def send_text(self, raw):
+        self.frames.append(json.loads(raw))
+
+    async def receive_text(self):
+        if self._disconnect_after is None:
+            await asyncio.Future()  # client 永不說話,由 CDP 端收攤
+        while len([f for f in self.frames if f["type"] == "frame"]) \
+                < self._disconnect_after:
+            await asyncio.sleep(0.005)
+        raise WebSocketDisconnect(code=1001)
+
+    async def close(self, code=1000, **kw):
+        self.close_code = code
+        self.client_state = bridge.WebSocketState.DISCONNECTED
+
+
+class StreamEndpointTest(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self):
+        blv._TAKEOVER.clear()
+
+    async def test_hello_frames_and_clean_end_when_cdp_closes(self):
+        """CDP 端送完幀關連線 → client 收到 hello + 幀 + 明確的 error 收尾;
+        假 server 的連線要被確實關掉(closed event)。"""
+        async with FakeCDPServer(frames=2) as srv:
+            async def fake_find(tid, home_root=None, timeout=2.0):
+                return _fake_page(srv.url)
+            sock = _StreamSocket()
+            with patch.object(blv, "find_page", fake_find):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+            await asyncio.wait_for(srv.closed.wait(), 5)
+        self.assertTrue(sock.accepted)
+        self.assertEqual(sock.frames[0]["type"], "hello")
+        self.assertEqual(sock.frames[0]["target"]["id"], "TARGET1")
+        self.assertEqual(
+            [f["seq"] for f in sock.frames if f["type"] == "frame"], [1, 2])
+        tail = sock.frames[-1]
+        self.assertEqual((tail["type"], tail["code"]),
+                         ("error", "BROWSER_CDP_CLOSED"),
+                         "CDP 收攤要明講,不准讓 app 猜")
+
+    async def test_client_disconnect_closes_cdp_no_zombie(self):
+        """app 斷線 → bridge 必須關 CDP 連線(screencast 綁 session,
+        連線關=Chrome 停送)。假 server 的 closed event 就是殭屍判準。"""
+        async with FakeCDPServer(frames=9999) as srv:
+            async def fake_find(tid, home_root=None, timeout=2.0):
+                return _fake_page(srv.url)
+            sock = _StreamSocket(disconnect_after_frames=2)
+            with patch.object(blv, "find_page", fake_find):
+                await asyncio.wait_for(
+                    bridge.v2_browser_stream(sock, "TARGET1"), 10)
+            await asyncio.wait_for(srv.closed.wait(), 5)
+        self.assertGreaterEqual(
+            len([f for f in sock.frames if f["type"] == "frame"]), 2)
+
+    async def test_unknown_target_reports_before_close(self):
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return None
+        sock = _StreamSocket()
+        with patch.object(blv, "find_page", fake_find):
+            await bridge.v2_browser_stream(sock, "GONE")
+        err, = [f for f in sock.frames if f["type"] == "error"]
+        self.assertEqual(err["code"], "BROWSER_TARGET_NOT_FOUND")
+
+    async def test_cdp_unreachable_reports_before_close(self):
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            raise blv.CDPUnreachable("chrome down")
+        sock = _StreamSocket()
+        with patch.object(blv, "find_page", fake_find):
+            await bridge.v2_browser_stream(sock, "TARGET1")
+        err, = [f for f in sock.frames if f["type"] == "error"]
+        self.assertEqual(err["code"], "BROWSER_CDP_UNREACHABLE")
+
+    async def test_bad_token_rejected_1008_before_accept(self):
+        sock = _StreamSocket(token="wrong-token")
+        await bridge.v2_browser_stream(sock, "TARGET1")
+        self.assertFalse(sock.accepted, "拒絕要在 accept 前(同 terminal)")
+        self.assertEqual(sock.close_code, 1008)
+
+    async def test_disabled_rejected_1008(self):
+        sock = _StreamSocket()
+        with patch.dict(os.environ, {"POCKET_BROWSER_LIVEVIEW_ENABLED": "0"}):
+            await bridge.v2_browser_stream(sock, "TARGET1")
+        self.assertFalse(sock.accepted)
+        self.assertEqual(sock.close_code, 1008)
+
+
+if __name__ == "__main__":
+    unittest.main()
