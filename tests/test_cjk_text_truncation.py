@@ -19,7 +19,6 @@ code point 組成,`[:n]` 會從中間切開,留下一個豆腐方塊或一面錯
 兩側各吐一個 U+FFFD,終端機裡 `ls` 一個中文檔名就變亂碼。
 """
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
-import asyncio
 import codecs
 import unittest
 
@@ -193,8 +192,11 @@ class CallSiteTests(unittest.TestCase):
 class PtyStreamDecodeTests(unittest.TestCase):
     """PTY 串流:漢字被 chunk 邊界切開時不准變亂碼。
 
-    `_TerminalSession.decode` 持有 per-socket 的 incremental decoder,所以
-    這裡不需要真的開 PTY —— 直接餵切半的 bytes 進去就能重現/驗證。
+    活路徑 `app_v1_terminal` 在函式裡自己持有一個 per-socket 的 incremental
+    decoder(`utf8_decoder`),所以這裡不需要真的開 PTY —— 直接餵切半的 bytes
+    進一個同樣建法的 decoder 就能重現/驗證不變量,再用下面的結構守門確保活
+    路徑真的是這樣建、這樣用的。端到端(真的驅動 handler)那層在
+    tests/test_terminal_utf8_chunking.py。
     """
 
     @staticmethod
@@ -202,150 +204,66 @@ class PtyStreamDecodeTests(unittest.TestCase):
         raw = text.encode("utf-8")
         return raw[:at], raw[at:]
 
+    @staticmethod
+    def _decoder():
+        """跟 app_v1_terminal 一模一樣的建法 —— 改了這裡就是改了不變量。"""
+        return codecs.getincrementaldecoder("utf-8")(errors="replace")
+
     def test_old_per_chunk_decode_corrupts_chinese(self):
         """先證明舊寫法是錯的。"""
         head, tail = self._split("中文檔名.txt", 2)      # 「中」是 3 bytes,切在第 2
         broken = head.decode("utf-8", "replace") + tail.decode("utf-8", "replace")
-        self.assertIn("�", broken)
+        self.assertIn("\ufffd", broken)
         self.assertNotIn("中", broken)
 
     def test_stateful_decoder_reassembles_across_chunks(self):
-        dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        dec = self._decoder()
         head, tail = self._split("中文檔名.txt", 2)
         self.assertEqual(dec.decode(head), "", "未完成的序列必須先留著")
-        self.assertEqual(dec.decode(head[:0] + tail), "中文檔名.txt")
-
-    def test_terminal_session_decode_is_stateful(self):
-        import bridge
-        session = bridge._TerminalSession.__new__(bridge._TerminalSession)
-        session._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        head, tail = self._split("臺北 101 大樓", 1)       # 「臺」切在第 1 byte
-        out = session.decode(head) + session.decode(tail)
-        self.assertEqual(out, "臺北 101 大樓")
-        self.assertNotIn("�", out)
+        self.assertEqual(dec.decode(tail), "中文檔名.txt")
 
     def test_decode_handles_every_split_point_of_a_cjk_line(self):
-        import bridge
         line = "測試:臺灣𠀋人名 ✅ 🇹🇼\n"
         raw = line.encode("utf-8")
         for at in range(len(raw) + 1):
             with self.subTest(split=at):
-                session = bridge._TerminalSession.__new__(bridge._TerminalSession)
-                session._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                out = session.decode(raw[:at]) + session.decode(raw[at:])
+                dec = self._decoder()
+                out = dec.decode(raw[:at]) + dec.decode(raw[at:])
                 self.assertEqual(out, line)
 
     def test_final_flush_emits_the_dangling_bytes(self):
-        import bridge
-        session = bridge._TerminalSession.__new__(bridge._TerminalSession)
-        session._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        dec = self._decoder()
         half = "中".encode("utf-8")[:2]
-        self.assertEqual(session.decode(half), "")
+        self.assertEqual(dec.decode(half), "")
         # shell 被砍、殘餘永遠補不完 → 收尾時沖出替代字元,不要無聲吞掉
-        self.assertEqual(session.decode(b"", final=True), "�")
+        self.assertEqual(dec.decode(b"", final=True), "\ufffd")
 
-    def test_writer_loop_does_not_decode_each_chunk_itself(self):
-        """結構守門:writer loop 不准繞過 session.decode 自己 decode。
+    def test_pump_output_does_not_decode_each_chunk_itself(self):
+        """結構守門:活路徑的 pump_output 不准繞過 per-socket decoder 自己 decode。
 
-        這一條是防「下次有人為了少一層呼叫改回 item.decode」—— 改回去不會有
+        這一條是防「下次有人為了少一層狀態改回 data.decode」—— 改回去不會有
         任何測試壞掉的徵兆,只有中文使用者看到亂碼。
+
+        釘的是 `app_v1_terminal`:Starlette 的路由是「第一個符合路徑的贏」,
+        而 `/app/v1/terminal`(手機終端機分頁與 Console 終端機都走這條)只有
+        它在接。2026-12-03 之前 bridge.py 裡還有第二份同路徑的實作,這條守門
+        原本釘在那份上面 —— 綠燈但保護不到任何在跑的碼。死碼已刪。
         """
         import inspect
         import bridge
-        src = inspect.getsource(bridge.terminal_ws)
-        self.assertIn("session.decode(item)", src)
-        self.assertNotIn('item.decode("utf-8"', src)
+        src = inspect.getsource(bridge.app_v1_terminal)
+        self.assertIn("utf8_decoder = codecs.getincrementaldecoder", src)
+        self.assertIn("utf8_decoder.decode(data, final=not data)", src)
+        self.assertNotIn('data.decode("utf-8"', src)
 
 
-class TerminalWsCjkEndToEndTests(unittest.IsolatedAsyncioTestCase):
-    """真的跑 `terminal_ws`,用真 pipe 製造「漢字被讀取邊界切開」。
+# `TerminalWsCjkEndToEndTests` 在 2026-12-03 隨死碼一起刪掉:它驅動的
+# `terminal_ws` 是 bridge.py 裡第二份 `/app/v1/terminal` 實作,從第一份被註冊
+# 那一刻起就永遠接不到請求。那個 class 的 docstring 還寫著「Console 終端機
+# 分頁走的就是它」—— 查過了,static/console/terminal.js 連的是
+# `/app/v1/terminal`,所以 Console 也是落在 `app_v1_terminal`。活路徑的端到端
+# 守門在 tests/test_terminal_utf8_chunking.py(真的 await app_v1_terminal)。
 
-    姊妹路徑 `app_v1_terminal` 早就有 tests/test_terminal_utf8_chunking.py 守著;
-    漏的是這一條(Console 終端機分頁走的就是它)。
-    """
-
-    async def _run(self, writes, *, legacy_decode=False):
-        import os as _os
-        import json
-        import bridge
-        from unittest.mock import Mock, patch
-
-        # `_TerminalSession.start()` 會 close 它拿到的 slave fd,所以給它一份
-        # dup —— 寫入端留我們自己這份,關掉它才是 EOF。
-        master, slave = _os.pipe()
-        slave_for_handler = _os.dup(slave)
-        frames = []
-
-        class Socket:
-            query_params: dict = {}
-            client_state = bridge.WebSocketState.CONNECTED
-
-            async def accept(self):
-                pass
-
-            async def send_json(self, payload):
-                frames.append(payload)
-
-            async def send_text(self, raw):
-                frames.append(json.loads(raw))
-
-            async def receive_text(self):
-                await asyncio.Future()        # 永不回 —— 由 EOF 收場
-
-            async def close(self, **kwargs):
-                pass
-
-        proc = Mock()
-        proc.poll.return_value = 0
-        proc.wait.return_value = 0
-
-        async def feed():
-            # 每寫一塊就讓出一次事件圈 → add_reader 各自吃到一塊,
-            # 分塊點完全由 writes 決定(這就是重現的關鍵)。
-            for chunk in writes:
-                _os.write(slave, chunk)
-                await asyncio.sleep(0.02)
-            _os.close(slave)                  # EOF → 收場
-
-        with (patch.object(bridge, "POCKET_TERMINAL_ENABLED", True),
-              patch.object(bridge, "_terminal_token_from_ws", return_value="fixture"),
-              patch.object(bridge, "_terminal_device_id_for_token", return_value="dev-1"),
-              patch.object(bridge.pty, "openpty",
-                           return_value=(master, slave_for_handler)),
-              patch.object(bridge.subprocess, "Popen", return_value=proc)):
-            if legacy_decode:
-                # 修改前的那一行:每塊 bytes 各自 decode,無跨 chunk 狀態。
-                patcher = patch.object(
-                    bridge._TerminalSession, "decode",
-                    lambda self, chunk, final=False: chunk.decode("utf-8", "replace"))
-                patcher.start()
-            try:
-                feeder = asyncio.create_task(feed())
-                await bridge.terminal_ws(Socket())
-                await feeder
-            finally:
-                if legacy_decode:
-                    patcher.stop()
-        return "".join(f["data"] for f in frames if f.get("type") == "output")
-
-    async def test_legacy_per_chunk_decode_garbles_the_whole_line(self):
-        """重現:把 decode 換回修改前的寫法,同一條中文輸出全變亂碼。"""
-        raw = "中文".encode("utf-8")
-        out = await self._run([raw[:2], raw[2:]], legacy_decode=True)
-        self.assertIn("�", out)
-        self.assertNotIn("中", out)
-
-    async def test_han_split_across_reads_is_not_garbled(self):
-        raw = "臺北 101：測試𠀋 🇹🇼\n".encode("utf-8")
-        # 逐 byte 餵 —— 最惡劣的分塊,每個多位元組字都被切到底
-        out = await self._run([bytes([b]) for b in raw])
-        self.assertEqual(out, raw.decode("utf-8"))
-        self.assertNotIn("�", out)
-
-    async def test_three_byte_han_split_two_one(self):
-        raw = "中文".encode("utf-8")
-        out = await self._run([raw[:2], raw[2:]])
-        self.assertEqual(out, "中文")
 
 
 class PowerShellPreambleGateTests(unittest.TestCase):
