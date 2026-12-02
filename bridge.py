@@ -15019,6 +15019,10 @@ def _browser_liveview_capabilities() -> dict:
             "navigate": list(browser_liveview.NAV_TYPES),
             "schemes": ["http", "https"],
         },
+        # 手機視窗模擬(2026-12-02):stream 帶 `?mobile=1&vw=&vh=&dpr=`,
+        # 遠端就用手機寬度排版 —— 「像遠端操作桌面」的解法。只套在那條
+        # debugger session,agent 的分頁不受影響。
+        "viewport": {"mobile": True, "params": ["vw", "vh", "dpr"]},
     }
 
 
@@ -15284,6 +15288,18 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
                    error=type(exc).__name__, target=_short_hash(target_id))
         await cdp.close()
         return
+    # 手機視窗模擬(`?mobile=1&vw=&vh=&dpr=`)—— opt-in,只套在這條 session。
+    # 不給就維持桌面版面(agent 自己在用的那些分頁、舊版 app 一律不受影響)。
+    if (qp.get("mobile") or "") in ("1", "true", "yes"):
+        try:
+            await browser_liveview.apply_mobile_viewport(
+                cdp,
+                width=_qint("vw", 390, 280, 1280),
+                height=_qint("vh", 844, 320, 2560),
+                scale=_qint("dpr", 2, 1, 3))
+        except Exception as exc:  # noqa: BLE001 — 退回桌面版面繼續串流,但留痕
+            _log_event("browser_viewport_override_failed",
+                       error=type(exc).__name__, target=_short_hash(target_id))
     cast = asyncio.create_task(browser_liveview.run_screencast(
         cdp, send_json,
         quality=_qint("quality", 60, 10, 90),

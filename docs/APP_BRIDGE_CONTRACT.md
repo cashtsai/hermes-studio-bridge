@@ -2799,8 +2799,9 @@ provider 會讓他以為還在 CC 上,然後困惑為什麼風格變了 —— �
   "tabs": {"create": true, "close": true,
            "navigate": ["navigate","reload","back","forward"],
            "schemes": ["http","https"]}}`。
-  `tabs` 是 2026-12-02 加的;**舊版 app 讀不到就只會看到既有分頁**,
-  不會壞(優雅退化)。
+  另有 `"viewport": {"mobile": true, "params": ["vw","vh","dpr"]}`。
+  `tabs` / `viewport` 都是 2026-12-02 加的;**舊版 app 讀不到就只會看到
+  既有分頁、用桌面版面**,不會壞(優雅退化)。
   **app 讀 capability,不要猜端點在不在**(Provider 對齊機制的客戶端原則)。
 - **為什麼不進 `_V2_SESSION_OPS` 守門表**:那張表的格子是
   (op × provider session),瀏覽器是 **host 層資源**(一台機器一顆
@@ -2831,6 +2832,8 @@ GET /app/v2/browser/sessions
 
 ```
 WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=1200&every_nth=1
+   # 手機視窗模擬(2026-12-02,opt-in):
+   &mobile=1&vw=390&vh=844&dpr=2
 ```
 
 - 認證同 `/app/v1/terminal`:`Authorization: Bearer` 或 `?token=` fallback;
@@ -2848,6 +2851,19 @@ WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=12
 - 收攤保證:app 斷線或 bridge 端任一側結束,bridge **一定關閉 CDP 連線**
   —— CDP screencast 綁在 debugger session 上,連線一關 Chrome 必停,
   不存在殭屍訂閱(另外盡力補送 `Page.stopScreencast`)。
+- **手機視窗模擬(`mobile=1`)**:帶了就在這條 debugger session 上套
+  `Emulation.setDeviceMetricsOverride`(`vw`×`vh`,`deviceScaleFactor=dpr`,
+  `mobile:true`)+ `setTouchEmulationEnabled` + iPhone UA。
+  - 為什麼有這塊:**「像遠端操作桌面」的真因不是延遲,是版面**。遠端那顆
+    Chrome 預設用桌面寬度排版,1200px 壓進 390pt 螢幕 = 字小、要放大平移。
+    套了之後頁面直接吐 mobile 版面(provider 登入頁尤其明顯),順帶把幀的
+    像素量砍掉一大半。
+  - **不給就不碰**:同一顆 Chrome 是 agent 在用的,手機來看一眼不該把
+    agent 的視窗改掉。override 綁在這條 session,app 一斷線自動還原。
+  - 套不上(舊 Chrome / CDP 拒絕)**不中斷串流**:退回桌面版面繼續送幀,
+    並記 `browser_viewport_override_failed`。
+  - app 該把 `max_width` 一起帶成「實際要畫的像素寬」(`vw`×`dpr`),
+    不要白拿 1200px 回來再縮。
 
 ### 20.4 輸入(接管)
 

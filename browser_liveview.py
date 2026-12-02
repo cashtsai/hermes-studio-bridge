@@ -302,6 +302,46 @@ class CDPPage:
 
 # ── screencast 轉發 ──────────────────────────────────────────────────────────
 
+# 手機視窗模擬 —— 「為什麼看起來像遠端桌面」的真正答案
+#
+# 機主 2026-12-02 實測回報:「瀏覽的時候有點慢有點像是遠端操作桌面的感覺」。
+# 真因不是幀流慢,是**遠端那顆 Chrome 用桌面寬度排版**:1200px 的桌面版面
+# 壓進 390pt 的手機螢幕,字小到要放大平移 —— 那個「要對著一台別人的電腦
+# 操作」的感覺就是這樣來的,不是延遲。
+#
+# `Emulation.setDeviceMetricsOverride` 讓遠端用手機寬度重新排版,頁面會直接
+# 吐出 mobile 版面(provider 的登入頁尤其明顯:本來就有手機版)。順帶把幀
+# 的像素量砍掉一大半 —— 390×844@2 的畫面遠小於 1200×1200。
+#
+# **只套在這條 debugger session 上**:override 綁在 CDP session,app 一斷線
+# 自動還原,agent 自己開的分頁與 Hermes 的 browser 工具完全不受影響。這是
+# 刻意的 —— 共用同一顆 Chrome,不能讓手機來看一眼就把 agent 的視窗改了。
+MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+             "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
+             "Mobile/15E148 Safari/604.1")
+
+
+async def apply_mobile_viewport(page: CDPPage, *, width: int, height: int,
+                                scale: float = 2.0, user_agent: bool = True,
+                                timeout: float = 10.0) -> None:
+    """把這條 CDP session 的視窗改成手機尺寸(+ 觸控 + 手機 UA)。
+
+    失敗不致命:視窗模擬只是「好看好用」,拿不到就退回桌面版面繼續串流,
+    使用者看得到畫面比看不到好。但**一定留痕** —— 靜默失敗會變成「為什麼
+    有時候是手機版有時候不是」這種查不動的鬼故事。
+    """
+    await page.call("Emulation.setDeviceMetricsOverride", {
+        "width": int(width), "height": int(height),
+        "deviceScaleFactor": float(scale), "mobile": True,
+    }, timeout=timeout)
+    # 觸控:沒有它,頁面走 hover/mouse 分支,手機版選單常常點不開。
+    await page.call("Emulation.setTouchEmulationEnabled",
+                    {"enabled": True, "maxTouchPoints": 1}, timeout=timeout)
+    if user_agent:
+        await page.call("Emulation.setUserAgentOverride",
+                        {"userAgent": MOBILE_UA}, timeout=timeout)
+
+
 async def run_screencast(page: CDPPage, send_json, *, quality: int = 60,
                          max_width: int = 1200, max_height: int = 1200,
                          every_nth: int = 1) -> int:

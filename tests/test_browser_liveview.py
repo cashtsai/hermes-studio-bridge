@@ -735,3 +735,72 @@ class UrlHostTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── 手機視窗模擬(「為什麼像遠端操作桌面」的解法) ─────────────────────────
+
+class MobileViewportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_override_issues_metrics_touch_and_ua(self):
+        async with FakeCDPServer() as srv:
+            async with blv.CDPPage(srv.url) as page:
+                await blv.apply_mobile_viewport(page, width=390, height=844, scale=3)
+        cmds = dict(srv.commands)
+        self.assertIn("Emulation.setDeviceMetricsOverride", cmds)
+        metrics = cmds["Emulation.setDeviceMetricsOverride"]
+        self.assertEqual((metrics["width"], metrics["height"]), (390, 844))
+        self.assertEqual(metrics["deviceScaleFactor"], 3.0)
+        self.assertTrue(metrics["mobile"], "mobile=False 的話頁面還是排桌面版")
+        # 觸控:沒有它,頁面走 hover/mouse 分支,手機版選單常常點不開。
+        self.assertTrue(cmds["Emulation.setTouchEmulationEnabled"]["enabled"])
+        self.assertIn("iPhone", cmds["Emulation.setUserAgentOverride"]["userAgent"])
+
+    async def test_stream_applies_override_only_when_asked(self):
+        """`?mobile=1` 才套。**不給就不碰遠端視窗** —— 同一顆 Chrome 是
+        agent 在用的,手機來看一眼不該把 agent 的版面改掉。"""
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return _fake_page(srv.url)
+
+        async with FakeCDPServer(frames=1) as srv:
+            sock = _StreamSocket()
+            with patch.object(blv, "find_page", fake_find):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+            await asyncio.wait_for(srv.closed.wait(), 5)
+            self.assertNotIn("Emulation.setDeviceMetricsOverride", srv.methods())
+
+        async with FakeCDPServer(frames=1) as srv:
+            sock = _StreamSocket()
+            sock.query_params = {"mobile": "1", "vw": "402", "vh": "874",
+                                 "dpr": "3", "max_width": "1206", "quality": "55"}
+            with patch.object(blv, "find_page", fake_find):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+            await asyncio.wait_for(srv.closed.wait(), 5)
+            cmds = dict(srv.commands)
+            self.assertEqual((cmds["Emulation.setDeviceMetricsOverride"]["width"],
+                              cmds["Emulation.setDeviceMetricsOverride"]["height"]),
+                             (402, 874))
+            # 幀參數也要一路帶到 CDP:照實際要畫的大小要,不白拿 1200px 再縮。
+            self.assertEqual(cmds["Page.startScreencast"]["maxWidth"], 1206)
+            self.assertEqual(cmds["Page.startScreencast"]["quality"], 55)
+
+    async def test_override_failure_does_not_kill_the_stream(self):
+        """視窗模擬失敗只是版面醜,不該讓整條串流死掉 —— 但要留痕。"""
+        async def boom(*a, **kw):
+            raise blv.CDPError("nope")
+
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return _fake_page(srv.url)
+
+        async with FakeCDPServer(frames=2) as srv:
+            sock = _StreamSocket()
+            sock.query_params = {"mobile": "1"}
+            with patch.object(blv, "find_page", fake_find), \
+                 patch.object(blv, "apply_mobile_viewport", boom):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+            await asyncio.wait_for(srv.closed.wait(), 5)
+        self.assertEqual([f["seq"] for f in sock.frames if f["type"] == "frame"],
+                         [1, 2], "套不上視窗也要照樣有畫面")
+
+    def test_capability_declares_viewport(self):
+        caps = bridge._browser_liveview_capabilities()
+        self.assertTrue(caps["viewport"]["mobile"])
+        self.assertEqual(caps["viewport"]["params"], ["vw", "vh", "dpr"])
