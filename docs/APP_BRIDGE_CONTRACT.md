@@ -2758,8 +2758,18 @@ provider 會讓他以為還在 CC 上,然後困惑為什麼風格變了 —— �
 
 ## 20. Agent 瀏覽器即時檢視(`/app/v2/browser/*`,2026-11-29)
 
-> **狀態:候選(candidate)** —— bridge 端已落地,app 消費面未接;
-> 形狀若因 app 首刀實測要改,改這裡並同步 `tests/test_browser_liveview.py`。
+> **狀態:候選(candidate)** —— bridge 端已落地;app 的 liveview 面已接
+> (pa-ship #311),分頁生命週期(§20.5)的 app 面在做。
+> 形狀若因實測要改,改這裡並同步 `tests/test_browser_liveview.py`。
+>
+> **實機事實(2026-12-02,踩過才知道)**:macOS 上 **headed Chrome 若視窗
+> 被遮住就不送 `Page.screencastFrame`**(直連 CDP 也一樣,`Page.bringToFront`
+> 救不回來)—— 那是 app 端「開了 LiveView 卻一片黑」的真因。起 Chrome 時
+> 必須帶 `--disable-features=CalculateNativeWinOcclusion`(或改用
+> `--headless=new`,但 headless 會被 Google 等登入頁擋,不適合 §20.5 的
+> provider 登入用例)。另:機主日常 Chrome 用**預設側寫**時會佔著 9222 卻
+> 拒開 DevTools(`/json/*` 全 404),所以 agent Chrome 要用**獨立端口**
+> (實務上 9333)+ 獨立 `--user-data-dir`。
 
 > 動機:agent(Hermes)會開 Chrome 查資料、操作網頁,使用者在 Pocket 裡
 > 只看得到文字轉述。這一節讓使用者**即時看到 agent 的瀏覽器畫面**,並能
@@ -2785,7 +2795,13 @@ provider 會讓他以為還在 CC 上,然後困惑為什麼風格變了 —— �
 - Capability 探測:`GET /capabilities` 的 `features` 含
   `browser_liveview`,另有 `browser` 區塊:
   `{"enabled", "stream": "ws-jpeg", "input": ["tap","scroll","type"],
-  "takeover": "advisory", "takeover_window_s": 30}`。
+  "takeover": "advisory", "takeover_window_s": 30,
+  "tabs": {"create": true, "close": true,
+           "navigate": ["navigate","reload","back","forward"],
+           "schemes": ["http","https"]}}`。
+  另有 `"viewport": {"mobile": true, "params": ["vw","vh","dpr"]}`。
+  `tabs` / `viewport` 都是 2026-12-02 加的;**舊版 app 讀不到就只會看到
+  既有分頁、用桌面版面**,不會壞(優雅退化)。
   **app 讀 capability,不要猜端點在不在**(Provider 對齊機制的客戶端原則)。
 - **為什麼不進 `_V2_SESSION_OPS` 守門表**:那張表的格子是
   (op × provider session),瀏覽器是 **host 層資源**(一台機器一顆
@@ -2816,6 +2832,8 @@ GET /app/v2/browser/sessions
 
 ```
 WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=1200&every_nth=1
+   # 手機視窗模擬(2026-12-02,opt-in):
+   &mobile=1&vw=390&vh=844&dpr=2
 ```
 
 - 認證同 `/app/v1/terminal`:`Authorization: Bearer` 或 `?token=` fallback;
@@ -2833,6 +2851,19 @@ WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=12
 - 收攤保證:app 斷線或 bridge 端任一側結束,bridge **一定關閉 CDP 連線**
   —— CDP screencast 綁在 debugger session 上,連線一關 Chrome 必停,
   不存在殭屍訂閱(另外盡力補送 `Page.stopScreencast`)。
+- **手機視窗模擬(`mobile=1`)**:帶了就在這條 debugger session 上套
+  `Emulation.setDeviceMetricsOverride`(`vw`×`vh`,`deviceScaleFactor=dpr`,
+  `mobile:true`)+ `setTouchEmulationEnabled` + iPhone UA。
+  - 為什麼有這塊:**「像遠端操作桌面」的真因不是延遲,是版面**。遠端那顆
+    Chrome 預設用桌面寬度排版,1200px 壓進 390pt 螢幕 = 字小、要放大平移。
+    套了之後頁面直接吐 mobile 版面(provider 登入頁尤其明顯),順帶把幀的
+    像素量砍掉一大半。
+  - **不給就不碰**:同一顆 Chrome 是 agent 在用的,手機來看一眼不該把
+    agent 的視窗改掉。override 綁在這條 session,app 一斷線自動還原。
+  - 套不上(舊 Chrome / CDP 拒絕)**不中斷串流**:退回桌面版面繼續送幀,
+    並記 `browser_viewport_override_failed`。
+  - app 該把 `max_width` 一起帶成「實際要畫的像素寬」(`vw`×`dpr`),
+    不要白拿 1200px 回來再縮。
 
 ### 20.4 輸入(接管)
 
@@ -2863,7 +2894,59 @@ POST /app/v2/browser/{id}/input
   (`guard_agent_op`)已備好。**不准在 bridge 硬湊**(例如去殺 Hermes 的
   CDP 連線)。
 
-### 20.5 驗收
+### 20.5 分頁生命週期:新開 / 導航 / 關閉(2026-12-02)
+
+> 動機:只有「列既有分頁」的話,Pocket 只能等 agent 剛好開了頁才有東西
+> 看。機主 2026-12-02 拍板要「像現有的 SHELL 那樣新開或接續上一個」,
+> 目的是**從手機完成只能在這台主機做的事** —— 首要用例是**遠端授權登入
+> 各家 provider**。所以分頁要能自己開、自己打網址。
+
+```
+POST /app/v2/browser/new
+  {"url"?: "accounts.example.com"}       // 不給 body / 不給 url → about:blank
+→ 200 {"ok": true, "takeover_until": <epoch 秒>,
+       "session": {"id":…, "title":…, "url":…, "ready": true, "takeover": true}}
+
+POST /app/v2/browser/{id}/navigate
+  {"type":"navigate", "url":"…"}         → Page.navigate
+  {"type":"reload"}                      → Page.reload
+  {"type":"back"} / {"type":"forward"}   → 讀導航歷史 + navigateToHistoryEntry
+→ 200 {"ok": true, "type": "…", "moved": true|false, "takeover_until": …}
+
+DELETE /app/v2/browser/{id}
+→ 200 {"ok": true}
+```
+
+- **網址白名單:只放行 `http` / `https`**(空字串與 `about:blank` 視為開
+  空白分頁)。沒有 scheme 的補 `https://` —— 位址欄不打 scheme 是常態。
+  擋掉的每一類都有具體理由:`file://` 會把本機檔案系統端到手機上;
+  `javascript:` 是對當前頁的注入面;`chrome://`、`devtools://`、`data:`
+  是瀏覽器內部面(含設定頁與既有 debugger 面),不該被遠端驅動。
+  **區網/本機位址放行**(例如 `http://10.0.0.5:8081`)—— 這是 owner
+  token 面,連自己機器上的服務是正當用途。
+- **分層**:`Target.createTarget` / `Target.closeTarget` 是 **browser 級**
+  指令,走 `/json/version` 給的 browser WS;`Page.*`(導航)是分頁級,走
+  該分頁自己的 WS。發錯層 Chrome 只回「`'Target.createTarget' wasn't
+  found`」,從症狀看不出是層搞錯了。
+- `POST /new` 回的是 **`/json/list` 裡那一列真實的列**(所以有 `ready`)。
+  Chrome 已建好但列表還沒反映的極短競態 → `ready: false`,app 重拉清單即可;
+  **不假裝有 ws_url**。
+- **三個「這不是錯誤」要分清楚**:
+  - `back`/`forward` 走到底 → 200 + `moved: false`(app 顯示到底了,不是紅字);
+  - 分頁的 `webSocketDebuggerUrl` 是空的(已有別的 debugger 掛著)→ **409**
+    `BROWSER_TARGET_BUSY`,**不是 404** —— app 才分得出要不要重整清單;
+  - 關一個不存在的分頁 → 404 `BROWSER_TARGET_NOT_FOUND`,**不准回成功**,
+    否則 app 的分頁清單會跟實際長期不一致。
+- 其餘錯誤面同 §20.4:壞 body → 400 `BROWSER_BAD_JSON`,壞網址/動作 → 400
+  `BROWSER_URL_INVALID` / `BROWSER_NAV_INVALID`,CDP 不可達 → 503,Chrome
+  拒絕 → 502。
+- **takeover**:`POST /new` 的新分頁**一出生就蓋記號**(是使用者開的,agent
+  不該立刻接手);`navigate` 每次續期;`DELETE` 釋放記號。
+- **日誌只記主機名,不記完整網址**。因為首要用例就是 OAuth —— 查詢字串裡
+  是 `code`/`state`,那正是這條路最可能洩的東西(`browser_liveview.url_host`
+  + `tests/test_browser_liveview.py::UrlHostTest` 釘住)。
+
+### 20.6 驗收
 
 `tests/test_browser_liveview.py`:mock CDP(本地假 WS server + 假
 `/json/list`)覆蓋 —— 幀轉發與 ack 節流、斷線後 CDP 連線必關(無殭屍)、

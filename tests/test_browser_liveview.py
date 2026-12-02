@@ -172,8 +172,10 @@ class FakeCDPServer:
     逐幀送出、**等 ack 才送下一幀**(Chrome 的真實油門行為),幀送完主動
     關連線。記錄收到的指令與連線是否已關(殭屍訂閱的判準)。"""
 
-    def __init__(self, frames: int = 0):
+    def __init__(self, frames: int = 0, results: dict | None = None):
         self.frames = frames
+        #: method → result。沒列的回 {}(原本的行為),所以舊測試不受影響。
+        self.results = results or {}
         self.commands: list[tuple[str, dict]] = []
         self.closed = asyncio.Event()
         self.url = None
@@ -204,7 +206,8 @@ class FakeCDPServer:
                 msg = json.loads(raw)
                 method = msg.get("method")
                 self.commands.append((method, msg.get("params") or {}))
-                await ws.send(json.dumps({"id": msg["id"], "result": {}}))
+                await ws.send(json.dumps({
+                    "id": msg["id"], "result": self.results.get(method, {})}))
                 if method == "Page.startScreencast" and self.frames:
                     sent += 1
                     await self._send_frame(ws, sent)
@@ -514,5 +517,299 @@ class StreamEndpointTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sock.close_code, 1008)
 
 
+# ──────────── 5. 分頁生命週期(新開 / 導航 / 關閉,2026-12-02)──────────────
+
+class TargetUrlTest(unittest.TestCase):
+    def test_blank_and_scheme_completion(self):
+        self.assertEqual(blv.normalize_target_url(""), "about:blank")
+        self.assertEqual(blv.normalize_target_url(None), "about:blank")
+        self.assertEqual(blv.normalize_target_url("about:blank"), "about:blank")
+        self.assertEqual(blv.normalize_target_url("example.com"),
+                         "https://example.com",
+                         "位址欄不打 scheme 是常態,補 https 不是 http")
+        self.assertEqual(blv.normalize_target_url(" http://10.0.0.5:8081/x "),
+                         "http://10.0.0.5:8081/x",
+                         "owner 面:自己的區網/本機服務要連得上")
+
+    def test_dangerous_schemes_rejected(self):
+        for bad in ("file:///etc/passwd", "javascript:alert(1)",
+                    "chrome://settings", "devtools://devtools/x",
+                    "data:text/html,<b>x", "ftp://host/f"):
+            with self.assertRaises(ValueError, msg=bad):
+                blv.normalize_target_url(bad)
+
+
+class NavigationRequestTest(unittest.TestCase):
+    def test_defaults_to_navigate(self):
+        self.assertEqual(blv.navigation_request({"url": "example.com"}),
+                         ("navigate", "https://example.com"))
+
+    def test_reload_and_history_need_no_url(self):
+        for kind in ("reload", "back", "forward"):
+            self.assertEqual(blv.navigation_request({"type": kind}), (kind, ""))
+
+    def test_bad_input(self):
+        with self.assertRaises(ValueError):
+            blv.navigation_request({"type": "teleport"})
+        with self.assertRaises(ValueError):
+            blv.navigation_request({"type": "navigate"})  # 沒給網址
+
+
+class TabLifecycleCDPTest(unittest.IsolatedAsyncioTestCase):
+    async def test_create_page_returns_the_real_list_row(self):
+        """回的必須是 /json/list 裡那一列 —— app 要拿 ws_url 接幀流。"""
+        async with FakeCDPServer(results={"Target.createTarget":
+                                          {"targetId": "NEW1"}}) as srv:
+            async def fake_ws(home_root=None, timeout=2.0):
+                return srv.url, "http://127.0.0.1:9333"
+
+            async def fake_fetch(home_root=None, timeout=2.0):
+                return ("http://127.0.0.1:9333", "config",
+                        [{"id": "NEW1", "title": "登入", "url": "https://x/",
+                          "ws_url": "ws://127.0.0.1:9/devtools/page/NEW1"}])
+            with patch.object(blv, "browser_ws_url", fake_ws), \
+                 patch.object(blv, "fetch_pages", fake_fetch):
+                row = await blv.create_page("x.test", home_root=_TMP)
+        self.assertEqual(row["id"], "NEW1")
+        self.assertTrue(row["ws_url"], "ws_url 要是列表裡的真值,不是自己拼的")
+        self.assertEqual(dict(srv.commands)["Target.createTarget"],
+                         {"url": "https://x.test"})
+
+    async def test_create_page_race_returns_unready_row(self):
+        """Chrome 建好了但 /json/list 還沒反映:回最小列,ws_url 留空
+        ——**不准假裝接得上**。"""
+        async with FakeCDPServer(results={"Target.createTarget":
+                                          {"targetId": "NEW2"}}) as srv:
+            async def fake_ws(home_root=None, timeout=2.0):
+                return srv.url, "http://127.0.0.1:9333"
+
+            async def fake_fetch(home_root=None, timeout=2.0):
+                return ("http://127.0.0.1:9333", "config", [])
+            with patch.object(blv, "browser_ws_url", fake_ws), \
+                 patch.object(blv, "fetch_pages", fake_fetch):
+                row = await blv.create_page("https://y.test", home_root=_TMP)
+        self.assertEqual(row["id"], "NEW2")
+        self.assertEqual(row["ws_url"], "")
+
+    async def test_create_page_without_target_id_raises(self):
+        async with FakeCDPServer() as srv:   # createTarget 回 {} → 沒有 targetId
+            async def fake_ws(home_root=None, timeout=2.0):
+                return srv.url, "http://127.0.0.1:9333"
+            with patch.object(blv, "browser_ws_url", fake_ws):
+                with self.assertRaises(blv.CDPError):
+                    await blv.create_page("https://z.test", home_root=_TMP)
+
+    async def test_close_page_refusal_raises(self):
+        async with FakeCDPServer(results={"Target.closeTarget":
+                                          {"success": False}}) as srv:
+            async def fake_ws(home_root=None, timeout=2.0):
+                return srv.url, "http://127.0.0.1:9333"
+            with patch.object(blv, "browser_ws_url", fake_ws):
+                with self.assertRaises(blv.CDPError):
+                    await blv.close_page("GONE", home_root=_TMP)
+
+    async def test_history_go_stops_at_the_edge(self):
+        hist = {"currentIndex": 0,
+                "entries": [{"id": 1, "url": "a"}, {"id": 2, "url": "b"}]}
+        async with FakeCDPServer(results={"Page.getNavigationHistory": hist}) as srv:
+            async with blv.CDPPage(srv.url) as cdp:
+                self.assertFalse(await blv.history_go(cdp, -1),
+                                 "已經在第一筆 → 回 False,這是狀態不是錯誤")
+                self.assertTrue(await blv.history_go(cdp, +1))
+        self.assertEqual(dict(srv.commands)["Page.navigateToHistoryEntry"],
+                         {"entryId": 2})
+
+
+class TabEndpointTest(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self):
+        blv._TAKEOVER.clear()
+
+    async def test_new_marks_takeover_and_hides_ws_url(self):
+        async def fake_create(url="about:blank", home_root=None, **kw):
+            return {"id": "NEW1", "title": "登入頁", "url": url,
+                    "ws_url": "ws://127.0.0.1:9/devtools/page/NEW1"}
+        with patch.object(blv, "create_page", fake_create):
+            out = await bridge.v2_browser_new(
+                _FakeReq(body={"url": "accounts.example.com"}))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["session"],
+                         {"id": "NEW1", "title": "登入頁",
+                          "url": "https://accounts.example.com",
+                          "ready": True, "takeover": True},
+                         "ws_url 是內部把手,不准外漏")
+        self.assertTrue(blv.takeover_active("NEW1"),
+                        "使用者開的分頁,agent 不該立刻接手")
+
+    async def test_new_rejects_dangerous_url_with_400(self):
+        with self.assertRaises(HTTPException) as ctx:
+            await bridge.v2_browser_new(_FakeReq(body={"url": "file:///etc/passwd"}))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    async def test_new_cdp_unreachable_is_503(self):
+        async def boom(url="about:blank", home_root=None, **kw):
+            raise blv.CDPUnreachable("Chrome 沒開")
+        with patch.object(blv, "create_page", boom):
+            with self.assertRaises(HTTPException) as ctx:
+                await bridge.v2_browser_new(_FakeReq(body={}))
+        self.assertEqual(ctx.exception.status_code, 503)
+
+    async def test_navigate_sends_page_navigate_and_marks_takeover(self):
+        async with FakeCDPServer() as srv:
+            async def fake_find(tid, home_root=None, timeout=2.0):
+                return _fake_page(srv.url)
+            with patch.object(blv, "find_page", fake_find):
+                out = await bridge.v2_browser_navigate(
+                    "TARGET1", _FakeReq(body={"url": "example.com/login"}))
+        self.assertEqual((out["type"], out["moved"]), ("navigate", True))
+        self.assertEqual(dict(srv.commands)["Page.navigate"],
+                         {"url": "https://example.com/login"})
+        self.assertTrue(blv.takeover_active("TARGET1"))
+
+    async def test_navigate_back_at_edge_reports_not_moved(self):
+        hist = {"currentIndex": 0, "entries": [{"id": 7, "url": "a"}]}
+        async with FakeCDPServer(results={"Page.getNavigationHistory": hist}) as srv:
+            async def fake_find(tid, home_root=None, timeout=2.0):
+                return _fake_page(srv.url)
+            with patch.object(blv, "find_page", fake_find):
+                out = await bridge.v2_browser_navigate(
+                    "TARGET1", _FakeReq(body={"type": "back"}))
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["moved"], "走到底是狀態,不是 4xx")
+
+    async def test_navigate_bad_type_is_400(self):
+        with self.assertRaises(HTTPException) as ctx:
+            await bridge.v2_browser_navigate(
+                "TARGET1", _FakeReq(body={"type": "teleport"}))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    async def test_navigate_busy_target_is_409(self):
+        """webSocketDebuggerUrl 空=已有別的 debugger 掛著,要講清楚不是 404。"""
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return {"id": "TARGET1", "title": "", "url": "about:blank",
+                    "ws_url": ""}
+        with patch.object(blv, "find_page", fake_find):
+            with self.assertRaises(HTTPException) as ctx:
+                await bridge.v2_browser_navigate(
+                    "TARGET1", _FakeReq(body={"type": "reload"}))
+        self.assertEqual(ctx.exception.status_code, 409)
+
+    async def test_close_unknown_target_is_404_not_success(self):
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return None
+        with patch.object(blv, "find_page", fake_find):
+            with self.assertRaises(HTTPException) as ctx:
+                await bridge.v2_browser_close("GONE", _FakeReq())
+        self.assertEqual(ctx.exception.status_code, 404)
+
+    async def test_close_releases_takeover(self):
+        blv.takeover_mark("TARGET1")
+
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return _fake_page("ws://127.0.0.1:9/devtools/page/TARGET1")
+
+        async def fake_close(tid, home_root=None, **kw):
+            return None
+        with patch.object(blv, "find_page", fake_find), \
+             patch.object(blv, "close_page", fake_close):
+            out = await bridge.v2_browser_close("TARGET1", _FakeReq())
+        self.assertTrue(out["ok"])
+        self.assertFalse(blv.takeover_active("TARGET1"),
+                         "分頁都關了,記號不該留著擋 agent")
+
+    async def test_capability_declares_tabs(self):
+        caps = bridge._browser_liveview_capabilities()
+        self.assertEqual(caps["tabs"]["navigate"], list(blv.NAV_TYPES))
+        self.assertTrue(caps["tabs"]["create"] and caps["tabs"]["close"])
+        self.assertEqual(caps["tabs"]["schemes"], ["http", "https"])
+
+
+class UrlHostTest(unittest.TestCase):
+    def test_only_host_survives(self):
+        self.assertEqual(
+            blv.url_host("https://accounts.example.com/o/oauth2?code=SECRET"),
+            "accounts.example.com",
+            "日誌只能記主機名 —— 查詢字串裡是 OAuth code/state")
+        self.assertEqual(blv.url_host("about:blank"), "")
+        self.assertEqual(blv.url_host(None), "")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── 手機視窗模擬(「為什麼像遠端操作桌面」的解法) ─────────────────────────
+
+class MobileViewportTest(unittest.IsolatedAsyncioTestCase):
+    async def test_override_issues_metrics_touch_and_ua(self):
+        async with FakeCDPServer() as srv:
+            async with blv.CDPPage(srv.url) as page:
+                await blv.apply_mobile_viewport(page, width=390, height=844, scale=3)
+        cmds = dict(srv.commands)
+        self.assertIn("Emulation.setDeviceMetricsOverride", cmds)
+        metrics = cmds["Emulation.setDeviceMetricsOverride"]
+        self.assertEqual((metrics["width"], metrics["height"]), (390, 844))
+        self.assertEqual(metrics["deviceScaleFactor"], 3.0)
+        self.assertTrue(metrics["mobile"], "mobile=False 的話頁面還是排桌面版")
+        # 觸控:沒有它,頁面走 hover/mouse 分支,手機版選單常常點不開。
+        self.assertTrue(cmds["Emulation.setTouchEmulationEnabled"]["enabled"])
+        self.assertIn("iPhone", cmds["Emulation.setUserAgentOverride"]["userAgent"])
+
+    async def test_stream_applies_override_only_when_asked(self):
+        """`?mobile=1` 才套。**不給就不碰遠端視窗** —— 同一顆 Chrome 是
+        agent 在用的,手機來看一眼不該把 agent 的版面改掉。"""
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return _fake_page(srv.url)
+
+        async with FakeCDPServer(frames=1) as srv:
+            sock = _StreamSocket()
+            with patch.object(blv, "find_page", fake_find):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+            await asyncio.wait_for(srv.closed.wait(), 5)
+            self.assertNotIn("Emulation.setDeviceMetricsOverride", srv.methods())
+
+        async with FakeCDPServer(frames=1) as srv:
+            sock = _StreamSocket()
+            sock.query_params = {"mobile": "1", "vw": "402", "vh": "874",
+                                 "dpr": "3", "max_width": "1206", "quality": "55"}
+            with patch.object(blv, "find_page", fake_find):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+            await asyncio.wait_for(srv.closed.wait(), 5)
+            cmds = dict(srv.commands)
+            self.assertEqual((cmds["Emulation.setDeviceMetricsOverride"]["width"],
+                              cmds["Emulation.setDeviceMetricsOverride"]["height"]),
+                             (402, 874))
+            # 幀參數也要一路帶到 CDP:照實際要畫的大小要,不白拿 1200px 再縮。
+            self.assertEqual(cmds["Page.startScreencast"]["maxWidth"], 1206)
+            self.assertEqual(cmds["Page.startScreencast"]["quality"], 55)
+
+    async def test_override_failure_does_not_kill_the_stream(self):
+        """視窗模擬失敗只是版面醜,不該讓整條串流死掉 —— 但要留痕。"""
+        async def boom(*a, **kw):
+            raise blv.CDPError("nope")
+
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return _fake_page(srv.url)
+
+        async with FakeCDPServer(frames=2) as srv:
+            sock = _StreamSocket()
+            sock.query_params = {"mobile": "1"}
+            with patch.object(blv, "find_page", fake_find), \
+                 patch.object(blv, "apply_mobile_viewport", boom):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+            await asyncio.wait_for(srv.closed.wait(), 5)
+        self.assertEqual([f["seq"] for f in sock.frames if f["type"] == "frame"],
+                         [1, 2], "套不上視窗也要照樣有畫面")
+
+    def test_capability_declares_viewport(self):
+        caps = bridge._browser_liveview_capabilities()
+        self.assertTrue(caps["viewport"]["mobile"])
+        self.assertEqual(caps["viewport"]["params"], ["vw", "vh", "dpr"])
+
+    async def test_mouse_to_touch_conversion_requested(self):
+        """我們的 tap 是 dispatchMouseEvent;只聽 touch 的頁面收不到滑鼠,
+        所以要請 Chrome 把滑鼠事件轉成 touch。"""
+        async with FakeCDPServer() as srv:
+            async with blv.CDPPage(srv.url) as page:
+                warns = await blv.apply_mobile_viewport(page, width=390, height=844)
+        self.assertEqual(warns, [])
+        self.assertIn("Emulation.setEmitTouchEventsForMouse", srv.methods())

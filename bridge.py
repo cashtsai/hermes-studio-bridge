@@ -15011,6 +15011,18 @@ def _browser_liveview_capabilities() -> dict:
         "input": list(browser_liveview.INPUT_TYPES),
         "takeover": "advisory",
         "takeover_window_s": browser_liveview.TAKEOVER_WINDOW_S,
+        # 分頁生命週期(2026-12-02):app 要能自己新開/導航/關閉,不必等 agent
+        # 開頁。舊版 app 讀不到這塊就只會看到既有分頁 —— 優雅退化,不會壞。
+        "tabs": {
+            "create": True,
+            "close": True,
+            "navigate": list(browser_liveview.NAV_TYPES),
+            "schemes": ["http", "https"],
+        },
+        # 手機視窗模擬(2026-12-02):stream 帶 `?mobile=1&vw=&vh=&dpr=`,
+        # 遠端就用手機寬度排版 —— 「像遠端操作桌面」的解法。只套在那條
+        # debugger session,agent 的分頁不受影響。
+        "viewport": {"mobile": True, "params": ["vw", "vh", "dpr"]},
     }
 
 
@@ -15070,6 +15082,135 @@ async def v2_browser_input(target_id: str, request: Request):
     _log_event("browser_input", target=_short_hash(target_id),
                kind=str(body.get("type"))[:16])  # 不記座標/文字內容
     return {"ok": True, "takeover_until": takeover_until}
+
+
+def _browser_body(request_json) -> dict:
+    """已經 await 好的 body → dict。非 dict(清單、字串)當空 body,不是錯誤
+    ——「給錯型別」與「沒給」對這幾支的語意一樣:用預設值。"""
+    return request_json if isinstance(request_json, dict) else {}
+
+
+async def _browser_json(request: Request) -> dict:
+    """body 可以不給(`POST /new` 不帶 body 就是開空白分頁);**給了就必須是
+    合法 JSON**。先看有沒有 body 再決定解析,才不會把「壞 body」靜默當成
+    「沒給 body」—— 那種吞法會讓 app 的錯字變成「開了一個空白頁」。"""
+    raw = await request.body()
+    if not (raw or b"").strip():
+        return {}
+    try:
+        return _browser_body(json.loads(raw))
+    except Exception as exc:  # noqa: BLE001 — 壞 body 一律 400,並留痕
+        _log_event("browser_body_bad_json", error=type(exc).__name__)
+        raise http_err(400, "BROWSER_BAD_JSON", "body 不是合法 JSON")
+
+
+def _browser_page_or_err(page, target_id: str) -> dict:
+    if page is None:
+        raise http_err(404, "BROWSER_TARGET_NOT_FOUND",
+                       f"找不到分頁 {target_id}(可能已被關掉)")
+    if not page.get("ws_url"):
+        raise http_err(409, "BROWSER_TARGET_BUSY",
+                       f"分頁 {target_id} 已有別的 debugger 掛著,接不進去")
+    return page
+
+
+@app.post("/app/v2/browser/new")
+async def v2_browser_new(request: Request):
+    """新開一個瀏覽器分頁(body: `{"url"?: "..."}`,不給就是 about:blank)。
+
+    「Pocket 自己就是瀏覽器」的入口 —— 不必等 agent 剛好開頁。新分頁一出生
+    就蓋 takeover 記號:它是使用者開的,agent 不該立刻接手(契約 §20)。"""
+    _check_auth(request)
+    if not _browser_liveview_enabled():
+        raise http_err(403, "BROWSER_LIVEVIEW_DISABLED", "瀏覽器即時檢視已停用")
+    body = await _browser_json(request)
+    try:
+        url = browser_liveview.normalize_target_url(body.get("url"))
+    except ValueError as e:
+        raise http_err(400, "BROWSER_URL_INVALID", str(e))
+    try:
+        page = await browser_liveview.create_page(url, home_root=HOME_ROOT)
+    except browser_liveview.CDPUnreachable as e:
+        raise http_err(503, "BROWSER_CDP_UNREACHABLE",
+                       "agent Chrome 的 CDP 不可達", str(e))
+    except browser_liveview.CDPError as e:
+        raise http_err(502, "BROWSER_CDP_ERROR", "Chrome 拒絕開新分頁", str(e))
+    takeover_until = browser_liveview.takeover_mark(page["id"])
+    # 只記主機名:完整網址的查詢字串常帶一次性 token(OAuth code/state)。
+    _log_event("browser_tab_new", target=_short_hash(page["id"]),
+               host=browser_liveview.url_host(page.get("url")))
+    return {"ok": True, "takeover_until": takeover_until,
+            "session": {"id": page["id"], "title": page.get("title") or "",
+                        "url": page.get("url") or "",
+                        "ready": bool(page.get("ws_url")),
+                        "takeover": True}}
+
+
+@app.post("/app/v2/browser/{target_id}/navigate")
+async def v2_browser_navigate(target_id: str, request: Request):
+    """導航某個分頁:`{"type": "navigate"|"reload"|"back"|"forward", "url"?}`。
+
+    `moved=false` 只出現在 back/forward 走到底 —— 那是狀態,不是錯誤,app
+    該顯示「到底了」而不是跳紅字。"""
+    _check_auth(request)
+    if not _browser_liveview_enabled():
+        raise http_err(403, "BROWSER_LIVEVIEW_DISABLED", "瀏覽器即時檢視已停用")
+    body = await _browser_json(request)
+    try:
+        kind, url = browser_liveview.navigation_request(body)
+    except ValueError as e:
+        raise http_err(400, "BROWSER_NAV_INVALID", str(e))
+    try:
+        page = await browser_liveview.find_page(target_id, home_root=HOME_ROOT)
+    except browser_liveview.CDPUnreachable as e:
+        raise http_err(503, "BROWSER_CDP_UNREACHABLE",
+                       "agent Chrome 的 CDP 不可達", str(e))
+    page = _browser_page_or_err(page, target_id)
+    takeover_until = browser_liveview.takeover_mark(target_id)
+    moved = True
+    try:
+        async with browser_liveview.CDPPage(page["ws_url"]) as cdp:
+            if kind == "navigate":
+                await cdp.call("Page.navigate", {"url": url}, timeout=20)
+            elif kind == "reload":
+                await cdp.call("Page.reload", {}, timeout=20)
+            else:
+                moved = await browser_liveview.history_go(
+                    cdp, -1 if kind == "back" else 1, timeout=20)
+    except browser_liveview.CDPUnreachable as e:
+        raise http_err(503, "BROWSER_CDP_UNREACHABLE", "CDP 連線中斷", str(e))
+    except browser_liveview.CDPError as e:
+        raise http_err(502, "BROWSER_CDP_ERROR", "Chrome 拒絕了導航指令", str(e))
+    _log_event("browser_navigate", target=_short_hash(target_id), kind=kind,
+               host=browser_liveview.url_host(url), moved=moved)
+    return {"ok": True, "type": kind, "moved": moved,
+            "takeover_until": takeover_until}
+
+
+@app.delete("/app/v2/browser/{target_id}")
+async def v2_browser_close(target_id: str, request: Request):
+    """關掉某個分頁。先確認它真的在清單裡 —— 不然 Chrome 的「關不掉」與
+    「本來就沒這頁」會回成同一種錯,app 分不出要不要重整清單。"""
+    _check_auth(request)
+    if not _browser_liveview_enabled():
+        raise http_err(403, "BROWSER_LIVEVIEW_DISABLED", "瀏覽器即時檢視已停用")
+    try:
+        page = await browser_liveview.find_page(target_id, home_root=HOME_ROOT)
+    except browser_liveview.CDPUnreachable as e:
+        raise http_err(503, "BROWSER_CDP_UNREACHABLE",
+                       "agent Chrome 的 CDP 不可達", str(e))
+    if page is None:
+        raise http_err(404, "BROWSER_TARGET_NOT_FOUND",
+                       f"找不到分頁 {target_id}(可能已被關掉)")
+    try:
+        await browser_liveview.close_page(target_id, home_root=HOME_ROOT)
+    except browser_liveview.CDPUnreachable as e:
+        raise http_err(503, "BROWSER_CDP_UNREACHABLE", "CDP 連線中斷", str(e))
+    except browser_liveview.CDPError as e:
+        raise http_err(502, "BROWSER_CDP_ERROR", "Chrome 拒絕關閉分頁", str(e))
+    browser_liveview.takeover_release(target_id)
+    _log_event("browser_tab_close", target=_short_hash(target_id))
+    return {"ok": True}
 
 
 @app.websocket("/app/v2/browser/{target_id}/stream")
@@ -15147,6 +15288,23 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
                    error=type(exc).__name__, target=_short_hash(target_id))
         await cdp.close()
         return
+    # 手機視窗模擬(`?mobile=1&vw=&vh=&dpr=`)—— opt-in,只套在這條 session。
+    # 不給就維持桌面版面(agent 自己在用的那些分頁、舊版 app 一律不受影響)。
+    if (qp.get("mobile") or "") in ("1", "true", "yes"):
+        try:
+            warnings = await browser_liveview.apply_mobile_viewport(
+                cdp,
+                width=_qint("vw", 390, 280, 1280),
+                height=_qint("vh", 844, 320, 2560),
+                scale=_qint("dpr", 2, 1, 3))
+            if warnings:
+                # 主要的尺寸套上了,只是某條附屬指令這版 Chrome 沒有。
+                _log_event("browser_viewport_partial",
+                           missing=",".join(warnings),
+                           target=_short_hash(target_id))
+        except Exception as exc:  # noqa: BLE001 — 退回桌面版面繼續串流,但留痕
+            _log_event("browser_viewport_override_failed",
+                       error=type(exc).__name__, target=_short_hash(target_id))
     cast = asyncio.create_task(browser_liveview.run_screencast(
         cdp, send_json,
         quality=_qint("quality", 60, 10, 90),
@@ -33681,8 +33839,10 @@ async def capabilities(request: Request):
                           "/app/v2/hermes/media-settings",
                           "/app/v2/sessions/{id}/approve", "/app/v1/terminal",
                           "/app/v2/browser/sessions",
+                          "/app/v2/browser/new",
                           "/app/v2/browser/{id}/stream",
                           "/app/v2/browser/{id}/input",
+                          "/app/v2/browser/{id}/navigate",
                           "/app/v2/taskboard",
                           "/app/v1/usage", "/app/v1/dashboard",
                           "/app/v1/openclaw/config",

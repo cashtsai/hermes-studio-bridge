@@ -139,27 +139,38 @@ def _page_rows(data) -> list[dict]:
     return out
 
 
-async def fetch_pages(home_root: str | None = None,
-                      timeout: float = 2.0) -> tuple[str, str, list[dict]]:
-    """回 (base, source, pages)。所有候選都不可達 → raise CDPUnreachable,
-    錯誤訊息逐候選列明(「不可達」必須講得出是哪裡、為什麼,不准靜默)。"""
+async def _cdp_json(path: str, home_root: str | None = None,
+                    timeout: float = 2.0) -> tuple[str, str, object]:
+    """`GET {base}{path}` 逐候選試 → (base, source, payload)。所有候選都不可達
+    → raise CDPUnreachable,錯誤訊息逐候選列明(「不可達」必須講得出是哪裡、
+    為什麼,不准靜默)。
+
+    `/json/list`(列分頁)與 `/json/version`(拿 browser 級 WS)共用同一套
+    候選探測 —— 抄第二份的下場是兩邊的優先序慢慢發散。"""
     import httpx
     bases, source = cdp_base_candidates(home_root)
     errors: list[str] = []
     async with httpx.AsyncClient(timeout=timeout) as client:
         for base in bases:
             try:
-                r = await client.get(base + "/json/list")
+                r = await client.get(base + path)
                 r.raise_for_status()
-                data = r.json()
+                payload = r.json()
             except Exception as e:  # noqa: BLE001 — 逐候選記錄,最後統一上報
                 errors.append(f"{base}: {type(e).__name__}: {e}")
                 continue
-            return base, source, _page_rows(data)
+            return base, source, payload
     raise CDPUnreachable(
         "agent Chrome 的 CDP debug 端口不可達(Chrome 沒開或沒開 debug port):"
         + "; ".join(errors),
         source=source, candidates=bases)
+
+
+async def fetch_pages(home_root: str | None = None,
+                      timeout: float = 2.0) -> tuple[str, str, list[dict]]:
+    """回 (base, source, pages)。CDP 不可達 → raise CDPUnreachable。"""
+    base, source, data = await _cdp_json("/json/list", home_root, timeout)
+    return base, source, _page_rows(data)
 
 
 async def find_page(target_id: str, home_root: str | None = None,
@@ -291,6 +302,59 @@ class CDPPage:
 
 # ── screencast 轉發 ──────────────────────────────────────────────────────────
 
+# 手機視窗模擬 —— 「為什麼看起來像遠端桌面」的真正答案
+#
+# 機主 2026-12-02 實測回報:「瀏覽的時候有點慢有點像是遠端操作桌面的感覺」。
+# 真因不是幀流慢,是**遠端那顆 Chrome 用桌面寬度排版**:1200px 的桌面版面
+# 壓進 390pt 的手機螢幕,字小到要放大平移 —— 那個「要對著一台別人的電腦
+# 操作」的感覺就是這樣來的,不是延遲。
+#
+# `Emulation.setDeviceMetricsOverride` 讓遠端用手機寬度重新排版,頁面會直接
+# 吐出 mobile 版面(provider 的登入頁尤其明顯:本來就有手機版)。順帶把幀
+# 的像素量砍掉一大半 —— 390×844@2 的畫面遠小於 1200×1200。
+#
+# **只套在這條 debugger session 上**:override 綁在 CDP session,app 一斷線
+# 自動還原,agent 自己開的分頁與 Hermes 的 browser 工具完全不受影響。這是
+# 刻意的 —— 共用同一顆 Chrome,不能讓手機來看一眼就把 agent 的視窗改了。
+MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+             "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 "
+             "Mobile/15E148 Safari/604.1")
+
+
+async def apply_mobile_viewport(page: CDPPage, *, width: int, height: int,
+                                scale: float = 2.0, user_agent: bool = True,
+                                timeout: float = 10.0) -> list[str]:
+    """把這條 CDP session 的視窗改成手機尺寸(+ 觸控 + 手機 UA)。
+
+    失敗不致命:視窗模擬只是「好看好用」,拿不到就退回桌面版面繼續串流,
+    使用者看得到畫面比看不到好。但**一定留痕** —— 靜默失敗會變成「為什麼
+    有時候是手機版有時候不是」這種查不動的鬼故事。本模組刻意不帶 logger
+    (bridge 才有),所以把「哪條沒套上」當回傳值交出去,由呼叫端記。
+    """
+    warnings: list[str] = []
+    await page.call("Emulation.setDeviceMetricsOverride", {
+        "width": int(width), "height": int(height),
+        "deviceScaleFactor": float(scale), "mobile": True,
+    }, timeout=timeout)
+    # 觸控:沒有它,頁面走 hover/mouse 分支,手機版選單常常點不開。
+    await page.call("Emulation.setTouchEmulationEnabled",
+                    {"enabled": True, "maxTouchPoints": 1}, timeout=timeout)
+    # 我們的 tap 是 Input.dispatchMouseEvent(§20.4 單一入口)。只聽 touch
+    # 事件的頁面收不到 mouse —— 這條把 dispatch 出去的滑鼠事件轉成 touch。
+    # 它是比較老的 CDP 指令,不保證每版 Chrome 都在:**失敗只退回滑鼠事件,
+    # 不要連帶把已經套好的視窗尺寸一起放棄**(所以單獨 try,而且留痕)。
+    try:
+        await page.call("Emulation.setEmitTouchEventsForMouse",
+                        {"enabled": True, "configuration": "mobile"},
+                        timeout=timeout)
+    except (CDPError, CDPUnreachable) as exc:
+        warnings.append(f"emit_touch_for_mouse:{type(exc).__name__}")
+    if user_agent:
+        await page.call("Emulation.setUserAgentOverride",
+                        {"userAgent": MOBILE_UA}, timeout=timeout)
+    return warnings
+
+
 async def run_screencast(page: CDPPage, send_json, *, quality: int = 60,
                          max_width: int = 1200, max_height: int = 1200,
                          every_nth: int = 1) -> int:
@@ -391,6 +455,134 @@ def input_commands(body: dict) -> list[tuple[str, dict]]:
             raise ValueError("text 超過 4096 字")
         return [("Input.insertText", {"text": text})]
     raise ValueError(f"未知輸入型別 {kind!r}(支援:{'/'.join(INPUT_TYPES)})")
+
+
+# ── 分頁生命週期(新開 / 導航 / 關閉)─────────────────────────────────────────
+#
+# 為什麼要有這塊:只有「列既有分頁」的話,Pocket 只能等 agent 剛好開了頁才
+# 有東西看。機主 2026-12-02 要的是「像現有的 SHELL 那樣新開或接續上一個」,
+# 目的是**從手機完成只能在這台主機做的事** —— 首要用例是遠端授權登入各家
+# provider。所以分頁要能自己開、自己打網址。
+#
+# 分層:`Target.*`(開/關)是 **browser 級**指令,必須走 /json/version 給的
+# browser WS;`Page.*`(導航)是分頁級,走該分頁自己的 WS。發錯層 Chrome 會
+# 回「'Target.createTarget' wasn't found」,很難從症狀看出是層搞錯了。
+
+NAV_TYPES = ("navigate", "reload", "back", "forward")
+
+_URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
+_SAFE_SCHEME_PREFIXES = ("http://", "https://")
+
+
+def normalize_target_url(raw) -> str:
+    """位址欄輸入 → 可導航的 URL。不合法 raise ValueError(訊息直接給人看)。
+
+    - 空的 → ``about:blank``(新開空白分頁)
+    - 沒有 scheme → 補 ``https://``(使用者打 `example.com` 是常態)
+    - 只放行 http/https 與 about:blank。擋掉的幾類都有具體理由:``file://``
+      會把本機檔案系統端到手機上;``javascript:`` 是對當前頁的注入面;
+      ``chrome://``/``devtools://``/``data:`` 是瀏覽器內部面(含設定頁與既有
+      debugger 面),不該被遠端驅動。
+    """
+    url = str(raw or "").strip()
+    if not url or url.lower() == "about:blank":
+        return "about:blank"
+    if not _URL_SCHEME_RE.match(url):
+        url = "https://" + url
+    if not url.lower().startswith(_SAFE_SCHEME_PREFIXES):
+        raise ValueError(
+            f"只接受 http/https 網址(收到 {url.split(':', 1)[0]}:)")
+    return url
+
+
+def navigation_request(body: dict) -> tuple[str, str]:
+    """導航 body → (type, url)。url 只有 ``navigate`` 用得到,其餘回空字串。"""
+    body = body if isinstance(body, dict) else {}
+    kind = str(body.get("type") or "navigate").strip().lower()
+    if kind not in NAV_TYPES:
+        raise ValueError(
+            f"不支援的導航動作:{kind}(可用:{', '.join(NAV_TYPES)})")
+    if kind != "navigate":
+        return kind, ""
+    url = normalize_target_url(body.get("url"))
+    if url == "about:blank":
+        raise ValueError("navigate 要給網址")
+    return kind, url
+
+
+def url_host(url) -> str:
+    """只取主機名 —— 日誌不准記完整網址:查詢字串裡常有一次性 token
+    (OAuth 的 code/state 就是),那是這條路最可能洩的東西。"""
+    from urllib.parse import urlsplit
+    try:
+        return urlsplit(str(url or "")).hostname or ""
+    except ValueError:
+        return ""
+
+
+async def browser_ws_url(home_root: str | None = None,
+                         timeout: float = 2.0) -> tuple[str, str]:
+    """回 (browser 級 CDP WS url, base)。"""
+    base, _source, data = await _cdp_json("/json/version", home_root, timeout)
+    ws = str((data or {}).get("webSocketDebuggerUrl") or "") \
+        if isinstance(data, dict) else ""
+    if not ws:
+        raise CDPUnreachable(
+            f"{base}/json/version 沒有 webSocketDebuggerUrl —— 這個端口上的"
+            "東西不是 Chrome 的 DevTools 面(機主 2026-12-02 踩到:日常 Chrome "
+            "用預設側寫時會佔著 9222 但拒開 DevTools,/json/* 全 404)",
+            source="version", candidates=[base])
+    return ws, base
+
+
+async def create_page(url="about:blank", home_root: str | None = None, *,
+                      timeout: float = 4.0, connect=None) -> dict:
+    """新開分頁 → 回 `/json/list` 裡**那一列真實的列**(含 ws_url)。
+
+    回列表裡的列而不是自己拼一個:app 下一步要拿 ws_url 接幀流,拼出來的
+    若與列表對不上(Chrome 版本差異),使用者得到的是一顆死按鈕。
+    """
+    target = normalize_target_url(url)
+    ws_url, _base = await browser_ws_url(home_root, timeout)
+    async with CDPPage(ws_url, connect=connect) as browser:
+        result = await browser.call("Target.createTarget", {"url": target},
+                                    timeout=timeout + 6)
+    tid = str(result.get("targetId") or "")
+    if not tid:
+        raise CDPError("Target.createTarget 沒有回 targetId")
+    _base2, _source, pages = await fetch_pages(home_root, timeout=timeout)
+    for page in pages:
+        if page["id"] == tid:
+            return page
+    # Chrome 已經建好、但 /json/list 還沒反映的極短競態。回最小列讓 app 拿到
+    # id 去重試 —— ws_url 給空字串,**不假裝接得上**。
+    return {"id": tid, "title": "", "url": target, "ws_url": ""}
+
+
+async def close_page(target_id: str, home_root: str | None = None, *,
+                     timeout: float = 4.0, connect=None) -> None:
+    """關分頁。Chrome 說關不掉就 raise CDPError —— 「關了一個不存在的分頁」
+    不准回成功,否則 app 的分頁清單會跟實際長期不一致。"""
+    ws_url, _base = await browser_ws_url(home_root, timeout)
+    async with CDPPage(ws_url, connect=connect) as browser:
+        result = await browser.call("Target.closeTarget",
+                                    {"targetId": target_id},
+                                    timeout=timeout + 2)
+    if result.get("success") is False:
+        raise CDPError(f"Target.closeTarget 拒絕關閉 {target_id}")
+
+
+async def history_go(page: CDPPage, delta: int, *, timeout: float = 10.0) -> bool:
+    """上一頁/下一頁。CDP **沒有** goBack/goForward —— 要自己讀導航歷史再跳
+    entry。回 False = 那個方向沒有歷史(app 顯示到底了,這不是錯誤)。"""
+    hist = await page.call("Page.getNavigationHistory", timeout=timeout)
+    entries = hist.get("entries") or []
+    idx = int(hist.get("currentIndex") or 0) + delta
+    if not (0 <= idx < len(entries)):
+        return False
+    await page.call("Page.navigateToHistoryEntry",
+                    {"entryId": entries[idx].get("id")}, timeout=timeout)
+    return True
 
 
 # ── 接管(takeover)記號 ──────────────────────────────────────────────────────
