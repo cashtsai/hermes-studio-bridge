@@ -15292,11 +15292,16 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
     # 不給就維持桌面版面(agent 自己在用的那些分頁、舊版 app 一律不受影響)。
     if (qp.get("mobile") or "") in ("1", "true", "yes"):
         try:
-            await browser_liveview.apply_mobile_viewport(
+            warnings = await browser_liveview.apply_mobile_viewport(
                 cdp,
                 width=_qint("vw", 390, 280, 1280),
                 height=_qint("vh", 844, 320, 2560),
                 scale=_qint("dpr", 2, 1, 3))
+            if warnings:
+                # 主要的尺寸套上了,只是某條附屬指令這版 Chrome 沒有。
+                _log_event("browser_viewport_partial",
+                           missing=",".join(warnings),
+                           target=_short_hash(target_id))
         except Exception as exc:  # noqa: BLE001 — 退回桌面版面繼續串流,但留痕
             _log_event("browser_viewport_override_failed",
                        error=type(exc).__name__, target=_short_hash(target_id))

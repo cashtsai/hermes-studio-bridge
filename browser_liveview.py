@@ -323,13 +323,15 @@ MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
 
 async def apply_mobile_viewport(page: CDPPage, *, width: int, height: int,
                                 scale: float = 2.0, user_agent: bool = True,
-                                timeout: float = 10.0) -> None:
+                                timeout: float = 10.0) -> list[str]:
     """把這條 CDP session 的視窗改成手機尺寸(+ 觸控 + 手機 UA)。
 
     失敗不致命:視窗模擬只是「好看好用」,拿不到就退回桌面版面繼續串流,
     使用者看得到畫面比看不到好。但**一定留痕** —— 靜默失敗會變成「為什麼
-    有時候是手機版有時候不是」這種查不動的鬼故事。
+    有時候是手機版有時候不是」這種查不動的鬼故事。本模組刻意不帶 logger
+    (bridge 才有),所以把「哪條沒套上」當回傳值交出去,由呼叫端記。
     """
+    warnings: list[str] = []
     await page.call("Emulation.setDeviceMetricsOverride", {
         "width": int(width), "height": int(height),
         "deviceScaleFactor": float(scale), "mobile": True,
@@ -337,9 +339,20 @@ async def apply_mobile_viewport(page: CDPPage, *, width: int, height: int,
     # 觸控:沒有它,頁面走 hover/mouse 分支,手機版選單常常點不開。
     await page.call("Emulation.setTouchEmulationEnabled",
                     {"enabled": True, "maxTouchPoints": 1}, timeout=timeout)
+    # 我們的 tap 是 Input.dispatchMouseEvent(§20.4 單一入口)。只聽 touch
+    # 事件的頁面收不到 mouse —— 這條把 dispatch 出去的滑鼠事件轉成 touch。
+    # 它是比較老的 CDP 指令,不保證每版 Chrome 都在:**失敗只退回滑鼠事件,
+    # 不要連帶把已經套好的視窗尺寸一起放棄**(所以單獨 try,而且留痕)。
+    try:
+        await page.call("Emulation.setEmitTouchEventsForMouse",
+                        {"enabled": True, "configuration": "mobile"},
+                        timeout=timeout)
+    except (CDPError, CDPUnreachable) as exc:
+        warnings.append(f"emit_touch_for_mouse:{type(exc).__name__}")
     if user_agent:
         await page.call("Emulation.setUserAgentOverride",
                         {"userAgent": MOBILE_UA}, timeout=timeout)
+    return warnings
 
 
 async def run_screencast(page: CDPPage, send_json, *, quality: int = 60,

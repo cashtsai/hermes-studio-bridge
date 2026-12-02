@@ -804,3 +804,12 @@ class MobileViewportTest(unittest.IsolatedAsyncioTestCase):
         caps = bridge._browser_liveview_capabilities()
         self.assertTrue(caps["viewport"]["mobile"])
         self.assertEqual(caps["viewport"]["params"], ["vw", "vh", "dpr"])
+
+    async def test_mouse_to_touch_conversion_requested(self):
+        """我們的 tap 是 dispatchMouseEvent;只聽 touch 的頁面收不到滑鼠,
+        所以要請 Chrome 把滑鼠事件轉成 touch。"""
+        async with FakeCDPServer() as srv:
+            async with blv.CDPPage(srv.url) as page:
+                warns = await blv.apply_mobile_viewport(page, width=390, height=844)
+        self.assertEqual(warns, [])
+        self.assertIn("Emulation.setEmitTouchEventsForMouse", srv.methods())
