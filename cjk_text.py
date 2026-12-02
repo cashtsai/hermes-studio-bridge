@@ -44,7 +44,7 @@ import unicodedata
 # preamble 就會讓所有行號偏移一行,排查腳本時非常難受。
 #
 # 現狀(2026-11-17):**bridge 目前沒有任何起 pwsh/powershell 的路徑** ——
-# 互動式 shell 一律走 POSIX `pty.openpty()`(見 bridge.py 的 _TerminalSession
+# 互動式 shell 一律走 POSIX `pty.openpty()`(見 bridge.py 的 app_v1_terminal
 # 與 app_v1_terminal),Windows 支援只到「WSL 裡跑 bridge」這一層,自架安裝器
 # (deploy/selfhost-install.sh)只是**印出** netsh/wsl 指令給使用者自己貼到
 # PowerShell,bridge 自己不執行。

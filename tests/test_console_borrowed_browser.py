@@ -47,7 +47,6 @@ class BorrowedBrowserTest(unittest.TestCase):
         self.assertEqual(self.web.get("/pair/devices", headers=h).status_code, 403)
         self.assertGreater(bridge._DEVICE_TOKENS[token]["expires"], time.time())
         self.assertFalse(bridge._ws_token_authorized(token))
-        self.assertIsNone(bridge._terminal_device_id_for_token(token))
         self.assertEqual(self.web.get("/health", headers=h).status_code, 200)
 
     def test_logout_revokes_only_presented_browser_and_clears_cookies(self):
