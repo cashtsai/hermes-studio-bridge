@@ -2758,6 +2758,21 @@ provider 會讓他以為還在 CC 上,然後困惑為什麼風格變了 —— �
 
 ## 20. Agent 瀏覽器即時檢視(`/app/v2/browser/*`,2026-11-29)
 
+> ## ⚠️ 已退役(2026-12-03)—— 預設關閉,app 側客戶端已移除
+>
+> 機主實測 build 252 之後拍板廢棄:像素串流的手感怎麼調都還是「遠端錄影」,
+> 不是他要的「一個頁面、操作起來跟本地一樣」(那需要 DOM 鏡像,**沒有要做**)。
+>
+> - **`_browser_liveview_enabled()` 預設是 `0`** —— 六條端點一律 403
+>   `BROWSER_LIVEVIEW_DISABLED`(WS 1008)。要復活就設
+>   `POCKET_BROWSER_LIVEVIEW_ENABLED=1`,不必翻 git。
+> - **app 側整片移除**(`BrowserLiveSession` / `BrowserLiveView` /
+>   `StudioBrowserTab` + 側欄入口 + 設定列),所以這些端點目前**沒有任何消費者**。
+> - server 碼刻意留著:它會動、測試誠實,而且「**遠端登入 provider**」這個原始
+>   需求並沒有被解決,只是這個客戶端沒解決它。下面整節當**歷史與復活說明**讀,
+>   不是「現在可用的能力」。
+
+
 > **狀態:候選(candidate)** —— bridge 端已落地;app 的 liveview 面已接
 > (pa-ship #311),分頁生命週期(§20.5)的 app 面在做。
 > 形狀若因實測要改,改這裡並同步 `tests/test_browser_liveview.py`。
@@ -2786,8 +2801,10 @@ provider 會讓他以為還在 CC 上,然後困惑為什麼風格變了 —— �
   `POCKET_BROWSER_CDP_URL`(env)→ hermes `config.yaml` 的
   `browser.cdp_url` → 預設雙棧探測 `http://127.0.0.1:9222` /
   `http://[::1]:9222`。
-- 殺掉開關:`POCKET_BROWSER_LIVEVIEW_ENABLED=0` → 三端點一律
-  403 `BROWSER_LIVEVIEW_DISABLED`(WS 1008)。
+- 開關:**預設關**(2026-12-03 退役)。`POCKET_BROWSER_LIVEVIEW_ENABLED=1`
+  才開;其餘(含沒設)一律 403 `BROWSER_LIVEVIEW_DISABLED`(WS 1008)。
+  預設值本身由 `tests/test_browser_liveview.py::RetiredDefaultTest` 守 ——
+  它測的是「沒設環境變數時是關的」,不是「能不能關」。
 - **權限:三端點全部 owner 面**(`_check_auth` / WS 用
   `_ws_token_authorized`)。console 借用面(`console-remote`)的路徑
   白名單不含 `/app/v2/browser/*`,WS 端明確拒 `console-remote` scope;

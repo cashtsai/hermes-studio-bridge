@@ -33,6 +33,19 @@ import bridge  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
+# 2026-12-03 退役之後,`_browser_liveview_enabled()` 的預設是 **關**。
+# 底下第 2/3 塊(CDP 機制、bridge 接線)測的是「開著的時候要正確」,所以整個
+# 模組明確把開關打開 —— 不靠預設值。預設值本身由 RetiredDefaultTest 單獨守。
+_ENABLE = patch.dict(os.environ, {"POCKET_BROWSER_LIVEVIEW_ENABLED": "1"})
+
+
+def setUpModule():
+    _ENABLE.start()
+
+
+def tearDownModule():
+    _ENABLE.stop()
+
 
 class _FakeReq:
     """最小 Request 替身(同 test_openclaw_provider 的寫法:讀
@@ -740,10 +753,6 @@ class UrlHostTest(unittest.TestCase):
         self.assertEqual(blv.url_host(None), "")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ── 手機視窗模擬(「為什麼像遠端操作桌面」的解法) ─────────────────────────
 
 class MobileViewportTest(unittest.IsolatedAsyncioTestCase):
@@ -1030,3 +1039,60 @@ class InputChannelCapabilityTest(unittest.TestCase):
         self.assertIn("post", caps["input_channels"],
                       "POST 要留著 —— 舊 app 還在用")
         self.assertIn("still_after_ms", caps["still_frames"]["params"])
+
+
+class RetiredDefaultTest(unittest.TestCase):
+    """遠端瀏覽器已退役(2026-12-03):**沒設環境變數就必須是關的**。
+
+    這是退役唯一會安靜回歸的東西 —— 哪天有人把預設值改回 "1",或是把
+    `in (...)` 寫回 `not in (...)`,端點就會在沒有任何客戶端的情況下重新開著,
+    而且不會有任何錯誤訊息。所以這條測的是**預設值**,不是「能不能關」。
+    """
+
+    @staticmethod
+    def _without_flag():
+        env = patch.dict(os.environ, {})
+        env.start()
+        os.environ.pop("POCKET_BROWSER_LIVEVIEW_ENABLED", None)
+        return env
+
+    def test_default_is_off(self):
+        env = self._without_flag()
+        try:
+            self.assertFalse(bridge._browser_liveview_enabled(),
+                             "退役功能的預設必須是關")
+        finally:
+            env.stop()
+
+    def test_capabilities_say_disabled_by_default(self):
+        env = self._without_flag()
+        try:
+            self.assertFalse(bridge._browser_liveview_capabilities()["enabled"],
+                             "capabilities 要誠實回報關閉 —— app 讀 capability "
+                             "不讀硬編碼,報錯的話舊 client 會以為還能用")
+        finally:
+            env.stop()
+
+    def test_sessions_endpoint_403_by_default(self):
+        env = self._without_flag()
+        try:
+            with self.assertRaises(HTTPException) as ctx:
+                _run(bridge.v2_browser_sessions(_FakeReq()))
+            self.assertEqual(ctx.exception.status_code, 403)
+        finally:
+            env.stop()
+
+    def test_explicit_opt_in_still_works(self):
+        """碼沒刪,設了變數要能復活 —— 否則「留著」就是騙人的。"""
+        with patch.dict(os.environ, {"POCKET_BROWSER_LIVEVIEW_ENABLED": "1"}):
+            self.assertTrue(bridge._browser_liveview_enabled())
+            self.assertTrue(bridge._browser_liveview_capabilities()["enabled"])
+
+
+# ⚠️ `unittest.main()` **必須留在檔尾**。2026-12-02 的 f58f534 把新測試類接在
+# 這個區塊的後面,於是 `python tests/test_browser_liveview.py` 單跑時只跑到那裡
+# 為止 —— 當時後面 20 條(手機視窗、WS 輸入、靜止補幀)一條都沒執行,而且畫面
+# 照樣印 OK。全套走 discovery 不受影響,所以沒人發現。新測試類一律加在這行之前。
+if __name__ == "__main__":
+    unittest.main()
+
