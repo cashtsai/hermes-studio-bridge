@@ -15018,9 +15018,19 @@ async def app_v1_terminal(websocket: WebSocket):
 #   - WS 用 _ws_token_authorized(同 terminal:明確拒 console-remote scope)。
 
 def _browser_liveview_enabled() -> bool:
-    """Default ON。POCKET_BROWSER_LIVEVIEW_ENABLED=0/false/no/off/'' → 403。"""
-    return os.environ.get("POCKET_BROWSER_LIVEVIEW_ENABLED", "1").strip().lower() \
-        not in ("0", "false", "no", "off", "")
+    """**Default OFF**(2026-12-03 退役)。`POCKET_BROWSER_LIVEVIEW_ENABLED=1`
+    才開;其餘(含沒設)一律 403。
+
+    為什麼翻成預設關:機主 2026-12-03 實測 build 252 的遠端瀏覽器後決定廢棄
+    —— 像素串流的手感怎麼調都還是「遠端錄影」,不是他要的「一個頁面、操作起來
+    跟本地一樣」(那要 DOM 鏡像,沒有要做)。**app 側的客戶端整片移除了**,
+    所以這六條端點現在沒有任何消費者。沒有客戶端卻還開著 = 白送攻擊面,故關。
+
+    碼留著不刪:server 這半是會動、測試誠實的,而且「遠端登入 provider」這個
+    需求並沒有消失,只是這個客戶端沒解決它。要復活就設環境變數,不必翻 git。
+    """
+    return os.environ.get("POCKET_BROWSER_LIVEVIEW_ENABLED", "0").strip().lower() \
+        in ("1", "true", "yes", "on")
 
 
 def _browser_liveview_capabilities() -> dict:
