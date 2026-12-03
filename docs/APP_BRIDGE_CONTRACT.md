@@ -2834,6 +2834,8 @@ GET /app/v2/browser/sessions
 WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=1200&every_nth=1
    # 手機視窗模擬(2026-12-02,opt-in):
    &mobile=1&vw=390&vh=844&dpr=2
+   # 靜止補幀(2026-12-03,opt-in;0 或不給 = 關):
+   &still_after_ms=400&still_quality=92
 ```
 
 - 認證同 `/app/v1/terminal`:`Authorization: Bearer` 或 `?token=` fallback;
@@ -2843,11 +2845,24 @@ WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=12
   - `{"type":"frame","seq":n,"ts":…,"width":…,"height":…,"page_scale":…,
      "offset_top":…,"data":"<base64 JPEG>"}` —— `seq` 是 bridge 側遞增序號,
     `ts`/尺寸來自 CDP screencast metadata(CSS 像素)。
+  - 補幀多一個 `"still": true`(見下方「靜止補幀」)。沒有這個鍵就是動態幀。
+  - `{"type":"pong","ts":…}` —— 回應上行 `{"type":"ping"}`。
+  - `{"type":"input_ack","id":…,"takeover_until":…}` /
+    `{"type":"input_error","id":…,"code":…,"message":…}` —— 見 §20.4。
   - `{"type":"error","code":"BROWSER_TARGET_NOT_FOUND|BROWSER_CDP_UNREACHABLE|
      BROWSER_CDP_CLOSED","message":"…"}` —— 之後連線就關;app 顯示原因,
     不要無腦重連 `TARGET_NOT_FOUND`(分頁已被 agent 關掉)。
-- 上行:**不收輸入**(輸入走 §20.4 的 POST,單一入口才能統一過 takeover
-  記號與審計);收到的文字只拿來當保活。
+- 上行(2026-12-03 起**收輸入**):
+  - `{"type":"ping"}` → `{"type":"pong","ts":…}`。
+  - `{"type":"input","id":N,"input":{…§20.4 的 body…}}`,或省掉外層直接送
+    `{"type":"tap"|"scroll"|"type","id":N,…}`。
+  - 不認得的訊息**安靜略過**(當保活);壞 JSON 回 `input_error`
+    (`BROWSER_INPUT_BAD_JSON`)但**不收攤串流** —— 一個打錯的手勢不該把
+    整個畫面關掉。
+  - 單一入口沒有因此被破:POST 與 WS 兩條路都走 bridge 的
+    `_browser_input_dispatch()`,takeover 記號與 `browser_input` 審計在那支
+    函式裡(審計多帶 `via: "post"|"ws"`)。**§20.4 保證的是那個函式,不是
+    某一條 HTTP 路由。**
 - 收攤保證:app 斷線或 bridge 端任一側結束,bridge **一定關閉 CDP 連線**
   —— CDP screencast 綁在 debugger session 上,連線一關 Chrome 必停,
   不存在殭屍訂閱(另外盡力補送 `Page.stopScreencast`)。
@@ -2864,8 +2879,30 @@ WS /app/v2/browser/{id}/stream?token=…&quality=60&max_width=1200&max_height=12
     並記 `browser_viewport_override_failed`。
   - app 該把 `max_width` 一起帶成「實際要畫的像素寬」(`vw`×`dpr`),
     不要白拿 1200px 回來再縮。
+- **靜止補幀(`still_after_ms`,2026-12-03)**:畫面靜止超過 N 毫秒就補送
+  一張 `Page.captureScreenshot`(JPEG,`still_quality`,預設 92),信封帶
+  `"still": true`。
+  - 為什麼:screencast 是**變動驅動**的,而動態幀為了省頻寬品質壓得低
+    (捲動中沒人讀小字,這是對的)。但使用者真正在讀的那一刻畫面是靜止
+    的 —— 送的卻還是最後那張壓糊的動態幀。機主 2026-12-03:「字糊」。
+  - **一段靜止期只補一張**(送出後解除待補,下一張動態幀重新武裝),所以
+    成本是固定一張截圖,不是持續高畫質串流。
+  - 順帶補到另一個洞:headed Chrome 被遮住時 Chrome 會停止合成、**完全不送
+    screencastFrame**(見 §20.1 的 Chrome 啟動旗標),以前那是一片黑;
+    現在至少補得到畫面。
+  - 截不到(舊 Chrome 拒絕 / 回空 data)**不中斷串流**,動態幀照送。
 
 ### 20.4 輸入(接管)
+
+**兩條路,同一個入口。** 低延遲的是幀流那條 WS(§20.3 上行);POST 保留給
+相容與非串流情境。`/capabilities` 的 `browser.input_channels` 宣告有哪些
+(`["post","ws"]`),**app 讀 capability 決定走哪條,不要硬編**。
+
+> 為什麼要加 WS 這條:POST 每次輸入都要 `find_page` → **新開一條到 Chrome
+> 的 CDP WebSocket** → 送 → 關。使用者的每一次點擊/捲動因此吃:HTTP 連線 +
+> CDP 握手 + 指令來回 + 等下一張幀。機主 2026-12-03 實測 build 251 回報
+> 「反應慢,要等一下才動」「捲動不順,一格一格跳」,主因就是這一段。幀流
+> 那條 WS 本來就有一條開著的分頁級 CDP 連線,走它可以省掉前兩段。
 
 ```
 POST /app/v2/browser/{id}/input
