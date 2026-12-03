@@ -15023,6 +15023,13 @@ def _browser_liveview_capabilities() -> dict:
         # 遠端就用手機寬度排版 —— 「像遠端操作桌面」的解法。只套在那條
         # debugger session,agent 的分頁不受影響。
         "viewport": {"mobile": True, "params": ["vw", "vh", "dpr"]},
+        # 低延遲輸入(2026-12-03):輸入可以直接走幀流那條 WS,省掉每次點擊
+        # 都新開一條 CDP 連線。app 讀到 "ws" 才切過去 —— 舊 bridge 讀不到就
+        # 繼續走 POST,不會壞。
+        "input_channels": ["post", "ws"],
+        # 靜止補幀:`?still_after_ms=` 毫秒不動就補一張 `?still_quality=` 的
+        # 高畫質截圖,幀信封會帶 "still": true。治「字糊」。
+        "still_frames": {"params": ["still_after_ms", "still_quality"]},
     }
 
 
@@ -15046,11 +15053,33 @@ async def v2_browser_sessions(request: Request):
                          for p in pages]}
 
 
+async def _browser_input_dispatch(cdp, target_id: str, body: dict, *,
+                                  via: str) -> float:
+    """**輸入的單一入口**(契約 §20.4)。轉譯 → 續期 takeover → 送 CDP → 留痕。
+
+    HTTP POST 與幀流 WS 兩條路都必須走這一支,所以「單一入口」保證的是
+    *這個函式*,不是某一個 HTTP 路由。只要兩邊都進這裡,takeover 記號與
+    審計就不可能被旁路。
+
+    壞輸入 raise ValueError(呼叫端各自轉成 400 / input_error),而且是在
+    **標記 takeover 之前** —— 打錯字不該把 agent 擋在門外 30 秒。
+    """
+    commands = browser_liveview.input_commands(body)
+    takeover_until = browser_liveview.takeover_mark(target_id)
+    for method, params in commands:
+        await cdp.call(method, params, timeout=10)
+    _log_event("browser_input", target=_short_hash(target_id),
+               kind=str(body.get("type"))[:16], via=via)  # 不記座標/文字內容
+    return takeover_until
+
+
 @app.post("/app/v2/browser/{target_id}/input")
 async def v2_browser_input(target_id: str, request: Request):
     """使用者對 liveview 畫面的輸入(tap/scroll/type → CDP Input)。
-    每次輸入都續期 takeover 記號 —— 經 bridge 的 agent 瀏覽器操作在窗內
-    會被 guard_agent_op 以 409 擋下(目前 Hermes 工具不經 bridge,見契約 §20)。"""
+
+    低延遲的路是幀流那條 WS(見 `/app/v2/browser/{id}/stream` 的 input 訊息):
+    這支每次都要重開一條到 Chrome 的 CDP 連線,手感上就是機主說的「要等一下
+    才動」。保留它是為了相容與非串流情境(app 可從 capability 挑路)。"""
     _check_auth(request)
     if not _browser_liveview_enabled():
         raise http_err(403, "BROWSER_LIVEVIEW_DISABLED", "瀏覽器即時檢視已停用")
@@ -15059,7 +15088,9 @@ async def v2_browser_input(target_id: str, request: Request):
     except Exception:  # noqa: BLE001
         raise http_err(400, "BROWSER_INPUT_BAD_JSON", "body 不是合法 JSON")
     try:
-        commands = browser_liveview.input_commands(body if isinstance(body, dict) else {})
+        # 先驗再碰 Chrome:壞輸入要在 find_page 之前就 400,不浪費一次 CDP
+        # 連線,也不會標 takeover(真正的轉譯在 _browser_input_dispatch)。
+        browser_liveview.input_commands(body if isinstance(body, dict) else {})
     except ValueError as e:
         raise http_err(400, "BROWSER_INPUT_INVALID", str(e))
     try:
@@ -15070,17 +15101,14 @@ async def v2_browser_input(target_id: str, request: Request):
     if page is None:
         raise http_err(404, "BROWSER_TARGET_NOT_FOUND",
                        f"找不到分頁 {target_id}(可能已被 agent 關掉)")
-    takeover_until = browser_liveview.takeover_mark(target_id)
     try:
         async with browser_liveview.CDPPage(page["ws_url"]) as cdp:
-            for method, params in commands:
-                await cdp.call(method, params, timeout=10)
+            takeover_until = await _browser_input_dispatch(
+                cdp, target_id, body if isinstance(body, dict) else {}, via="post")
     except browser_liveview.CDPUnreachable as e:
         raise http_err(503, "BROWSER_CDP_UNREACHABLE", "CDP 連線中斷", str(e))
     except browser_liveview.CDPError as e:
         raise http_err(502, "BROWSER_CDP_ERROR", "Chrome 拒絕了輸入指令", str(e))
-    _log_event("browser_input", target=_short_hash(target_id),
-               kind=str(body.get("type"))[:16])  # 不記座標/文字內容
     return {"ok": True, "takeover_until": takeover_until}
 
 
@@ -15267,13 +15295,77 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
     started_at = time.time()
 
     async def client_reader():
-        # app→bridge 只拿來偵測斷線/保活;輸入一律走 POST /input(單一入口,
-        # takeover 記號與審計才不會有旁路)。
+        """app→bridge:輸入通道 + 保活。
+
+        2026-12-03 之前這裡只拿來偵測斷線,輸入一律走 `POST /input` ——
+        每一次點擊/捲動都要新開一條到 Chrome 的 CDP 連線,機主實測是
+        「反應慢,要等一下才動」。現在輸入走這條**已經開著**的連線,
+        少掉 HTTP 連線 + CDP 握手兩段。
+
+        單一入口沒有破:兩條路都進 `_browser_input_dispatch`,takeover
+        記號與審計在那裡,不在路由上。
+
+        收到的訊息:
+          {"type":"ping"}                        → {"type":"pong"}
+          {"type":"input","id":N,"input":{...}}  → input_ack / input_error
+          {"type":"tap"|"scroll"|"type", ...}    → 同上(省掉包一層)
+        壞訊息只回 input_error,**不收攤串流** —— 一個打錯的手勢不該把整個
+        畫面關掉。
+        """
         while True:
             try:
-                await websocket.receive_text()
+                raw = await websocket.receive_text()
             except (WebSocketDisconnect, RuntimeError):
                 return
+            try:
+                msg = json.loads(raw)
+            except Exception as exc:  # noqa: BLE001 — 壞 JSON 不收攤,回報就好
+                # 留痕:健壯性棘輪不准無痕 except,而且這條真的有用 ——
+                # 「點了沒反應」若是 app 送出壞封包造成的,日誌裡沒有它
+                # 就只能靠猜。只記型別,不記內容(座標/文字不進日誌)。
+                _log_event("browser_input_bad_json",
+                           target=_short_hash(target_id),
+                           error=type(exc).__name__)
+                with contextlib.suppress(Exception):
+                    await send_json({"type": "input_error",
+                                     "code": "BROWSER_INPUT_BAD_JSON",
+                                     "message": "訊息不是合法 JSON"})
+                continue
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("type")
+            if kind == "ping":
+                with contextlib.suppress(Exception):
+                    await send_json({"type": "pong", "ts": time.time()})
+                continue
+            payload = msg.get("input") if kind == "input" else msg
+            if not isinstance(payload, dict) or \
+                    payload.get("type") not in browser_liveview.INPUT_TYPES:
+                continue                      # 不認得的訊息:安靜略過(保活用)
+            mid = msg.get("id")
+            try:
+                takeover_until = await _browser_input_dispatch(
+                    cdp, target_id, payload, via="ws")
+            except ValueError as e:
+                with contextlib.suppress(Exception):
+                    await send_json({"type": "input_error", "id": mid,
+                                     "code": "BROWSER_INPUT_INVALID",
+                                     "message": str(e)})
+                continue
+            except browser_liveview.CDPError as e:
+                with contextlib.suppress(Exception):
+                    await send_json({"type": "input_error", "id": mid,
+                                     "code": "BROWSER_CDP_ERROR",
+                                     "message": str(e)})
+                continue
+            except browser_liveview.CDPUnreachable as e:
+                # CDP 死了 = 這條串流本來就結束了,讓外層收攤。
+                _log_event("browser_input_cdp_lost",
+                           target=_short_hash(target_id), error=str(e)[:120])
+                return
+            with contextlib.suppress(Exception):
+                await send_json({"type": "input_ack", "id": mid,
+                                 "takeover_until": takeover_until})
 
     # hello 先於 screencast task:第一幀永遠不會跑在 hello 前面。
     try:
@@ -15310,7 +15402,11 @@ async def v2_browser_stream(websocket: WebSocket, target_id: str):
         quality=_qint("quality", 60, 10, 90),
         max_width=_qint("max_width", 1200, 320, 2560),
         max_height=_qint("max_height", 1200, 320, 2560),
-        every_nth=_qint("every_nth", 1, 1, 10)))
+        every_nth=_qint("every_nth", 1, 1, 10),
+        # 靜止補幀:螢幕不動 N 毫秒後補一張高畫質截圖(0=關)。動態時 quality
+        # 壓低省頻寬是對的,但使用者真正在讀的那一刻畫面是靜止的。
+        still_after=_qint("still_after_ms", 0, 0, 5000) / 1000.0,
+        still_quality=_qint("still_quality", 92, 30, 100)))
     reader = asyncio.create_task(client_reader())
     try:
         done, pending = await asyncio.wait({cast, reader},

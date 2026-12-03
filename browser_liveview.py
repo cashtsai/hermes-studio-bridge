@@ -355,9 +355,47 @@ async def apply_mobile_viewport(page: CDPPage, *, width: int, height: int,
     return warnings
 
 
+async def _send_still_frame(page: CDPPage, send_json, seq: int, quality: int,
+                            meta: dict) -> bool:
+    """靜止補幀:螢幕不動時補送一張高畫質截圖,把壓糊的字補回來。
+
+    為什麼需要:screencast 是**變動驅動**的,而且為了省頻寬 quality 壓得低
+    (動態時這是對的,沒人在捲動中讀小字)。但使用者真正在讀的時候畫面是
+    靜止的 —— 那一刻送的卻還是最後那張壓糊的動態幀。機主 2026-12-03:
+    「字糊、看不清楚」。
+
+    一段靜止期只補一張(送出後就解除待補),所以成本是固定的一張截圖,
+    不是持續的高畫質串流。
+    """
+    try:
+        res = await page.call("Page.captureScreenshot",
+                              {"format": "jpeg", "quality": int(quality),
+                               "captureBeyondViewport": False}, timeout=10)
+    except CDPUnreachable:
+        raise
+    except CDPError:
+        return False          # 這版 Chrome 不給截圖就算了,動態幀照送
+    data = (res or {}).get("data") or ""
+    if not data:
+        return False
+    await send_json({
+        "type": "frame",
+        "still": True,                       # app 可據此停用插值/位移補償
+        "seq": seq,
+        "data": data,
+        "width": meta.get("deviceWidth"),
+        "height": meta.get("deviceHeight"),
+        "page_scale": meta.get("pageScaleFactor"),
+        "offset_top": meta.get("offsetTop"),
+        "ts": time.time(),
+    })
+    return True
+
+
 async def run_screencast(page: CDPPage, send_json, *, quality: int = 60,
                          max_width: int = 1200, max_height: int = 1200,
-                         every_nth: int = 1) -> int:
+                         every_nth: int = 1, still_after: float = 0.0,
+                         still_quality: int = 92) -> int:
     """啟動 Page.startScreencast 並把每一幀轉成 app 信封送出,直到 CDP 連線
     收攤或 send_json 失敗(client 斷線)。回傳送出的幀數。
 
@@ -371,9 +409,31 @@ async def run_screencast(page: CDPPage, send_json, *, quality: int = 60,
         "everyNthFrame": every_nth,
     })
     seq = 0
+    # 靜止補幀的待補旗標。一開始就是 True —— 連一張動態幀都沒來過的情況
+    # (headed Chrome 被遮住時 Chrome 會停止合成、完全不送 screencastFrame)
+    # 本來是整片黑,補幀至少讓畫面有東西。
+    still_pending = still_after > 0
+    last_meta: dict = {}
     try:
         while True:
-            msg = await page.next_event()
+            if still_after > 0 and still_pending:
+                try:
+                    msg = await asyncio.wait_for(page.next_event(), still_after)
+                except (asyncio.TimeoutError, TimeoutError):
+                    seq += 1
+                    try:
+                        sent = await _send_still_frame(page, send_json, seq,
+                                                       still_quality, last_meta)
+                    except CDPUnreachable:
+                        break
+                    if sent:
+                        still_pending = False   # 這段靜止期補過了
+                    else:
+                        seq -= 1
+                        still_pending = False   # 補不成就別一直試
+                    continue
+            else:
+                msg = await page.next_event()
             if msg is None:
                 break  # CDP 連線收攤
             if msg.get("method") != "Page.screencastFrame":
@@ -389,6 +449,8 @@ async def run_screencast(page: CDPPage, send_json, *, quality: int = 60,
                 except (CDPError, CDPUnreachable):
                     break
             md = params.get("metadata") or {}
+            last_meta = md
+            still_pending = still_after > 0    # 動了 → 這段靜止期重新待補
             seq += 1
             await send_json({
                 "type": "frame",
@@ -455,6 +517,23 @@ def input_commands(body: dict) -> list[tuple[str, dict]]:
             raise ValueError("text 超過 4096 字")
         return [("Input.insertText", {"text": text})]
     raise ValueError(f"未知輸入型別 {kind!r}(支援:{'/'.join(INPUT_TYPES)})")
+
+
+async def apply_input(page: CDPPage, body: dict, *, timeout: float = 10.0) -> None:
+    """把一則 app 輸入套到**已經開著的** CDP 連線上。
+
+    為什麼要有這支:原本只有 `POST /app/v2/browser/{id}/input` 一條路,而那條
+    路每次輸入都要**重新開一條到 Chrome 的 CDP WebSocket**(find_page → 新的
+    CDPPage → 連上 → 送 → 關)。使用者的每一次點擊/捲動因此要吃:HTTP 連線
+    + CDP 握手 + 指令來回 + 等下一張幀。機主 2026-12-03 實測的「反應慢、捲動
+    一格一格跳」主要就是這一段。
+
+    幀流那條 WS 本來就已經有一條開著的分頁級 CDP 連線 —— 輸入直接走它,
+    省掉前兩段。這支只做「轉譯 + 送」,takeover 記號與審計留在呼叫端
+    (bridge.py),兩個入口共用同一個記號/留痕路徑,不會有旁路。
+    """
+    for method, params in input_commands(body):
+        await page.call(method, params, timeout=timeout)
 
 
 # ── 分頁生命週期(新開 / 導航 / 關閉)─────────────────────────────────────────

@@ -14,6 +14,7 @@
 """
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -172,12 +173,17 @@ class FakeCDPServer:
     逐幀送出、**等 ack 才送下一幀**(Chrome 的真實油門行為),幀送完主動
     關連線。記錄收到的指令與連線是否已關(殭屍訂閱的判準)。"""
 
-    def __init__(self, frames: int = 0, results: dict | None = None):
+    def __init__(self, frames: int = 0, results: dict | None = None,
+                 close_when_done: bool = True):
         self.frames = frames
         #: method → result。沒列的回 {}(原本的行為),所以舊測試不受影響。
         self.results = results or {}
+        #: 幀送完要不要主動關連線。靜止補幀的測試需要連線**留著**。
+        self.close_when_done = close_when_done
         self.commands: list[tuple[str, dict]] = []
         self.closed = asyncio.Event()
+        #: 接過幾條連線 —— 「輸入有沒有每次都新開一條 CDP」的判準。
+        self.connections = 0
         self.url = None
         self._server = None
 
@@ -201,6 +207,7 @@ class FakeCDPServer:
 
     async def _handler(self, ws, path=None):
         sent = 0
+        self.connections += 1
         try:
             async for raw in ws:
                 msg = json.loads(raw)
@@ -215,7 +222,7 @@ class FakeCDPServer:
                     if sent < self.frames:
                         sent += 1
                         await self._send_frame(ws, sent)
-                    else:
+                    elif self.close_when_done:
                         await ws.close()  # 幀送完 → server 端收攤
         except Exception:  # noqa: BLE001 — client 斷線就是測試情境之一
             pass
@@ -813,3 +820,213 @@ class MobileViewportTest(unittest.IsolatedAsyncioTestCase):
                 warns = await blv.apply_mobile_viewport(page, width=390, height=844)
         self.assertEqual(warns, [])
         self.assertIn("Emulation.setEmitTouchEventsForMouse", srv.methods())
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 低延遲輸入 + 靜止補幀(2026-12-03)
+#
+# 機主實測 build 251 後的回報:「反應慢,要等一下才動」「捲動不順,一格一格
+# 跳」「字糊、看不清楚」。前兩項的 bridge 側原因是**每一次輸入都新開一條到
+# Chrome 的 CDP 連線**(POST /input 的形狀);第三項是動態幀的 JPEG 品質。
+# 下面這些測試釘的就是這兩件事的修法,以及「單一入口」沒有因此被繞過。
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class _ScriptedSocket(_StreamSocket):
+    """會主動說話的 client:outbox 逐則餵進 receive_text,餵完就斷線。"""
+
+    def __init__(self, outbox, token=None):
+        super().__init__(token=token)
+        self._outbox = list(outbox)
+
+    async def receive_text(self):
+        if self._outbox:
+            return json.dumps(self._outbox.pop(0))
+        raise WebSocketDisconnect(code=1001)
+
+    def typed(self, kind):
+        return [f for f in self.frames if f.get("type") == kind]
+
+
+class StreamInputChannelTest(unittest.IsolatedAsyncioTestCase):
+    """輸入走幀流那條 WS。"""
+
+    def tearDown(self):
+        blv._TAKEOVER.clear()
+
+    async def _run(self, outbox, srv):
+        async def fake_find(tid, home_root=None, timeout=2.0):
+            return _fake_page(srv.url)
+        sock = _ScriptedSocket(outbox)
+        with patch.object(blv, "find_page", fake_find):
+            await bridge.v2_browser_stream(sock, "TARGET1")
+        return sock
+
+    async def test_tap_over_ws_reuses_the_stream_connection(self):
+        """核心:輸入不該再開第二條 CDP 連線 —— 那一段握手就是「要等一下」。"""
+        async with FakeCDPServer(close_when_done=False) as srv:
+            sock = await self._run(
+                [{"type": "input", "id": 7,
+                  "input": {"type": "tap", "x": 12, "y": 34}}], srv)
+        taps = [p for m, p in srv.commands if m == "Input.dispatchMouseEvent"]
+        self.assertEqual([p["type"] for p in taps],
+                         ["mousePressed", "mouseReleased"])
+        self.assertEqual((taps[0]["x"], taps[0]["y"]), (12.0, 34.0))
+        self.assertEqual(srv.connections, 1, "輸入不准新開 CDP 連線")
+        acks = sock.typed("input_ack")
+        self.assertEqual([a["id"] for a in acks], [7])
+        self.assertGreater(acks[0]["takeover_until"], time.time())
+        self.assertTrue(blv.takeover_active("TARGET1"))
+
+    async def test_unwrapped_input_message_also_works(self):
+        """{"type":"scroll",...} 不包一層也要收 —— app 端少一層包裝。"""
+        async with FakeCDPServer(close_when_done=False) as srv:
+            sock = await self._run(
+                [{"type": "scroll", "id": 1, "x": 5, "y": 5, "dy": -120}], srv)
+        wheels = [p for m, p in srv.commands
+                  if m == "Input.dispatchMouseEvent"
+                  and p.get("type") == "mouseWheel"]
+        self.assertEqual(len(wheels), 1)
+        self.assertEqual(wheels[0]["deltaY"], -120.0)
+        self.assertEqual(len(sock.typed("input_ack")), 1)
+
+    async def test_bad_input_reports_but_keeps_the_stream_alive(self):
+        """一個打錯的手勢不該把整個畫面關掉。"""
+        async with FakeCDPServer(close_when_done=False) as srv:
+            sock = await self._run([
+                {"type": "input", "id": 1, "input": {"type": "tap"}},     # 缺 x/y
+                {"type": "input", "id": 2,
+                 "input": {"type": "tap", "x": 1, "y": 2}},               # 好的
+            ], srv)
+        errs = sock.typed("input_error")
+        self.assertEqual([e["id"] for e in errs], [1])
+        self.assertEqual(errs[0]["code"], "BROWSER_INPUT_INVALID")
+        self.assertEqual([a["id"] for a in sock.typed("input_ack")], [2])
+
+    async def test_bad_json_is_reported_not_fatal(self):
+        class Sock(_StreamSocket):
+            def __init__(self):
+                super().__init__()
+                self._left = ["{不是 json", json.dumps(
+                    {"type": "input", "id": 9,
+                     "input": {"type": "tap", "x": 1, "y": 1}})]
+
+            async def receive_text(self):
+                if self._left:
+                    return self._left.pop(0)
+                raise WebSocketDisconnect(code=1001)
+
+        async with FakeCDPServer(close_when_done=False) as srv:
+            async def fake_find(tid, home_root=None, timeout=2.0):
+                return _fake_page(srv.url)
+            sock = Sock()
+            with patch.object(blv, "find_page", fake_find):
+                await bridge.v2_browser_stream(sock, "TARGET1")
+        codes = [f.get("code") for f in sock.frames
+                 if f.get("type") == "input_error"]
+        self.assertEqual(codes, ["BROWSER_INPUT_BAD_JSON"])
+        self.assertTrue([f for f in sock.frames
+                         if f.get("type") == "input_ack"])
+
+    async def test_ping_gets_pong(self):
+        async with FakeCDPServer(close_when_done=False) as srv:
+            sock = await self._run([{"type": "ping"}], srv)
+        self.assertEqual(len(sock.typed("pong")), 1)
+
+    async def test_ws_input_still_goes_through_the_single_entry_point(self):
+        """§20.4 的單一入口保證搬到了 `_browser_input_dispatch`:
+        WS 這條路也必須留下 browser_input 審計,而且標記 via=ws。"""
+        events = []
+        async with FakeCDPServer(close_when_done=False) as srv:
+            with patch.object(bridge, "_log_event",
+                              lambda name, **kw: events.append((name, kw))):
+                await self._run([{"type": "input", "id": 1,
+                                  "input": {"type": "tap", "x": 1, "y": 1}}],
+                                srv)
+        inputs = [kw for name, kw in events if name == "browser_input"]
+        self.assertEqual(len(inputs), 1)
+        self.assertEqual(inputs[0]["via"], "ws")
+        self.assertEqual(inputs[0]["kind"], "tap")
+        self.assertNotIn("x", inputs[0])      # 座標不准進日誌
+
+    async def test_invalid_input_does_not_mark_takeover(self):
+        """打錯字不該把 agent 擋在門外 30 秒。"""
+        async with FakeCDPServer(close_when_done=False) as srv:
+            await self._run([{"type": "input", "id": 1,
+                              "input": {"type": "tap"}}], srv)
+        self.assertFalse(blv.takeover_active("TARGET1"))
+
+
+class StillFrameTest(unittest.IsolatedAsyncioTestCase):
+    """靜止補幀:螢幕不動就補一張高畫質截圖(治「字糊」)。"""
+
+    async def _cast(self, srv, **kw):
+        sent = []
+
+        async def send_json(obj):
+            sent.append(obj)
+
+        page = blv.CDPPage(srv.url)
+        await page.open()
+        task = asyncio.create_task(blv.run_screencast(page, send_json, **kw))
+        return sent, page, task
+
+    async def _stop(self, page, task):
+        await page.close()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(task, 2)
+
+    async def test_still_frame_after_idle_and_only_one_per_quiet_period(self):
+        async with FakeCDPServer(frames=1, close_when_done=False,
+                                 results={"Page.captureScreenshot":
+                                          {"data": "U1RJTEw="}}) as srv:
+            sent, page, task = await self._cast(srv, still_after=0.05,
+                                                still_quality=88)
+            try:
+                for _ in range(200):                 # 等補幀出現
+                    if any(f.get("still") for f in sent):
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.25)            # 再等好幾個靜止週期
+            finally:
+                await self._stop(page, task)
+        stills = [f for f in sent if f.get("still")]
+        self.assertEqual(len(stills), 1, "一段靜止期只准補一張")
+        self.assertEqual(stills[0]["data"], "U1RJTEw=")
+        self.assertEqual(stills[0]["width"], 390)    # 沿用最後一張動態幀的尺寸
+        shots = [p for m, p in srv.commands if m == "Page.captureScreenshot"]
+        self.assertEqual(len(shots), 1)
+        self.assertEqual(shots[0]["quality"], 88)
+
+    async def test_off_by_default(self):
+        """不開就完全不截圖 —— 舊 app 的行為一個位元都不變。"""
+        async with FakeCDPServer(frames=1, close_when_done=False) as srv:
+            sent, page, task = await self._cast(srv)
+            try:
+                await asyncio.sleep(0.2)
+            finally:
+                await self._stop(page, task)
+        self.assertEqual([m for m, _ in srv.commands
+                          if m == "Page.captureScreenshot"], [])
+        self.assertFalse([f for f in sent if f.get("still")])
+
+    async def test_screenshot_refusal_does_not_kill_the_stream(self):
+        """這版 Chrome 不給截圖 → 動態幀照送,不准把串流收掉。"""
+        async with FakeCDPServer(frames=1, close_when_done=False) as srv:
+            srv.results["Page.captureScreenshot"] = {}      # 沒有 data
+            sent, page, task = await self._cast(srv, still_after=0.03)
+            try:
+                await asyncio.sleep(0.2)
+                self.assertFalse(task.done(), "串流不該因為截圖失敗而結束")
+            finally:
+                await self._stop(page, task)
+        self.assertEqual([f["seq"] for f in sent if f.get("type") == "frame"],
+                         [1])
+
+
+class InputChannelCapabilityTest(unittest.TestCase):
+    def test_capability_declares_ws_input_and_still_frames(self):
+        caps = bridge._browser_liveview_capabilities()
+        self.assertIn("ws", caps["input_channels"])
+        self.assertIn("post", caps["input_channels"],
+                      "POST 要留著 —— 舊 app 還在用")
+        self.assertIn("still_after_ms", caps["still_frames"]["params"])
