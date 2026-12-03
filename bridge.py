@@ -14830,6 +14830,28 @@ def _ws_token_authorized(token: str) -> bool:
     return False
 
 
+def _terminal_child_setup() -> None:
+    """preexec for the pty child: new session **and** claim the pty as ctty.
+
+    `os.setsid()` on its own leaves the pty with no controlling terminal, and
+    therefore with **no foreground process group** — which is exactly who
+    `TIOCSWINSZ` on the master signals SIGWINCH to. So every client resize was
+    dropped on the floor: tmux sat at its 80x24 default, phone clients (~50
+    cols) got every line double-wrapped and the status line landed mid-screen.
+    Input/output never exposed it, because those are plain read/write on the fd
+    and need no controlling terminal — which is why this survived so long.
+    (2026-12-03, caught from Android: `ps` showed the tmux client on TTY `??`.)
+
+    `close_fds` has already closed the slave fd by the time this runs; fd 0 is
+    its dup, so the terminal is claimed through that.
+    """
+    os.setsid()                             # own session+pgroup → killpg reaps only the client
+    try:
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    except OSError:
+        pass                                # no ctty → resize degrades, i/o still fine
+
+
 @app.websocket("/app/v1/terminal")
 async def app_v1_terminal(websocket: WebSocket):
     # Reject BEFORE accept() so Starlette answers the handshake with HTTP 403 —
@@ -14881,7 +14903,7 @@ async def app_v1_terminal(websocket: WebSocket):
                 if tmux_bin else [shell, "-l"])
         proc = subprocess.Popen(
             argv,
-            preexec_fn=os.setsid,               # own session+pgroup → killpg reaps only the client
+            preexec_fn=_terminal_child_setup,
             stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
             cwd=home, env=env, close_fds=True,
         )
