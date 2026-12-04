@@ -1630,6 +1630,10 @@ _MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
 _ATT_MAX_COUNT = 12
 _ATT_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024
 _BODY_MAX_BYTES = 768 * 1024 * 1024
+# /v1/audio/transcriptions(OpenAI 相容 STT 口)單檔上限 — 對齊 OpenAI 的
+# 25 MiB,與 app 附件的 2 GiB 閥分開:這條口的消費者是 Open WebUI 這類
+# OpenAI 相容客戶端,錄音片段用不到 2 GiB,小閥才是正確的記憶體防爆值。
+_STT_UPLOAD_MAX_BYTES = 25 * 1024 * 1024
 
 
 def _att_guard(attachments) -> None:
@@ -1780,6 +1784,121 @@ def _transcribe(path: str, home: str = "", lang: str = "") -> str:
         )
         return ""
     return str(result.get("transcript") or "").strip()
+
+
+# ── OpenAI 相容 STT 口(/v1/audio/transcriptions)────────────────────────────
+# 消費者是 Open WebUI 這類 OpenAI 相容客戶端(跟 /v1/models、
+# /v1/chat/completions 同一面)。iOS app 的語音輸入走本地 whisper.cpp,
+# **不走這條** — 別把兩條混起來。
+# 端點只負責「選哪個 Hermes profile」:provider / 模型 / 端點 / 憑證全在該
+# profile 的 config.yaml 與 secret scope,這裡一概不收、不回。
+#
+# 與同面先例(/v1/models、/v1/chat/completions)一樣預設開;要關設
+# POCKET_OPENAI_STT_ENABLED=0(call-time 讀 env,照 _terminal_enabled 慣例,
+# 改 plist 不用改碼)。
+
+def _openai_stt_enabled() -> bool:
+    """Default ON. POCKET_OPENAI_STT_ENABLED=0/false/no/off/'' → endpoint 403s."""
+    return os.environ.get("POCKET_OPENAI_STT_ENABLED", "1").strip().lower() \
+        not in ("0", "false", "no", "off", "")
+
+
+# whisper 系後端吃得動的常見副檔名。content-type 很多客戶端亂給
+# (application/octet-stream、video/webm),所以副檔名與 audio/* 其一通過即可;
+# 兩者都對不上才是明確的 UNSUPPORTED_AUDIO_FORMAT(而不是丟給 Hermes 之後
+# 收一個不知所云的 502)。
+_STT_AUDIO_EXTS = {
+    ".aac", ".amr", ".flac", ".m4a", ".mp3", ".mp4", ".mpeg", ".mpga",
+    ".oga", ".ogg", ".opus", ".wav", ".webm",
+}
+
+
+@app.post("/v1/audio/transcriptions")
+async def audio_transcriptions(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str = Form("xcash"),
+    language: str = Form(""),
+    response_format: str = Form("json"),
+):
+    """OpenAI-compatible STT transport backed by a Hermes profile.
+
+    The caller chooses only a registered Hermes profile (via `model`).
+    Provider, endpoint, model, and credentials remain in that profile's
+    config and secret scope.
+    """
+    _check_auth(request)
+    if not _openai_stt_enabled():
+        raise http_err(403, "OPENAI_STT_DISABLED",
+                       "/v1/audio/transcriptions is disabled on this bridge")
+    profile = str(model or "").strip()
+    if profile not in PERSONAS:
+        raise http_err(
+            400,
+            "UNKNOWN_HERMES_PROFILE",
+            "model must name a registered Hermes profile",
+        )
+    result_format = str(response_format or "json").strip().lower()
+    if result_format not in {"json", "text"}:
+        raise http_err(
+            400,
+            "UNSUPPORTED_RESPONSE_FORMAT",
+            "response_format must be json or text",
+        )
+
+    raw_name = os.path.basename(file.filename or "audio")
+    safe_name = re.sub(r"[^\w.\-]", "_", raw_name) or "audio"
+    content_type = (file.content_type or "").lower()
+    if "." not in safe_name:
+        safe_name += _MIME_EXT.get(content_type, "")
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext not in _STT_AUDIO_EXTS and not content_type.startswith("audio/"):
+        raise http_err(
+            400,
+            "UNSUPPORTED_AUDIO_FORMAT",
+            f"unsupported audio format ({ext or content_type or 'unknown'}); "
+            f"supported extensions: {', '.join(sorted(_STT_AUDIO_EXTS))}",
+        )
+
+    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    path = UPLOAD_DIR / f"stt-{uuid.uuid4().hex}-{safe_name}"
+    total = 0
+    try:
+        with path.open("wb") as destination:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _STT_UPLOAD_MAX_BYTES:
+                    raise http_err(
+                        413,
+                        "STT_FILE_TOO_LARGE",
+                        f"audio exceeds {_STT_UPLOAD_MAX_BYTES} bytes",
+                    )
+                destination.write(chunk)
+        if total == 0:
+            raise http_err(400, "EMPTY_AUDIO", "audio file is empty")
+        transcript = await asyncio.to_thread(
+            _transcribe,
+            str(path),
+            home_for(profile),
+            str(language or "").strip()[:32],
+        )
+    finally:
+        await file.close()
+        path.unlink(missing_ok=True)
+
+    if not transcript:
+        raise http_err(
+            502,
+            "HERMES_STT_FAILED",
+            "Hermes did not return a transcript",
+        )
+    _log_event("openai_audio_transcription", profile=profile, bytes=total)
+    if result_format == "text":
+        return PlainTextResponse(transcript)
+    return JSONResponse({"text": transcript})
 
 
 async def _transcribe_attachments(
@@ -33619,6 +33738,8 @@ async def capabilities(request: Request):
                          "push_register", "dashboard", "openclaw_config",
                          "subscription_entitlement"] +
                         (["terminal"] if POCKET_TERMINAL_ENABLED else []) +
+                        (["openai_audio_transcriptions"]
+                         if _openai_stt_enabled() else []) +
                         (["browser_liveview"] if _browser_liveview_enabled() else []) +
                         (["openclaw_provider"] if OPENCLAW.configured() else []) +
                         (["gemini_provider"] if GEMINI.configured() else []) +
@@ -33648,6 +33769,7 @@ async def capabilities(request: Request):
                           "/app/v2/artifacts/{media_id}",
                           "/app/v2/hermes/media-capabilities",
                           "/app/v2/hermes/media-settings",
+                          "/v1/audio/transcriptions",
                           "/app/v2/sessions/{id}/approve", "/app/v1/terminal",
                           "/app/v2/browser/sessions",
                           "/app/v2/browser/new",

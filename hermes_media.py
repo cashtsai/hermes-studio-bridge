@@ -34,6 +34,21 @@ _LOCALE_LANGUAGE = {
     "zh-Hans": "zh",
     "zh": "zh",
     "en": "en",
+    # /v1/audio/transcriptions(OpenAI 相容口)把客戶端的 ISO-639-1 language
+    # 參數原樣帶進來;不在表上的 locale 會被映成 "" → provider 自動偵測,
+    # 等於安靜吃掉 hint。常用語言補上,讓 hint 真的到得了 STT provider。
+    "th": "th",
+    "ja": "ja",
+    "ko": "ko",
+    "vi": "vi",
+    "id": "id",
+    "ms": "ms",
+    "fr": "fr",
+    "es": "es",
+    "de": "de",
+    "pt": "pt",
+    "ru": "ru",
+    "ar": "ar",
 }
 _LOCALE_PROMPT = {
     "zh-Hant": "以下是繁體中文的對話內容。",

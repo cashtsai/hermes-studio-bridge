@@ -4,6 +4,8 @@ from __future__ import annotations
 import _isolation  # noqa: F401  # 測試隔離閂(2026-08-15 事故防線,見 tests/_isolation.py)
 
 import asyncio
+import io
+import json
 import os
 import sys
 import tempfile
@@ -19,6 +21,10 @@ import _requires
 #  · Hermes agent 安裝 —— bridge 的匯入鏈會拉到 hermes_constants
 yaml = _requires.module("yaml", "讀寫 Hermes 的 config.yaml 要用它")
 _requires.module("hermes_constants", "本檔驗的是 Hermes 媒體路徑,需要 Hermes 安裝")
+
+from fastapi import HTTPException  # noqa: E402
+from starlette.datastructures import Headers, UploadFile  # noqa: E402
+from starlette.requests import Request  # noqa: E402
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_ROOT))
@@ -182,6 +188,134 @@ class TestBridgeHermesDelegation(unittest.TestCase):
         paths = {route.path for route in bridge.app.routes}
         self.assertIn("/app/v2/hermes/media-capabilities", paths)
         self.assertIn("/app/v2/hermes/media-settings", paths)
+        self.assertIn("/v1/audio/transcriptions", paths)
+
+
+class TestOpenAIAudioTranscriptions(unittest.TestCase):
+    """OpenAI 相容 STT 口(/v1/audio/transcriptions,Open WebUI 的語音輸入)。
+
+    契約源自 2026-07-24 的 feat/openai-audio-transcriptions 分支:端點只選
+    Hermes profile,provider/模型/憑證全留在 profile 的 config 與 secret
+    scope;限流、格式與錯誤碼照 docs/APP_BRIDGE_CONTRACT.md。
+    """
+
+    @staticmethod
+    def _request():
+        token = f"Bearer {bridge.BRIDGE_TOKEN}".encode()
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/audio/transcriptions",
+                "headers": [(b"authorization", token)],
+            }
+        )
+
+    @staticmethod
+    def _upload(data: bytes = b"voice-bytes", filename: str = "voice.ogg",
+                content_type: str = "audio/ogg"):
+        return UploadFile(
+            io.BytesIO(data),
+            filename=filename,
+            headers=Headers({"content-type": content_type}),
+        )
+
+    def _call(self, upload, *, model="main", language="", response_format="json"):
+        return asyncio.run(
+            bridge.audio_transcriptions(
+                self._request(),
+                upload,
+                model=model,
+                language=language,
+                response_format=response_format,
+            )
+        )
+
+    def test_capabilities_advertise_endpoint(self):
+        capabilities = asyncio.run(bridge.capabilities(self._request()))
+        self.assertIn("openai_audio_transcriptions", capabilities["features"])
+        self.assertIn("/v1/audio/transcriptions", capabilities["endpoints"])
+
+    def test_language_hints_are_forwarded_to_stt_provider(self):
+        # ISO-639-1 hint 從端點原樣進 hermes_media;不在表上的 locale 會被
+        # 映成 "" 而安靜地變自動偵測,所以常用語言必須在表上。
+        self.assertEqual(hermes_media._LOCALE_LANGUAGE["th"], "th")
+        self.assertEqual(hermes_media._LOCALE_LANGUAGE["ja"], "ja")
+        self.assertEqual(hermes_media._LOCALE_LANGUAGE["ar"], "ar")
+
+    def test_transcription_uses_selected_hermes_profile(self):
+        with mock.patch.object(
+            bridge,
+            "_transcribe",
+            return_value="delegated transcript",
+        ) as call:
+            response = self._call(self._upload(), model="main", language="zh")
+
+        self.assertEqual(json.loads(response.body), {"text": "delegated transcript"})
+        path, home, language = call.call_args.args
+        self.assertEqual(home, bridge.home_for("main"))
+        self.assertEqual(language, "zh")
+        self.assertFalse(Path(path).exists())  # 轉完即刪,不留音檔
+
+    def test_text_response_format_returns_plain_text(self):
+        with mock.patch.object(bridge, "_transcribe", return_value="plain words"):
+            response = self._call(self._upload(), response_format="text")
+        self.assertEqual(response.body.decode(), "plain words")
+        self.assertTrue(response.media_type.startswith("text/plain"))
+
+    def test_rejects_unknown_profile(self):
+        with self.assertRaises(HTTPException) as raised:
+            self._call(self._upload(), model="no-such-profile")
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.code, "UNKNOWN_HERMES_PROFILE")
+
+    def test_rejects_unsupported_response_format(self):
+        with self.assertRaises(HTTPException) as raised:
+            self._call(self._upload(), response_format="verbose_json")
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_RESPONSE_FORMAT")
+
+    def test_rejects_unsupported_audio_format(self):
+        upload = self._upload(filename="notes.txt", content_type="text/plain")
+        with self.assertRaises(HTTPException) as raised:
+            self._call(upload)
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.code, "UNSUPPORTED_AUDIO_FORMAT")
+
+    def test_rejects_empty_audio(self):
+        with self.assertRaises(HTTPException) as raised:
+            self._call(self._upload(data=b""))
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.code, "EMPTY_AUDIO")
+
+    def test_enforces_streamed_size_limit(self):
+        upload = self._upload(data=b"12345")
+        with (
+            mock.patch.object(bridge, "_STT_UPLOAD_MAX_BYTES", 4),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            self._call(upload)
+        self.assertEqual(raised.exception.status_code, 413)
+        self.assertEqual(raised.exception.code, "STT_FILE_TOO_LARGE")
+
+    def test_failed_transcription_returns_502(self):
+        with (
+            mock.patch.object(bridge, "_transcribe", return_value=""),
+            self.assertRaises(HTTPException) as raised,
+        ):
+            self._call(self._upload())
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertEqual(raised.exception.code, "HERMES_STT_FAILED")
+
+    def test_flag_off_returns_403_and_drops_capability(self):
+        with mock.patch.dict(os.environ, {"POCKET_OPENAI_STT_ENABLED": "0"}):
+            with self.assertRaises(HTTPException) as raised:
+                self._call(self._upload())
+            self.assertEqual(raised.exception.status_code, 403)
+            self.assertEqual(raised.exception.code, "OPENAI_STT_DISABLED")
+            capabilities = asyncio.run(bridge.capabilities(self._request()))
+            self.assertNotIn("openai_audio_transcriptions",
+                             capabilities["features"])
 
 
 if __name__ == "__main__":
