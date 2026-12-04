@@ -929,6 +929,36 @@ remain in the Hermes profile secret scope. Pocket must not persist provider
 URLs, model credentials, or a second copy of these settings in UserDefaults or
 CloudKit.
 
+### `POST /v1/audio/transcriptions`
+
+OpenAI-compatible multipart speech-to-text transport for OpenAI-compatible
+clients such as Open WebUI (its Admin Settings → Audio → STT engine pointed at
+the bridge). The iOS app's voice input uses local whisper.cpp and does **not**
+use this endpoint. It requires normal bridge bearer authentication and is on by
+default; `POCKET_OPENAI_STT_ENABLED=0` disables it (requests then return `403
+OPENAI_STT_DISABLED`, and the `openai_audio_transcriptions` feature disappears
+from `GET /capabilities`).
+
+Multipart fields:
+
+- `file`: required audio upload, at most 25 MiB. The format must look like
+  audio (an `audio/*` content type, or a known audio extension such as
+  `.m4a/.mp3/.wav/.webm/.ogg/.flac`); anything else returns `400
+  UNSUPPORTED_AUDIO_FORMAT`.
+- `model`: registered Hermes persona/profile id (defaults to the owner
+  profile). In Open WebUI, put the persona id in the STT "model" field.
+- `language`: optional ISO-639-1 language hint; empty falls back to the
+  bridge's `POCKET_STT_LANG` default.
+- `response_format`: optional `json` (default) or `text`; other OpenAI formats
+  (`srt`, `vtt`, `verbose_json`) return `400 UNSUPPORTED_RESPONSE_FORMAT`.
+
+The endpoint only selects the Hermes profile. The profile's `config.yaml`
+selects the STT provider, model, and endpoint; credentials remain in the
+profile secret scope. A JSON response is `{"text":"..."}`. Unknown profiles
+return `400 UNKNOWN_HERMES_PROFILE`, empty files `400 EMPTY_AUDIO`, oversized
+uploads `413 STT_FILE_TOO_LARGE`, and provider/transcription failure `502
+HERMES_STT_FAILED`.
+
 ### `GET /app/v1/approvals`
 
 Returns approval cards for app review.
