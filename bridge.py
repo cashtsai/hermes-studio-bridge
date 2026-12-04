@@ -3497,6 +3497,71 @@ def _event_sync_session(session: str, limit: int = 200,
                    error=type(e).__name__, error_message=str(e)[:160])
 
 
+# ── 事件副本對帳回填(§3.3 契約修補,2026-12-04)──────────────────────────
+# 病根:_event_append 刻意 fail-open(event_log 寫壞不准拖垮 canonical 熱路
+# 徑),而唯一的自癒機制是 _hp_merged_messages 的合併掃描 —— 它只鏡射排序後
+# 的**最後 limit 筆**(80~200)。洞一旦滑出這個窗就永久失修:實測 2026-12-04
+# 有 123 筆 2026-06-28 ~ 07-10 的 canonical 訊息(event_log 出生前夕)在
+# event_log 完全缺席,「任何裝置 since_seq=0 重放即可重建完整歷史」(§3.3)
+# 對這些訊息是假的 —— 新裝置冷重放少一段六月底的對話。
+#
+# 這裡補上結構性的最後一道:啟動時每個 persona 做一次**全量對帳**(不是窗
+# 掃描),canonical 有、event_log 沒有的訊息補鏡射。要點:
+#   · exact-key 比對(_event_msg_key:同 id 的新修訂有自己的鍵)——
+#     LIKE 'app:{id}:%' 會把「舊修訂在、新修訂缺」誤判成已鏡射。
+#   · 冪等:鏡射走 _event_mirror_messages(INSERT OR IGNORE),重跑無害;
+#     穩態(無洞)時只有唯讀查詢,零寫入。
+#   · 事件信封 ts = 回填當下(append 時間),訊息真實時間在 payload.message.ts
+#     —— client 照 message ts 排版,舊訊息不會「頂」到現在;滯後儀表也不會
+#     被回填的舊 payload 汙染(它看信封 ts)。
+#   · 吞錯:對帳是加分項,絕不拖垮啟動(與 t3code_legacy_projection 同款)。
+_EVENT_BACKFILL_SWEEP = os.environ.get("POCKET_EVENT_BACKFILL_SWEEP", "1") != "0"
+_EVENT_BACKFILL_DELAY_SECS = float(os.environ.get(
+    "POCKET_EVENT_BACKFILL_DELAY_SECS", "25"))
+
+
+def _event_backfill_missing(session: str, limit: int = 50000) -> int:
+    """canonical.messages → event_log 的全量對帳回填,回傳補鏡射筆數。
+    絕不 raise。只動 event_log(經 _event_mirror_messages),canonical 唯讀。"""
+    import sqlite3
+    try:
+        msgs = _canon_messages(session, limit)
+        if not msgs:
+            return 0
+        con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            existing = {r[0] for r in con.execute(
+                "SELECT external_id FROM event_log "
+                "WHERE session=? AND type='message.upsert' "
+                "AND external_id LIKE 'app:%'", (session,))}
+        finally:
+            con.close()
+        missing = [m for m in msgs if _event_msg_key(m) not in existing]
+        if not missing:
+            return 0
+        mirrored = _event_mirror_messages(session, missing)
+        _log_event("event_backfill_sweep", session=session,
+                   canonical=len(msgs), missing=len(missing),
+                   mirrored=mirrored)
+        return mirrored
+    except Exception as e:  # noqa: BLE001
+        _log_event("event_backfill_failed", session=session,
+                   error=type(e).__name__, error_message=str(e)[:160])
+        return 0
+
+
+async def _event_backfill_sweep() -> None:
+    """啟動後一次性背景對帳(延遲 _EVENT_BACKFILL_DELAY_SECS 讓熱路徑先穩)。
+    只掃 hermes 人格 session —— 與 /app/v2/events 全域流的收錄範圍一致。"""
+    try:
+        await asyncio.sleep(_EVENT_BACKFILL_DELAY_SECS)
+        for s in list(PERSONAS):
+            await asyncio.to_thread(_event_backfill_missing, s)
+    except Exception as e:  # noqa: BLE001
+        _log_event("event_backfill_sweep_failed",
+                   error=type(e).__name__, error_message=str(e)[:160])
+
+
 # ── TG/cron → state.db 寫入即時偵測(#tg-instant-sync)───────────────────
 # 根因:App 自己送出/收到的訊息走上面 _canon_notify/_canon_wait,寫入當下
 # 就 bump 版本、~0.2s 內喚醒 follower。但 Telegram 端訊息與 cron 晨報是
@@ -43256,3 +43321,15 @@ async def _start_state_db_watcher():
     stask = asyncio.create_task(_state_db_watcher_loop())
     _BG_TASKS.add(stask)
     stask.add_done_callback(_BG_TASKS.discard)
+
+
+@app.on_event("startup")
+async def _start_event_backfill_sweep():
+    # 事件副本對帳回填(§3.3 契約修補):一次性背景任務,補 canonical 有、
+    # event_log 沒有的訊息鏡射(fail-open 寫失敗 + 掃描窗滑過的永久洞)。
+    # 見 _event_backfill_missing 上方註解。
+    if not _EVENT_BACKFILL_SWEEP:
+        return
+    btask = asyncio.create_task(_event_backfill_sweep())
+    _BG_TASKS.add(btask)
+    btask.add_done_callback(_BG_TASKS.discard)
