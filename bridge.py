@@ -1387,6 +1387,39 @@ async def acp_full(model: str, prompt: str) -> str:
 app = FastAPI(title="Hermes ↔ OpenAI bridge")
 
 
+# ── 2026-12-04:檔案 I/O 執行緒池餓死 ────────────────────────────────────
+#
+# 那天 09:26–09:39 watchdog 連開四槍,每槍都砍掉進行中的對話
+# (`Cancel N running task(s)`),機主端看到的是「指令送不進去、訊息重送」。
+# 屍檢檔(~/Library/Logs/hermes-bridge-wedged-20261204-*.sample.txt)顯示
+# 行程沒死,是在**排隊**:
+#
+#   sqlite3 出現在堆疊 1527 次,其中
+#   sqlite3PagerSharedLock ×25  ← 在等讀鎖
+#   sqlite3InitOne         ×27  ← 27 條新連線同時重讀 schema
+#   __psynch_mutexwait     ×48  ← 執行緒互等
+#
+# 三個數字對不上:asyncio 預設執行緒池 = min(32, cpu+4) = **20 格**,
+# 而 sqlite 的 busy_timeout 是 **30 秒**。一旦鎖競爭,20 格會被 park 住最久
+# 30 秒 —— 新請求(含 watchdog 的 12 秒深探)一格也拿不到。
+#
+# `/app/v2/sessions` 本身就是大戶:它對每個 persona 各開一次
+# `asyncio.to_thread`,一個請求就能吃掉好幾格。
+#
+# 64 格的理由:要能容納「一次 sessions 請求的 persona 扇出 × 數個併發請求」
+# 仍有餘裕。這些執行緒絕大多數時間是**阻塞在 sqlite 上而非吃 CPU**,所以
+# 開大不會增加 CPU 爭用 —— 它換掉的是「無格可用」這個假死。
+@app.on_event("startup")
+async def _widen_io_threadpool():
+    import concurrent.futures
+    loop = asyncio.get_running_loop()
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=64, thread_name_prefix="bridge-io")
+    loop.set_default_executor(pool)
+    _log_event("io_threadpool_widened", max_workers=64,
+               reason="sqlite busy_timeout parks threads; 20 default starved")
+
+
 @app.middleware("http")
 async def _line_scope_guard(request: Request, call_next):
     entry = _token_entry(_request_token(request)) or {}
