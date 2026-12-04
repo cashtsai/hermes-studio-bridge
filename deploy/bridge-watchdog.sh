@@ -8,7 +8,7 @@
 # (sample 存 ~/Library/Logs/hermes-bridge-deadlock-20260725*.sample.txt)。
 #
 # 這支由 launchd 每 60s 跑一次(獨立行程,不受 bridge 的 GIL 影響):
-# 連續 3 次(跨 3 分鐘)探測失敗才 kickstart —— 單次慢(負載尖峰)不動手。
+# 連續 5 次(跨 5 分鐘)探測失敗才 kickstart —— 單次慢(負載尖峰)不動手。
 # 狀態檔記連續失敗次數;kickstart 後歸零。
 #
 # ── 2026-11-20:只探 /health 是不夠的 ────────────────────────────────────
@@ -32,15 +32,30 @@ STATE=/tmp/hermes-bridge-watchdog.fails
 LOG=~/Library/Logs/hermes-bridge-watchdog.log
 LABEL="ai.studio.hermes-bridge"
 
-# 深探逾時 12 秒:健康時這支端點是 0.25 秒等級,卡住時是無限 ——
-# 12 秒遠在雜訊之外,又不會讓負載尖峰誤判。
+# ── 2026-12-04:12 秒深探會誤殺「只是在排隊」的 bridge ──────────────────
+#
+# 那天 09:26–09:39 這支開了四槍,四槍都是冤枉的:屍檢檔顯示行程活著,
+# 卡在 sqlite 鎖競爭(sqlite3PagerSharedLock / __psynch_mutexwait),
+# 本來會自己解開。真正的問題是三個數字對不上 ——
+#
+#   sqlite busy_timeout  30 秒   ← 執行緒最久 park 這麼久
+#   asyncio 執行緒池     20 格   ← 已於 bridge.py 放寬到 64
+#   深探逾時             12 秒   ← 比 busy_timeout 短,**必然**先開槍
+#
+# 只要發生真實鎖競爭,12 秒保證在 sqlite 等完之前就判死。而 kickstart 會砍掉
+# 進行中的對話(`Cancel N running task(s)`),機主端看到的是訊息重送與卡死 ——
+# 也就是說,watchdog 自己變成了故障的來源。
+#
+# 改成 35 秒:跨過 busy_timeout(30s)的天花板,讓「排隊」有機會自己收斂;
+# 真卡死是**無限**不是 35 秒,所以偵測能力沒有損失,只是晚 23 秒確認。
+# 配合連續次數 3→5,代價是最壞情況多等 2 分鐘,換掉的是四次誤殺。
 probe_fail=""
 if ! curl -s -m 10 -o /dev/null "$HEALTH_URL"; then
     probe_fail="health"
 else
     TOKEN=$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:BRIDGE_TOKEN" "$PLIST" 2>/dev/null)
     if [ -n "$TOKEN" ]; then
-        if ! curl -s -m 12 -o /dev/null -H "Authorization: Bearer $TOKEN" "$DEEP_URL"; then
+        if ! curl -s -m 35 -o /dev/null -H "Authorization: Bearer $TOKEN" "$DEEP_URL"; then
             probe_fail="sessions(檔案 I/O)"
         fi
     fi
@@ -53,8 +68,8 @@ fi
 
 fails=$(( $(cat "$STATE" 2>/dev/null || echo 0) + 1 ))
 echo "$fails" > "$STATE"
-echo "$(date '+%F %T') probe failed: $probe_fail ($fails/3)" >> "$LOG"
-if [ "$fails" -ge 3 ]; then
+echo "$(date '+%F %T') probe failed: $probe_fail ($fails/5)" >> "$LOG"
+if [ "$fails" -ge 5 ]; then
     # **重啟前先留屍檢。** 2026-11-20 那次事故,等我們察覺時行程已經被殺,
     # 只能從 C 層堆疊猜,Python 到底卡在哪一行始終沒查出來。`sample` 不需要
     # root(py-spy 在 macOS 需要),所以放得進這支以使用者身分跑的腳本。

@@ -366,7 +366,10 @@ def resolve_provider_binding(db_path: str, provider: str, provider_thread_id: st
     path = Path(db_path).resolve()
     if not path.exists():
         return None
-    con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30)
+    # timeout=5 與其餘 30 處 mode=ro 連線一致(2026-12-04 校正:這裡原為 30,
+    # 是唯一的漏網)。唯讀連線不可能是寫者,等滿 30 秒只是白佔一格 I/O 執行緒 ——
+    # 池被佔滿正是那天 watchdog 誤判卡死的機制。
+    con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
     con.row_factory = sqlite3.Row
     try:
         con.execute("BEGIN")
