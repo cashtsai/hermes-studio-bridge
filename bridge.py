@@ -20032,6 +20032,34 @@ async def cc_set_app_owned(request: Request):
     return {"ok": True, "count": len(clean), "names": clean}
 
 
+_CC_STREAM_TAIL_WINDOWS = (262_144, 4_194_304, 16_777_216)
+
+
+def _cc_tail_lines_and_size(jsonl: str, replay: int):
+    """transcript jsonl 的結尾 `replay` 行 + 開檔當下的大小(= follow 起點)。
+    sync、to_thread 專用(技術債 4-2):原版在 async gen 裡整檔同步讀,
+    現場最大 transcript 212MB,一個開流就把事件圈凍住數秒。改成從 EOF
+    倒退讀固定視窗(256KB→4MB→16MB,同 _cc_context_usage 的退階法);
+    視窗起點非 BOF 時丟掉開頭半行。16MB 還湊不滿 replay 行就回湊到的
+    (行肥成那樣,再往前讀只是把整檔讀事故換個姿勢重演)。小檔(視窗
+    內含 BOF)輸出與整檔 read().splitlines()[-replay:] 完全一致。"""
+    with open(jsonl, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if replay <= 0:
+            return [], size
+        lines: list = []
+        for window in _CC_STREAM_TAIL_WINDOWS:
+            start = max(0, size - window)
+            f.seek(start)
+            lines = f.read(size - start).decode("utf-8", "replace").splitlines()
+            if start > 0 and lines:
+                lines = lines[1:]          # 半行開頭丟掉
+            if start == 0 or len(lines) >= replay:
+                break
+        return lines[-replay:], size
+
+
 @app.get("/ccsessions/{name}/stream")
 async def cc_session_stream(name: str, request: Request, replay: int = 80):
     """Live transcript of a ccsess session: replay the recent tail of its
@@ -20054,16 +20082,17 @@ async def cc_session_stream(name: str, request: Request, replay: int = 80):
         jsonl = await _cc_session_jsonl(name, workdir)
         pos = 0
         if jsonl and os.path.exists(jsonl):
+            # replay<=0 means "follow only" (reconnect):helper 只回檔案大小,
+            # 不讀內容 —— 以前 lines[-0:] == lines[0:] 會在每次重連整檔重播,
+            # 撐爆 app 的 buffer。讀尾走 to_thread(技術債 4-2):sync I/O
+            # 不准跑在事件圈上。
             try:
-                lines = open(jsonl, encoding="utf-8", errors="replace").read().splitlines()
+                tail, pos = await asyncio.to_thread(
+                    _cc_tail_lines_and_size, jsonl, replay)
             except Exception as _exc:  # noqa: BLE001
                 _log_exc("cc_session_stream.gen", _exc, expected=True)
-                lines = []
-            # replay=0 means "follow only" (reconnect). Guard against Python's
-            # lines[-0:] == lines[0:] which would replay the ENTIRE file on every
-            # reconnect — that ballooned the app's buffer and made it scroll
-            # forever after an idle stream drop.
-            for line in (lines[-replay:] if replay > 0 else []):
+                tail, pos = [], os.path.getsize(jsonl)
+            for line in tail:
                 try:
                     c = _fmt_cc_event(json.loads(line))
                 except Exception as _exc:  # noqa: BLE001
@@ -20071,7 +20100,6 @@ async def cc_session_stream(name: str, request: Request, replay: int = 80):
                     continue
                 if c:
                     yield chunk({"content": c})
-            pos = os.path.getsize(jsonl)
         # follow
         idle = 0
         last_data = time.monotonic()
