@@ -467,8 +467,8 @@ class _SecretMaskFilter(logging.Filter):
                 record.args = {
                     k: (_mask_secrets_text(v) if isinstance(v, str) else v)
                     for k, v in args.items()}
-        except Exception:  # noqa: BLE001 — 遮罩失敗絕不能反過來弄死 logging
-            pass
+        except Exception as _exc:  # noqa: BLE001 — 遮罩失敗絕不能弄死 logging
+            _log_exc("_SecretMaskFilter.filter", _exc, expected=True)
         return True
 
 
@@ -4322,6 +4322,84 @@ def _subsessions_load():
                    interrupted=len(interrupted))
 
 
+# ── SUBSESSIONS 記憶體上限(技術債 4-5b)────────────────────────────────────
+# SUBSESSIONS 是「永久記錄」(canonical.db 有正本,startup 全量讀回),但
+# in-memory 每筆帶最多 ~2MB transcript —— 數月 launchd 進程無上限長大。
+# 這裡只收記憶體 cache,**絕不動 DB 的列**:status=running 永不回收;被收掉
+# 的 sid 再被點開時由 _subsession_hydrate 從 canonical.db 現場撈回,app 看
+# 到的 transcript 不變。TTL 取捨:14 天沒動靜才收(寧長勿短 —— 唯一代價是
+# 舊派工從 /sessions 清單消失,等同重啟前的可見範圍),容量上限再兜底。
+_SUBSESSION_TTL_SECS = float(
+    os.environ.get("BRIDGE_SUBSESSION_TTL", str(14 * 86400)))
+_SUBSESSION_MAX = int(os.environ.get("BRIDGE_SUBSESSION_MAX", "500"))
+
+
+def _subsessions_sweep(now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    evict = [sid for sid, sub in list(SUBSESSIONS.items())
+             if sub.get("status") != "running"
+             and now - (sub.get("lastAt") or 0) > _SUBSESSION_TTL_SECS]
+    overflow = len(SUBSESSIONS) - len(evict) - _SUBSESSION_MAX
+    if overflow > 0:
+        evict_set = set(evict)
+        rest = sorted((sid for sid, sub in list(SUBSESSIONS.items())
+                       if sid not in evict_set
+                       and sub.get("status") != "running"),
+                      key=lambda s: (SUBSESSIONS.get(s) or {}).get("lastAt") or 0)
+        evict.extend(rest[:overflow])
+    for sid in evict:
+        SUBSESSIONS.pop(sid, None)
+        _SPAWN_SECRETS.pop(sid, None)       # 派工走了,BYO key 一起走
+        _SPAWN_SECRETS_TS.pop(sid, None)
+    if evict:
+        _log_event("subsessions_evicted", count=len(evict),
+                   remaining=len(SUBSESSIONS))
+    return len(evict)
+
+
+def _subsession_hydrate(sid: str) -> bool:
+    """把被 sweep 收掉的 sub 從 canonical.db 撈回記憶體(sync、to_thread
+    專用)。形狀對齊 _subsessions_load;DB 也沒有這筆 → False。"""
+    if sid in SUBSESSIONS:
+        return True
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute(
+                "SELECT sid,name,parent,tool,status,cwd,worktree,cc_session,"
+                "last_user,last_at,output_json FROM subsessions WHERE sid=?",
+                (sid,)).fetchone()
+        finally:
+            con.close()
+    except Exception as e:  # noqa: BLE001
+        _log_event("subsession_hydrate_failed", sid=sid,
+                   error=type(e).__name__)
+        return False
+    if not row:
+        return False
+    (sid_, name, parent, tool, status, cwd, worktree, cc_session,
+     last_user, last_at, output_json) = row
+    try:
+        output = [(k, v) for k, v in json.loads(output_json or "[]")]
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_subsession_hydrate", _exc, expected=True)
+        output = []
+    if status == "running":
+        # running 永不被 sweep;DB 還寫著 running 只會是舊行程殘骸,
+        # 照 _subsessions_load 的規則標 interrupted。
+        status = "interrupted"
+        output.append(("text", "\n\n_(bridge 重啟,行程已中斷,可追問續跑)_\n"))
+    SUBSESSIONS.setdefault(sid_, {
+        "name": name, "parent": parent, "tool": tool, "status": status,
+        "cwd": cwd, "worktree": worktree, "cc_session": cc_session,
+        "last_user": last_user, "lastAt": last_at, "proc": None,
+        "output": output,
+    })
+    _log_event("subsession_hydrated", sid=sid)
+    return True
+
+
 _WORK_ORDER_PREFIX = {
     "xcash": "XW",
     "pantianqing": "PT",
@@ -6277,6 +6355,11 @@ async def chat_completions(request: Request):
     created = int(time.time())
 
     # Sub-session (dispatched CC/Codex) — replay + follow its work transcript.
+    if model not in SUBSESSIONS and model.startswith("sub-"):
+        # 技術債 4-5b:被記憶體 sweep 收掉的舊派工,點開時從 canonical.db
+        # 現場撈回 —— 不 hydrate 的話這個 sid 會掉進下面的 persona fallback,
+        # 把追問無聲送給 xcash 人格。
+        await asyncio.to_thread(_subsession_hydrate, model)
     if model in SUBSESSIONS:
         sub = SUBSESSIONS[model]
 
@@ -16810,6 +16893,48 @@ def _cc_read_spawn_config(name: str) -> dict:
 
 # headless dispatch 子程序的 BYO key/config(記憶體 only,永不持久化/log)。
 _SPAWN_SECRETS: dict = {}
+_SPAWN_SECRETS_TS: dict = {}       # sid -> 最後使用(開派/追問)時間
+# TTL 取捨(技術債 4-5b):consumer 只有 _run_dispatch(開派當下)與
+# _run_resume(追問,可能在數天後發生)。過期被收走後追問 fallback {} ——
+# 跟「bridge 重啟後追問」完全同一條既有路徑(secrets 本來就刻意不持久化),
+# session 降級用預設 env 續跑,不是壞掉。所以 TTL 寧長勿短:7 天沒有任何
+# 追問的派工,BYO api_key 不該繼續駐留 RAM(數月 launchd 進程)。
+_SPAWN_SECRETS_TTL_SECS = float(
+    os.environ.get("BRIDGE_SPAWN_SECRET_TTL", str(7 * 86400)))
+_SPAWN_SECRETS_MAX = int(os.environ.get("BRIDGE_SPAWN_SECRET_MAX", "256"))
+
+
+def _spawn_secret_put(sid: str, cfg: dict) -> None:
+    _SPAWN_SECRETS[sid] = cfg
+    _SPAWN_SECRETS_TS[sid] = time.time()
+
+
+def _spawn_secret_get(sid: str):
+    cfg = _SPAWN_SECRETS.get(sid)
+    if cfg is not None:
+        _SPAWN_SECRETS_TS[sid] = time.time()   # 活躍追問刷新 TTL
+    return cfg
+
+
+def _spawn_secrets_sweep(now: float | None = None) -> int:
+    """TTL + 容量上限回收(技術債 4-5b),housekeeping 週期呼叫。"""
+    now = time.time() if now is None else now
+    evicted = [sid for sid, ts in list(_SPAWN_SECRETS_TS.items())
+               if now - ts > _SPAWN_SECRETS_TTL_SECS]
+    overflow = len(_SPAWN_SECRETS) - len(evicted) - _SPAWN_SECRETS_MAX
+    if overflow > 0:
+        # 超額:最久沒用的先走(resume 會刷新 ts,活躍派工不會淪為最舊)。
+        evicted_set = set(evicted)
+        rest = sorted((s for s in _SPAWN_SECRETS if s not in evicted_set),
+                      key=lambda s: _SPAWN_SECRETS_TS.get(s, 0.0))
+        evicted.extend(rest[:overflow])
+    for sid in evicted:
+        _SPAWN_SECRETS.pop(sid, None)
+        _SPAWN_SECRETS_TS.pop(sid, None)
+    if evicted:
+        _log_event("spawn_secrets_evicted", count=len(evicted),
+                   remaining=len(_SPAWN_SECRETS))
+    return len(evicted)
 
 
 def _claude_argv(parent: str, prompt: str, resume: str | None = None,
@@ -16936,7 +17061,7 @@ async def _run_dispatch(sid: str, tool: str, task: str, cwd: str, isolate: bool 
     """Spawn a headless Claude Code / Codex sub-agent for the initial task.
     `config` = 已驗證 spawn config(含 BYO api_key,只在此進子程序 env)。"""
     sub = SUBSESSIONS[sid]
-    cfg = config or _SPAWN_SECRETS.get(sid) or {}
+    cfg = config or _spawn_secret_get(sid) or {}
     provider = "cx" if tool == "codex" else "cc"
     run_cwd = cwd
     if isolate:
@@ -16963,7 +17088,7 @@ async def _run_resume(sid: str, prompt: str):
     the sub-agent keeps its full prior context."""
     sub = SUBSESSIONS[sid]
     cwd = sub.get("cwd") or HOME_ROOT
-    cfg = _SPAWN_SECRETS.get(sid) or {}   # 沿用開派時的 spawn config + BYO key
+    cfg = _spawn_secret_get(sid) or {}   # 沿用開派時的 spawn config + BYO key
     if sub.get("tool") == "codex":
         argv = [_resolve_codex_bin(), "exec"] + _spawn_cx_exec_flags(cfg) + ["--json", prompt]
         env = _spawn_env(cfg, "cx")
@@ -38314,7 +38439,7 @@ async def dispatch(request: Request):
                         "spawn_config": _spawn_config_public(spawn_cfg)}
     # 完整 config(含 api_key)只放記憶體,供追問 resume 重建 env;絕不持久化。
     if spawn_cfg:
-        _SPAWN_SECRETS[sid] = spawn_cfg
+        _spawn_secret_put(sid, spawn_cfg)
     _subsession_persist(sid)   # issue #5: registered rows survive a restart
     _registry_register(sid, provider="dispatch", name=task[:40],
                        purpose=(body.get("purpose") or "").strip() or task[:200],
@@ -39939,6 +40064,12 @@ async def _housekeeping_loop():
             # The janitor must never die — a dead loop silently stops rotating
             # logs too, which is the failure this issue exists to prevent.
             _log_exc("_housekeeping_loop.reap", _exc, expected=True)
+        try:
+            # 技術債 4-5b:SUBSESSIONS / _SPAWN_SECRETS 記憶體上限回收。
+            _spawn_secrets_sweep()
+            _subsessions_sweep()
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("_housekeeping_loop.bound", _exc, expected=True)
         await asyncio.sleep(_LOG_ROTATE_CHECK_SECS)
 
 
