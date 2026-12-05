@@ -121,6 +121,11 @@ _ENV_TMP_DEFAULTS = {
     # 這樣紅的)。統一給測試行程一把已知的 token;要測「沒配 token」情境的
     # 檔自己 patch bridge.BRIDGE_TOKEN。
     "BRIDGE_TOKEN":                "test-unit-token",
+    # BRIDGE_TOKEN 啟動守門(技術債 1-2):production 啟動時 token 缺失/
+    # CHANGE-ME/太短會直接拒啟(sys.exit)。測試行程用的 test-unit-token
+    # 是刻意的假 token,走明示逃生口;要測守門本身的檔呼叫純函式
+    # `bridge._bridge_token_problem` / `_enforce_bridge_token`,不靠 env。
+    "BRIDGE_ALLOW_INSECURE_TOKEN": "1",
     "POCKET_HOSTS_PUSH_STATE":     os.path.join(_TMP, "last-pushed-hosts.json"),
     "POCKET_TG_SYNC_FILE":         os.path.join(_TMP, "telegram-sync.json"),
     # 本機 Ollama lane:測試一律**關掉**。不關的話每個走到 text_gen 的測試

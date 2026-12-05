@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import difflib
 import functools
@@ -425,6 +426,111 @@ def _log_event(event: str, **fields) -> None:
         **fields,
     }
     print("[bridge-event] " + json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
+
+
+# ── Token 遮罩 log filter(技術債 1-1)────────────────────────────────────
+# uvicorn 的 access log 會照抄整條 request line(含 ?token=<bearer> query)
+# 進 bridge.err.log —— WS 握手走 query fallback 時,等於把 shell 級憑證明文
+# 落盤。這裡在 uvicorn 的 logger/handler 上掛 Filter,把 token-ish query 值
+# 與 Bearer/Authorization 值一律遮成 ****。Filter 只改內容、永遠回 True。
+_SECRET_MASK_PATTERNS = (
+    # ?token=xxx / &access_token=xxx / 裸 token=xxx(key 以 token 結尾都算)
+    (re.compile(r"(?i)(\b[a-z0-9_\-]*token=)([^&\s\"']+)"), r"\1****"),
+    # Bearer <value>
+    (re.compile(r"(?i)(\bbearer[ =:]+)([a-z0-9\-._~+/=]+)"), r"\1****"),
+    # Authorization: <value>(非 bearer 形式;bearer 值已由上一條遮掉)
+    (re.compile(r"(?i)(\bauthorization\b[\"']?\s*[:=]\s*[\"']?)(?!bearer\b)"
+                r"([^\"',;\s]+)"), r"\1****"),
+)
+
+
+def _mask_secrets_text(text: str) -> str:
+    for pat, rep in _SECRET_MASK_PATTERNS:
+        text = pat.sub(rep, text)
+    return text
+
+
+class _SecretMaskFilter(logging.Filter):
+    """遮罩 LogRecord 的 msg 與 args(uvicorn access log 的 request line 放在
+    args 裡,formatter 之後才拼進訊息,所以兩邊都要遮)。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
+        try:
+            if isinstance(record.msg, str):
+                record.msg = _mask_secrets_text(record.msg)
+            args = record.args
+            if isinstance(args, tuple):
+                record.args = tuple(
+                    _mask_secrets_text(a) if isinstance(a, str) else a
+                    for a in args)
+            elif isinstance(args, dict):
+                record.args = {
+                    k: (_mask_secrets_text(v) if isinstance(v, str) else v)
+                    for k, v in args.items()}
+        except Exception:  # noqa: BLE001 — 遮罩失敗絕不能反過來弄死 logging
+            pass
+        return True
+
+
+_SECRET_MASK_FILTER = _SecretMaskFilter()
+
+
+def _install_secret_mask_filters() -> None:
+    """logger 與 handler 都掛(logger 的 filter 不會套到子 logger 的 record,
+    handler 的才蓋得到全部出口)。import 時就裝 —— uvicorn CLI 先配置 logging
+    再 import app;startup 再補一次防之後重配。冪等。"""
+    for name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        lg = logging.getLogger(name)
+        if _SECRET_MASK_FILTER not in lg.filters:
+            lg.addFilter(_SECRET_MASK_FILTER)
+        for h in lg.handlers:
+            if _SECRET_MASK_FILTER not in h.filters:
+                h.addFilter(_SECRET_MASK_FILTER)
+
+
+_install_secret_mask_filters()
+
+
+# ── BRIDGE_TOKEN 啟動守門(技術債 1-2)───────────────────────────────────
+# bridge 綁 0.0.0.0 且終端機端點預設 ON;env 一掉(plist 重生、venv 搬遷,
+# h2 事件那一類)就會拿公開常數 "CHANGE-ME" 當唯一門鎖照常開機。這裡選
+# 「拒絕啟動」而不是「靜默改綁 127.0.0.1」:靜默換綁會讓已配對的手機無聲
+# 斷線、查不到原因;拒啟 + 大聲記事件,launchd/watchdog 立刻看得到。
+_BRIDGE_TOKEN_MIN_LEN = 16
+
+
+def _bridge_token_problem(token) -> str | None:
+    """純邏輯:token 不可用的原因;None = 可用。"""
+    t = token.strip() if isinstance(token, str) else ""
+    if not t:
+        return "missing"
+    if t == "CHANGE-ME":
+        return "default_placeholder"
+    if len(t) < _BRIDGE_TOKEN_MIN_LEN:
+        return "too_short"
+    return None
+
+
+def _enforce_bridge_token(token, environ=None) -> bool:
+    """True = 放行。問題 token:BRIDGE_ALLOW_INSECURE_TOKEN=1(本機 dev/
+    測試的明示逃生口)→ 記事件放行;否則記事件,呼叫端拒絕啟動。"""
+    env = os.environ if environ is None else environ
+    problem = _bridge_token_problem(token)
+    if problem is None:
+        return True
+    if (env.get("BRIDGE_ALLOW_INSECURE_TOKEN") or "").strip() == "1":
+        _log_event("bridge_token_insecure_allowed", problem=problem)
+        return True
+    _log_event("bridge_token_rejected", problem=problem,
+               hint="set a >=16-char BRIDGE_TOKEN in the LaunchAgent plist, "
+                    "or BRIDGE_ALLOW_INSECURE_TOKEN=1 for local dev")
+    return False
+
+
+if not _enforce_bridge_token(BRIDGE_TOKEN):
+    sys.exit("BRIDGE_TOKEN missing/placeholder/too short — refusing to start "
+             "(see bridge_token_rejected event; BRIDGE_ALLOW_INSECURE_TOKEN=1 "
+             "overrides for local dev)")
 
 
 # ── 例外可觀測性(issue #7 項目 1)─────────────────────────────────────────
@@ -43418,6 +43524,9 @@ async def _start_agent_registry():
 async def _start_housekeeping():
     global _MAIN_LOOP
     _MAIN_LOOP = asyncio.get_running_loop()
+    # 技術債 1-1:import 時已裝過;這裡補一次,防 import 之後 logging 被重配
+    # (uvicorn reload/自訂 log config)把 handler 換掉。冪等。
+    _install_secret_mask_filters()
     task = asyncio.create_task(_housekeeping_loop())
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
