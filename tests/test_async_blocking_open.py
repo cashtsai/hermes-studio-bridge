@@ -39,7 +39,9 @@ SRC = os.path.join(ROOT, "bridge.py")
 #: 2026-11-20 凍結。**只准往下調。**
 #: 當時的分布:8 處固定路徑(console 資產 / CLIENT_LOG / 診斷目錄),
 #: 15 處路徑可變(session 逐字稿、provider 輸入、上傳)。
-BASELINE = 23
+#: 2026-12-05 還掉一處:cc_session_stream 的 transcript 整檔同步讀改走
+#: to_thread 讀尾(技術債 4-2)→ 23 降 22。
+BASELINE = 22
 
 
 def _blocking_opens(path: str) -> list[tuple[int, str]]:
