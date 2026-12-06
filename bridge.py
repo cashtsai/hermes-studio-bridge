@@ -20010,6 +20010,10 @@ async def _pocket_tmux_replace(name: str, cwd: str, argv: list[str]) -> None:
     await _tmux_run("set-option", "-t", name, "remain-on-exit", "on")
     await _tmux_run("set-option", "-t", name, "destroy-unattached", "off")
     _PANE_CACHE.pop(name, None)
+    # 標題快取也要一起丟:這裡是**同名換了一條新 session**,留著的舊標題(例如
+    # 前一條還停在 spinner 前綴)會被 `_cc_busy_verdict` 當成新 session 的忙碌
+    # 訊號 —— 快取只能存在同一條 session 的生命週期內。
+    _CC_TITLE_CACHE.pop(name, None)
 
 
 async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
