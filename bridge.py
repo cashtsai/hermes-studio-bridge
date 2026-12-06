@@ -21260,6 +21260,71 @@ def _cc_pane_blocked(pane: str, title: str | None = None) -> bool:
     return cc_detect.classify(pane, title)["state"] == "blocked"
 
 
+# ── 第二刀:hook 漏發終止事件時的 pane 兜底(2026-12-06 機主實機 build 257)──
+# `_cc_status_core` 原本只要 hook state 還在 `_CC_HOOK_TTL`(600s)內就**完全
+# 不看 pane**。Claude Code 的 Stop hook 會漏發 —— 同一份 bridge.out.log 當天
+# 470 次 UserPromptSubmit 只對上 413 次 Stop,漏發是常態不是意外 —— 漏掉那輪
+# app 的「回覆中」就一路亮到 TTL 到期才翻面(實測 604 秒)。
+#
+# 解法刻意**不是**把 TTL 調小:那只是把假忙碌縮短,沒解決「hook 遮蔽事實」這個
+# 結構問題(而且 TTL 另有用途,長回合要靠它撐住「它還活著」的訊號)。
+# 改成:**hook 說 busy、但 pane 連續 K 秒掃不到 spinner → 信 pane**。
+#
+# K 怎麼定:
+#   ‧ 下限綁 `_PANE_CACHE_TTL`(pane 擷取有 5 秒快取)的兩倍 —— 不然「連續 K
+#     秒」可能從頭到尾都在看**同一張**快取 pane,一次擷取抖動就足以翻面。
+#     2×TTL 保證這段時間內至少換過一張新 pane。
+#   ‧ 工具長時間執行期間 spinner 仍在(cc_detect 判 working),所以跑半小時的
+#     Bash 不會被誤判;真正會停在 idle 的只有「回合已經結束」。
+#   ‧ 上限只要遠小於 600 秒就達到目的 —— 10 秒 vs 604 秒是兩個量級。
+_CC_PANE_IDLE_GRACE = max(8.0, _PANE_CACHE_TTL * 2)
+_CC_PANE_IDLE_SINCE: dict[str, float] = {}      # name -> 連續閒置的起算 epoch
+_CC_BUSY_FIXUP_LOGGED: dict[str, tuple] = {}    # name -> 已記過的 (事件, hook 戳)
+
+
+def _cc_pane_idle_for(name: str, pane: str, hook_state: dict | None,
+                      now: float | None = None) -> float:
+    """pane 連續「明確閒置」已經多久(秒)。pane 一忙就歸零。
+
+    三個刻意的保守條款(每一條都是為了「寧可晚翻面,也不要誤翻」):
+      ‧ 只有 cc_detect 判 `idle` 才算。判 `blocked`(卡權限/確認框)**不**算
+        閒置 —— 那種回合還活著,翻掉會把一個 turn 拆成兩段,而「它在等人」
+        這件事另有 `st["blocked"]` 在報。
+      ‧ 空 pane 不算閒置。tmux 逾時 / capture 失敗都回 ""(見 `_tmux_run` 的
+        rc=124 路徑),而 cc_detect 把空字串判成 idle —— 不擋的話 tmux 打個嗝
+        就足以把真忙碌的回合翻成閒置。
+      ‧ 計時起點不得早於 hook 說「開始忙」的那一刻。UserPromptSubmit 回來後
+        spinner 要 ~0.5-2.5s 才畫出來(見 `_cc_hook_deferred_disambiguate`),
+        沒這個下限的話,上一輪殘留的閒置計時會讓新回合一開跑就被翻掉。
+    """
+    now = time.time() if now is None else now
+    if (not str(pane or "").strip()
+            or cc_detect.classify(pane)["state"] != "idle"):
+        _CC_PANE_IDLE_SINCE.pop(name, None)
+        return 0.0
+    since = _CC_PANE_IDLE_SINCE.setdefault(name, now)
+    floor = 0.0
+    if hook_state:
+        try:
+            floor = float(hook_state.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            floor = 0.0
+    return max(0.0, now - max(since, floor))
+
+
+def _cc_log_busy_fixup(name: str, event: str, hook_state: dict, **fields) -> None:
+    """同一個「被兜底修掉的 hook 狀態」只記一次 log。
+
+    卡片開著時 status 每 1.2~2.5 秒打一次,而被翻掉的 hook state 會一直留著
+    (兜底刻意不回寫),不節流就是每秒一行把 log 洗掉。"""
+    key = (event, str(hook_state.get("updated_at") or ""))
+    if _CC_BUSY_FIXUP_LOGGED.get(name) == key:
+        return
+    _CC_BUSY_FIXUP_LOGGED[name] = key
+    _log_event(event, session=name,
+               hook_source=str(hook_state.get("source") or ""), **fields)
+
+
 # CC interrupt + busy status (parity with Codex's stop/active). The app uses
 # these to offer a stop button and to detect a running turn reliably instead of
 # guessing from stream silence (which mis-fires on long, quiet commands).
@@ -22081,9 +22146,19 @@ async def _cc_status_core(name: str) -> dict:
         return {"busy": False, "running": False, "mode": None, "prompt": None}
     pane = await _tmux_capture_cached(name)
     hook_state = _cc_fresh_hook_state(name)
+    pane_idle_for = _cc_pane_idle_for(name, pane, hook_state)
     if hook_state:
         busy = bool(hook_state.get("busy"))
-        if (not busy and hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
+        if busy and pane_idle_for >= _CC_PANE_IDLE_GRACE:
+            # 第二刀:hook 說 busy,但 pane 已經連續 _CC_PANE_IDLE_GRACE 秒
+            # 明確閒置 → hook 漏發終止事件,信 pane(理由見該常數的註解)。
+            # 刻意**不**回寫 _CC_HOOK_STATE:這是推論不是事實,寫進去會讓下一輪
+            # 真的忙起來時被自己的推論遮住(方向相反的同一個病)。不回寫也代表
+            # 下一圈 pane 一轉起來 busy 就自動回 True,不需要任何解除機制。
+            busy = False
+            _cc_log_busy_fixup(name, "cc_hook_busy_overridden", hook_state,
+                               pane_idle_s=round(pane_idle_for, 1))
+        elif (not busy and hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
                 and _cc_pane_busy(pane)):
             # 這個 busy=False 是 bridge 從 transcript 推論出來的(api_error),
             # 不是 CLI 發的 Stop。pane 還在轉就以 pane 為準 —— 否則萬一 CC 自己

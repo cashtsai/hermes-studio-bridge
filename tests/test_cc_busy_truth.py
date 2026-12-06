@@ -54,6 +54,15 @@ BUSY_PANE = """\
    esc to interrupt
 """
 
+# 卡在等人按的框(cc_detect 判 blocked,不是 idle)。
+BLOCKED_PANE = """\
+────────────────────────────────────────
+ Switch model?
+ ❯ 1. Yes, switch to sonnet
+   2. No, go back
+   Enter to confirm · Esc to cancel
+"""
+
 
 def _api_error_line(ts: str, *, flagged: bool = True) -> str:
     """CC 2.1.x 真的寫進 transcript 的那一行(欄位照抄實機樣本)。"""
@@ -198,17 +207,31 @@ class _StatusHarness(unittest.TestCase):
         bridge._cc_prompt = lambda pane: None
         bridge._cc_conf_rows = lambda: []
         bridge._cc_refine_q_index = _refine_stub
+        bridge._CC_PANE_IDLE_SINCE.pop(NAME, None)
+        bridge._CC_BUSY_FIXUP_LOGGED.pop(NAME, None)
         bridge._CC_HOOK_STATE.pop(NAME, None)
         bridge._CC_TURN_STARTED_AT.pop(NAME, None)
 
     def tearDown(self):
         for k, v in self._saved.items():
             setattr(bridge, k, v)
+        bridge._CC_PANE_IDLE_SINCE.pop(NAME, None)
+        bridge._CC_BUSY_FIXUP_LOGGED.pop(NAME, None)
         bridge._CC_HOOK_STATE.pop(NAME, None)
         bridge._CC_TURN_STARTED_AT.pop(NAME, None)
 
     def status(self):
         return asyncio.run(bridge._cc_status_core(NAME))
+
+    def busy_hook(self, age: float = 0.0) -> dict:
+        """hook 說「在忙」,`age` 秒前說的。"""
+        st = {"busy": True, "updated_at": time.time() - age, "source": "hook"}
+        bridge._CC_HOOK_STATE[NAME] = st
+        bridge._CC_TURN_STARTED_AT[NAME] = st["updated_at"]
+        return st
+
+    def pane_idle_since(self, ago: float) -> None:
+        bridge._CC_PANE_IDLE_SINCE[NAME] = time.time() - ago
 
 
 class ApiErrorStatusTest(_StatusHarness):
@@ -239,6 +262,112 @@ class ApiErrorStatusTest(_StatusHarness):
         self.assertFalse(self.status()["busy"])
 
 
+class PaneOverrideTest(_StatusHarness):
+    """第二刀(通殺):hook 說 busy、pane 連續 K 秒閒置 → 信 pane。
+
+    不管 hook 為什麼漏(API 錯誤、CLI 當掉、hook curl 逾時、session 被外部
+    kill…)都一體適用 —— 這是第一刀的通用兜底。
+    """
+
+    def test_pane_idle_past_the_grace_wins_over_a_busy_hook(self):
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
+        self.assertFalse(self.status()["busy"],
+                         "pane 連續閒置超過寬限 → 不准再謊報回覆中")
+
+    def test_brief_idle_does_not_flip(self):
+        """寬限期內一律維持 busy —— 單次擷取抖動不足以翻面。"""
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(2.0)
+        self.assertTrue(self.status()["busy"])
+
+    def test_busy_pane_keeps_busy_true(self):
+        """反方向:pane 仍在轉 → 維持 true,而且連續計時要歸零重算。"""
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(9999)            # 上一輪留下的殘值
+        self.pane = BUSY_PANE
+        self.assertTrue(self.status()["busy"])
+        self.assertNotIn(NAME, bridge._CC_PANE_IDLE_SINCE,
+                         "pane 一忙就該歸零,不然殘值會翻掉下一輪")
+
+    def test_streak_cannot_predate_the_hooks_busy_moment(self):
+        """新回合剛開跑的保護。
+
+        UserPromptSubmit 回來後 spinner 要 ~0.5-2.5s 才畫出來。沒有「計時起點
+        不得早於 hook 說開始忙」這個下限,上一輪殘留的閒置計時會讓每個新回合
+        第一次輪詢就被翻掉 —— 那會是比原 bug 更嚴重的回歸。
+        """
+        self.busy_hook(age=0.5)               # 0.5 秒前才說開始忙
+        self.pane_idle_since(9999)            # 但閒置計時殘值很舊
+        self.assertTrue(self.status()["busy"])
+
+    def test_blocked_pane_is_not_idle(self):
+        """卡權限/確認框的回合還活著 —— 不納入兜底。
+
+        「它在等人」這件事另有 `st["blocked"]` 在報;把它翻成閒置只會把一個
+        turn 拆成兩段,還會多推一次「回來看」的推播。
+        """
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(9999)
+        self.pane = BLOCKED_PANE
+        self.assertTrue(self.status()["busy"])
+
+    def test_blank_pane_is_not_idle(self):
+        """tmux 逾時 / capture 失敗都回 ""(見 `_tmux_run` 的 rc=124 路徑),
+        而 cc_detect 把空字串判成 idle —— 不擋的話 tmux 打個嗝就能把真忙碌的
+        回合翻成閒置。"""
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(9999)
+        self.pane = ""
+        self.assertTrue(self.status()["busy"])
+
+    def test_override_is_not_written_back_and_self_corrects(self):
+        """兜底刻意不回寫 `_CC_HOOK_STATE`。
+
+        它是推論,寫進去就會變成方向相反的同一個病(下一輪真的忙起來時被自己
+        的推論遮住)。不回寫的附帶好處:pane 一轉起來 busy 自動回 True,不需要
+        任何解除機制。
+        """
+        hook = self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
+        self.assertFalse(self.status()["busy"])
+        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"],
+                        "hook state 必須原封不動")
+        self.assertEqual(bridge._CC_HOOK_STATE[NAME]["updated_at"],
+                         hook["updated_at"])
+        self.pane = BUSY_PANE
+        self.assertTrue(self.status()["busy"], "pane 一轉回來就該自己修正")
+
+    def test_fresh_idle_hook_still_wins_over_a_busy_pane(self):
+        """只做單向 —— hook 說不忙就是不忙,不給 pane 翻案(pane 有 5 秒快取,
+        回合剛結束那一瞬間常常還留著 spinner)。"""
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "hook"}
+        self.pane = BUSY_PANE
+        self.assertFalse(self.status()["busy"])
+
+
+class GraceConstantTest(unittest.TestCase):
+    """K 的取法要有保證,不能是一個隨手寫的魔術數字。"""
+
+    def test_grace_covers_at_least_two_independent_pane_captures(self):
+        """pane 擷取有 `_PANE_CACHE_TTL` 秒快取 —— K 小於 2×TTL 的話,「連續 K
+        秒閒置」可能從頭到尾都在看**同一張**快取 pane。這條釘住的是:有人調小
+        K 或調大快取 TTL 時會先紅,而不是安靜地退化成一次擷取就翻面。"""
+        self.assertGreaterEqual(bridge._CC_PANE_IDLE_GRACE,
+                                bridge._PANE_CACHE_TTL * 2)
+
+    def test_grace_is_two_orders_below_the_hook_ttl(self):
+        self.assertLess(bridge._CC_PANE_IDLE_GRACE,
+                        bridge._CC_HOOK_TTL / 10)
+
+    def test_hook_ttl_was_not_just_shrunk_instead(self):
+        """把 TTL 調小只是把假忙碌縮短,沒解決「hook 遮蔽事實」;而且 TTL 另有
+        用途(長回合要靠它撐住「它還活著」的訊號,見 `_CC_TURN_STARTED_AT`
+        的註解)。這條擋的是日後有人想走這條捷徑。"""
+        self.assertEqual(bridge._CC_HOOK_TTL, 600.0)
+
+
 class FollowerWiringTest(unittest.TestCase):
     """接線自檢 —— 出貨版的 CC 畫面走卡片流 follower,不是 v1
     `/ccsessions/{name}/status`。漏接線就等於沒修(`_cc_pane_blocked` 當年
@@ -254,6 +383,16 @@ class FollowerWiringTest(unittest.TestCase):
         j = self.src.find("st = await _cc_status_core(name)", i)
         self.assertGreater(i, 0, "follower 必須呼叫 _cc_api_error_stop")
         self.assertGreater(j, i, "且必須在取 st 之前 —— 順序反了就慢一圈")
+
+    def test_status_core_consults_the_pane_even_with_a_fresh_hook(self):
+        """修之前 `_cc_status_core` 只要 hook state 新鮮就**完全不看 pane**。
+        這條釘住兜底還在線上 —— 這個函式是 v1 status 與卡片流 follower 共用的
+        同一份真相,補在這裡兩條路一起受益。"""
+        i = self.src.find("async def _cc_status_core(")
+        j = self.src.find("async def _cc_status_core", i + 10)
+        body = self.src[i:j if j > i else i + 6000]
+        self.assertIn("_cc_pane_idle_for(name, pane, hook_state)", body)
+        self.assertIn("_CC_PANE_IDLE_GRACE", body)
 
     def test_the_terminal_flags_are_actually_consumed(self):
         """這些欄位在修之前兩個 repo grep 命中 0。別再變成沒人消費的旗標。"""
