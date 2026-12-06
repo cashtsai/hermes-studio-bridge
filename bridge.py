@@ -37941,6 +37941,25 @@ def _openclaw_pending_by_session() -> dict:
     return out
 
 
+def _approvals_expire_feed(aid: str, sid: str, rec: dict) -> None:
+    """過期卡的卡片流收尾。**只准在事件圈上跑** —— `SessionCardStore`
+    檔頭明寫「單事件圈,不需要鎖」,而 `_push` 做 `self.seq += 1`(非原子)
+    並對每個訂閱者呼 `asyncio.Event.set()`(非 thread-safe)。
+    由 `_approvals_expire` 經 `_MAIN_LOOP.call_soon_threadsafe` 排進來。"""
+    try:
+        if sid.startswith("hermes:"):
+            _hp_cards_feed_approval(sid, rec, resolved="expired")
+        elif sid.startswith("claude_code:"):
+            _cc_cards_feed_approval(sid.split(":", 1)[1], rec,
+                                    resolved="expired")
+        elif sid.startswith("openclaw:"):
+            _OC_APPROVAL_METHODS.pop(aid, None)
+            _oc_cards_feed_approval(sid.split(":", 1)[1], rec,
+                                    resolved="expired")
+    except Exception as e:  # noqa: BLE001
+        _log_event("approval_expire_feed_error", id=aid, error=str(e)[:160])
+
+
 def _approvals_expire(con):
     now = time.time()
     # A3:過期不只翻 DB 狀態,存在中的卡片流也要同卡收尾(不然 pending 卡
@@ -37960,22 +37979,23 @@ def _approvals_expire(con):
         # 呼叫端(各 pending 掃描/清單端點)本來就在本函式返回後立刻 commit,
         # 提前無害。
         con.commit()
+    # 卡片流收尾一律排回主事件圈(2026-12-06):本函式的呼叫端有七處已經
+    # 走 `asyncio.to_thread`(`_hermes_pending_by_session`、`_approval_list_db`
+    # …,其中五處在 main 上就是如此),在池執行緒裡直接動 `SessionCardStore`
+    # 違反該檔「單事件圈,不需要鎖」的前提。同圈呼叫也安全:排到下一輪跑。
+    # 用的是 `_report_notice_create` 早就在用的同一個家法(_MAIN_LOOP +
+    # call_soon_threadsafe),不是為這裡新發明的機制。
+    loop = _MAIN_LOOP
     for aid, title, sid in stale:
         rec = {"id": aid, "title": title}
         sid = str(sid or "")
         _approval_resolved_broadcast(aid, "expired")   # waiter RAII:過期即廣播
-        try:
-            if sid.startswith("hermes:"):
-                _hp_cards_feed_approval(sid, rec, resolved="expired")
-            elif sid.startswith("claude_code:"):
-                _cc_cards_feed_approval(sid.split(":", 1)[1], rec,
-                                        resolved="expired")
-            elif sid.startswith("openclaw:"):
-                _OC_APPROVAL_METHODS.pop(aid, None)
-                _oc_cards_feed_approval(sid.split(":", 1)[1], rec,
-                                        resolved="expired")
-        except Exception as e:  # noqa: BLE001
-            _log_event("approval_expire_feed_error", id=aid, error=str(e)[:160])
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(_approvals_expire_feed, aid, sid, rec)
+        else:
+            # 沒有事件圈(單元測試直呼、啟動前的同步路徑)→ 就地做,
+            # 這時本來就只有一條執行緒在跑。
+            _approvals_expire_feed(aid, sid, rec)
 
 
 # B4 (issue #9): an approval that never expires pends forever if the phone
