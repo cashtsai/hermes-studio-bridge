@@ -497,6 +497,11 @@ _install_secret_mask_filters()
 # 「拒絕啟動」而不是「靜默改綁 127.0.0.1」:靜默換綁會讓已配對的手機無聲
 # 斷線、查不到原因;拒啟 + 大聲記事件,launchd/watchdog 立刻看得到。
 _BRIDGE_TOKEN_MIN_LEN = 16
+# 公開常數不只 "CHANGE-ME":deploy/ai.studio.hermes-bridge.plist 模板的
+# REPLACE_WITH_BRIDGE_TOKEN 有 25 字,光長度門檻擋不住,忘了換就等於拿
+# repo 裡人人看得到的字串當門鎖。
+_BRIDGE_TOKEN_PLACEHOLDERS = frozenset(
+    {"CHANGE-ME", "REPLACE_WITH_BRIDGE_TOKEN"})
 
 
 def _bridge_token_problem(token) -> str | None:
@@ -504,7 +509,7 @@ def _bridge_token_problem(token) -> str | None:
     t = token.strip() if isinstance(token, str) else ""
     if not t:
         return "missing"
-    if t == "CHANGE-ME":
+    if t in _BRIDGE_TOKEN_PLACEHOLDERS:
         return "default_placeholder"
     if len(t) < _BRIDGE_TOKEN_MIN_LEN:
         return "too_short"
@@ -4334,18 +4339,28 @@ _SUBSESSION_TTL_SECS = float(
 _SUBSESSION_MAX = int(os.environ.get("BRIDGE_SUBSESSION_MAX", "500"))
 
 
+def _sub_active_at(sub: dict) -> float:
+    """回收時鐘:lastAt(真實活動)與 hydratedAt(被點開撈回)取大者。
+    hydrate 回來的列 lastAt 是舊的(可能早就超過 TTL),只看 lastAt 會被
+    下一輪 sweep 立刻再收走 —— 最壞情況發生在 chat_completions 的
+    「to_thread hydrate → `in SUBSESSIONS`」間隙,追問會無聲掉進 persona
+    fallback(hydrate 要防的正是這個)。點開本身就是使用者活動,所以
+    hydratedAt 一樣算數;lastAt 保持原值,app 顯示的時間不受影響。"""
+    return max(sub.get("lastAt") or 0, sub.get("hydratedAt") or 0)
+
+
 def _subsessions_sweep(now: float | None = None) -> int:
     now = time.time() if now is None else now
     evict = [sid for sid, sub in list(SUBSESSIONS.items())
              if sub.get("status") != "running"
-             and now - (sub.get("lastAt") or 0) > _SUBSESSION_TTL_SECS]
+             and now - _sub_active_at(sub) > _SUBSESSION_TTL_SECS]
     overflow = len(SUBSESSIONS) - len(evict) - _SUBSESSION_MAX
     if overflow > 0:
         evict_set = set(evict)
         rest = sorted((sid for sid, sub in list(SUBSESSIONS.items())
                        if sid not in evict_set
                        and sub.get("status") != "running"),
-                      key=lambda s: (SUBSESSIONS.get(s) or {}).get("lastAt") or 0)
+                      key=lambda s: _sub_active_at(SUBSESSIONS.get(s) or {}))
         evict.extend(rest[:overflow])
     for sid in evict:
         SUBSESSIONS.pop(sid, None)
@@ -4395,6 +4410,9 @@ def _subsession_hydrate(sid: str) -> bool:
         "cwd": cwd, "worktree": worktree, "cc_session": cc_session,
         "last_user": last_user, "lastAt": last_at, "proc": None,
         "output": output,
+        # 回收時鐘用(見 _sub_active_at):撈回即視為活動,否則 lastAt 太舊
+        # 會被下一輪 sweep 立刻收回去,甚至趕在呼叫端讀到之前。
+        "hydratedAt": time.time(),
     })
     _log_event("subsession_hydrated", sid=sid)
     return True

@@ -27,6 +27,10 @@ class TokenProblemTest(unittest.TestCase):
                          "default_placeholder")
         self.assertEqual(bridge._bridge_token_problem("  CHANGE-ME  "),
                          "default_placeholder")
+        # deploy plist 模板的佔位字串:25 字,長度門檻擋不住,必須指名。
+        self.assertEqual(
+            bridge._bridge_token_problem("REPLACE_WITH_BRIDGE_TOKEN"),
+            "default_placeholder")
 
     def test_too_short(self):
         self.assertEqual(bridge._bridge_token_problem("a" * 15), "too_short")

@@ -139,6 +139,28 @@ class HydrateTest(unittest.TestCase):
         self.assertEqual(got["cc_session"], "cc-123")
         self.assertEqual(got["output"], entry["output"])
 
+    def test_hydrated_entry_not_immediately_reswept(self):
+        """hydrate 回來的列 lastAt 是舊的;回收時鐘要認 hydratedAt,否則
+        下一輪 sweep(甚至 chat_completions 讀到之前)就把它再收走,追問
+        掉回 persona fallback —— hydrate 要防的正是這個。"""
+        sid = "sub-hydrate-fresh"
+        entry = {"name": "任務B", "parent": "yuanfang", "tool": "claude-code",
+                 "status": "done", "cwd": "/tmp", "worktree": None,
+                 "cc_session": None, "last_user": None,
+                 "lastAt": time.time() - bridge._SUBSESSION_TTL_SECS - 60,
+                 "proc": None, "output": [("text", "x")]}
+        bridge.SUBSESSIONS[sid] = entry
+        self.assertTrue(bridge._subsession_persist(sid))
+        bridge._subsessions_sweep()
+        self.assertNotIn(sid, bridge.SUBSESSIONS)
+        self.assertTrue(bridge._subsession_hydrate(sid))
+        self.assertEqual(bridge._subsessions_sweep(), 0,
+                         "剛 hydrate 的列不得被立刻再回收")
+        self.assertIn(sid, bridge.SUBSESSIONS)
+        # 顯示用的 lastAt 不受影響(hydratedAt 只進回收時鐘)。
+        self.assertAlmostEqual(bridge.SUBSESSIONS[sid]["lastAt"],
+                               entry["lastAt"], delta=5)
+
     def test_hydrate_unknown_sid_false(self):
         self.assertFalse(bridge._subsession_hydrate("sub-never-existed"))
         self.assertNotIn("sub-never-existed", bridge.SUBSESSIONS)
