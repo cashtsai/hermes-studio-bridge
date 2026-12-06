@@ -38,6 +38,9 @@ _TMP = tempfile.mkdtemp(prefix="sub-entitlement-")
 os.environ["POCKET_CANON_DB"] = os.path.join(_TMP, "canonical.db")
 os.environ["POCKET_ACCOUNTS_DB"] = os.path.join(_TMP, "accounts.db")
 os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
+# 技術債 1-2 啟動守門:test-unit-token 短於 16 字是刻意的假 token,走明示
+# 逃生口(本檔沒 import tests/_isolation,得自己設)。
+os.environ.setdefault("BRIDGE_ALLOW_INSECURE_TOKEN", "1")
 # 訂閱模組配置:bundle id + 假 Apple Root CA(下面產生後才寫檔,但 bridge 只在
 # 呼叫時才讀檔,import 期不讀,所以先設路徑沒問題)。
 _ROOT_CA_PATH = os.path.join(_TMP, "fake-apple-root.pem")

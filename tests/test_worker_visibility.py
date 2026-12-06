@@ -19,6 +19,9 @@ _TMP = tempfile.mkdtemp(prefix="worker-visibility-test-")
 os.environ.setdefault("POCKET_CANON_DB", os.path.join(_TMP, "canonical.db"))
 os.environ.setdefault("POCKET_REGISTRY_DB", os.path.join(_TMP, "bridge-registry.db"))
 os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
+# 技術債 1-2 啟動守門:test-unit-token 短於 16 字是刻意的假 token,走明示
+# 逃生口(本檔沒 import tests/_isolation,得自己設)。
+os.environ.setdefault("BRIDGE_ALLOW_INSECURE_TOKEN", "1")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bridge  # noqa: E402

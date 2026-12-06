@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import difflib
 import functools
@@ -425,6 +426,116 @@ def _log_event(event: str, **fields) -> None:
         **fields,
     }
     print("[bridge-event] " + json.dumps(payload, ensure_ascii=False, sort_keys=True), flush=True)
+
+
+# ── Token 遮罩 log filter(技術債 1-1)────────────────────────────────────
+# uvicorn 的 access log 會照抄整條 request line(含 ?token=<bearer> query)
+# 進 bridge.err.log —— WS 握手走 query fallback 時,等於把 shell 級憑證明文
+# 落盤。這裡在 uvicorn 的 logger/handler 上掛 Filter,把 token-ish query 值
+# 與 Bearer/Authorization 值一律遮成 ****。Filter 只改內容、永遠回 True。
+_SECRET_MASK_PATTERNS = (
+    # ?token=xxx / &access_token=xxx / 裸 token=xxx(key 以 token 結尾都算)
+    (re.compile(r"(?i)(\b[a-z0-9_\-]*token=)([^&\s\"']+)"), r"\1****"),
+    # Bearer <value>
+    (re.compile(r"(?i)(\bbearer[ =:]+)([a-z0-9\-._~+/=]+)"), r"\1****"),
+    # Authorization: <value>(非 bearer 形式;bearer 值已由上一條遮掉)
+    (re.compile(r"(?i)(\bauthorization\b[\"']?\s*[:=]\s*[\"']?)(?!bearer\b)"
+                r"([^\"',;\s]+)"), r"\1****"),
+)
+
+
+def _mask_secrets_text(text: str) -> str:
+    for pat, rep in _SECRET_MASK_PATTERNS:
+        text = pat.sub(rep, text)
+    return text
+
+
+class _SecretMaskFilter(logging.Filter):
+    """遮罩 LogRecord 的 msg 與 args(uvicorn access log 的 request line 放在
+    args 裡,formatter 之後才拼進訊息,所以兩邊都要遮)。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
+        try:
+            if isinstance(record.msg, str):
+                record.msg = _mask_secrets_text(record.msg)
+            args = record.args
+            if isinstance(args, tuple):
+                record.args = tuple(
+                    _mask_secrets_text(a) if isinstance(a, str) else a
+                    for a in args)
+            elif isinstance(args, dict):
+                record.args = {
+                    k: (_mask_secrets_text(v) if isinstance(v, str) else v)
+                    for k, v in args.items()}
+        except Exception as _exc:  # noqa: BLE001 — 遮罩失敗絕不能弄死 logging
+            _log_exc("_SecretMaskFilter.filter", _exc, expected=True)
+        return True
+
+
+_SECRET_MASK_FILTER = _SecretMaskFilter()
+
+
+def _install_secret_mask_filters() -> None:
+    """logger 與 handler 都掛(logger 的 filter 不會套到子 logger 的 record,
+    handler 的才蓋得到全部出口)。import 時就裝 —— uvicorn CLI 先配置 logging
+    再 import app;startup 再補一次防之後重配。冪等。"""
+    for name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        lg = logging.getLogger(name)
+        if _SECRET_MASK_FILTER not in lg.filters:
+            lg.addFilter(_SECRET_MASK_FILTER)
+        for h in lg.handlers:
+            if _SECRET_MASK_FILTER not in h.filters:
+                h.addFilter(_SECRET_MASK_FILTER)
+
+
+_install_secret_mask_filters()
+
+
+# ── BRIDGE_TOKEN 啟動守門(技術債 1-2)───────────────────────────────────
+# bridge 綁 0.0.0.0 且終端機端點預設 ON;env 一掉(plist 重生、venv 搬遷,
+# h2 事件那一類)就會拿公開常數 "CHANGE-ME" 當唯一門鎖照常開機。這裡選
+# 「拒絕啟動」而不是「靜默改綁 127.0.0.1」:靜默換綁會讓已配對的手機無聲
+# 斷線、查不到原因;拒啟 + 大聲記事件,launchd/watchdog 立刻看得到。
+_BRIDGE_TOKEN_MIN_LEN = 16
+# 公開常數不只 "CHANGE-ME":deploy/ai.studio.hermes-bridge.plist 模板的
+# REPLACE_WITH_BRIDGE_TOKEN 有 25 字,光長度門檻擋不住,忘了換就等於拿
+# repo 裡人人看得到的字串當門鎖。
+_BRIDGE_TOKEN_PLACEHOLDERS = frozenset(
+    {"CHANGE-ME", "REPLACE_WITH_BRIDGE_TOKEN"})
+
+
+def _bridge_token_problem(token) -> str | None:
+    """純邏輯:token 不可用的原因;None = 可用。"""
+    t = token.strip() if isinstance(token, str) else ""
+    if not t:
+        return "missing"
+    if t in _BRIDGE_TOKEN_PLACEHOLDERS:
+        return "default_placeholder"
+    if len(t) < _BRIDGE_TOKEN_MIN_LEN:
+        return "too_short"
+    return None
+
+
+def _enforce_bridge_token(token, environ=None) -> bool:
+    """True = 放行。問題 token:BRIDGE_ALLOW_INSECURE_TOKEN=1(本機 dev/
+    測試的明示逃生口)→ 記事件放行;否則記事件,呼叫端拒絕啟動。"""
+    env = os.environ if environ is None else environ
+    problem = _bridge_token_problem(token)
+    if problem is None:
+        return True
+    if (env.get("BRIDGE_ALLOW_INSECURE_TOKEN") or "").strip() == "1":
+        _log_event("bridge_token_insecure_allowed", problem=problem)
+        return True
+    _log_event("bridge_token_rejected", problem=problem,
+               hint="set a >=16-char BRIDGE_TOKEN in the LaunchAgent plist, "
+                    "or BRIDGE_ALLOW_INSECURE_TOKEN=1 for local dev")
+    return False
+
+
+if not _enforce_bridge_token(BRIDGE_TOKEN):
+    sys.exit("BRIDGE_TOKEN missing/placeholder/too short — refusing to start "
+             "(see bridge_token_rejected event; BRIDGE_ALLOW_INSECURE_TOKEN=1 "
+             "overrides for local dev)")
 
 
 # ── 例外可觀測性(issue #7 項目 1)─────────────────────────────────────────
@@ -4216,6 +4327,97 @@ def _subsessions_load():
                    interrupted=len(interrupted))
 
 
+# ── SUBSESSIONS 記憶體上限(技術債 4-5b)────────────────────────────────────
+# SUBSESSIONS 是「永久記錄」(canonical.db 有正本,startup 全量讀回),但
+# in-memory 每筆帶最多 ~2MB transcript —— 數月 launchd 進程無上限長大。
+# 這裡只收記憶體 cache,**絕不動 DB 的列**:status=running 永不回收;被收掉
+# 的 sid 再被點開時由 _subsession_hydrate 從 canonical.db 現場撈回,app 看
+# 到的 transcript 不變。TTL 取捨:14 天沒動靜才收(寧長勿短 —— 唯一代價是
+# 舊派工從 /sessions 清單消失,等同重啟前的可見範圍),容量上限再兜底。
+_SUBSESSION_TTL_SECS = float(
+    os.environ.get("BRIDGE_SUBSESSION_TTL", str(14 * 86400)))
+_SUBSESSION_MAX = int(os.environ.get("BRIDGE_SUBSESSION_MAX", "500"))
+
+
+def _sub_active_at(sub: dict) -> float:
+    """回收時鐘:lastAt(真實活動)與 hydratedAt(被點開撈回)取大者。
+    hydrate 回來的列 lastAt 是舊的(可能早就超過 TTL),只看 lastAt 會被
+    下一輪 sweep 立刻再收走 —— 最壞情況發生在 chat_completions 的
+    「to_thread hydrate → `in SUBSESSIONS`」間隙,追問會無聲掉進 persona
+    fallback(hydrate 要防的正是這個)。點開本身就是使用者活動,所以
+    hydratedAt 一樣算數;lastAt 保持原值,app 顯示的時間不受影響。"""
+    return max(sub.get("lastAt") or 0, sub.get("hydratedAt") or 0)
+
+
+def _subsessions_sweep(now: float | None = None) -> int:
+    now = time.time() if now is None else now
+    evict = [sid for sid, sub in list(SUBSESSIONS.items())
+             if sub.get("status") != "running"
+             and now - _sub_active_at(sub) > _SUBSESSION_TTL_SECS]
+    overflow = len(SUBSESSIONS) - len(evict) - _SUBSESSION_MAX
+    if overflow > 0:
+        evict_set = set(evict)
+        rest = sorted((sid for sid, sub in list(SUBSESSIONS.items())
+                       if sid not in evict_set
+                       and sub.get("status") != "running"),
+                      key=lambda s: _sub_active_at(SUBSESSIONS.get(s) or {}))
+        evict.extend(rest[:overflow])
+    for sid in evict:
+        SUBSESSIONS.pop(sid, None)
+        _SPAWN_SECRETS.pop(sid, None)       # 派工走了,BYO key 一起走
+        _SPAWN_SECRETS_TS.pop(sid, None)
+    if evict:
+        _log_event("subsessions_evicted", count=len(evict),
+                   remaining=len(SUBSESSIONS))
+    return len(evict)
+
+
+def _subsession_hydrate(sid: str) -> bool:
+    """把被 sweep 收掉的 sub 從 canonical.db 撈回記憶體(sync、to_thread
+    專用)。形狀對齊 _subsessions_load;DB 也沒有這筆 → False。"""
+    if sid in SUBSESSIONS:
+        return True
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute(
+                "SELECT sid,name,parent,tool,status,cwd,worktree,cc_session,"
+                "last_user,last_at,output_json FROM subsessions WHERE sid=?",
+                (sid,)).fetchone()
+        finally:
+            con.close()
+    except Exception as e:  # noqa: BLE001
+        _log_event("subsession_hydrate_failed", sid=sid,
+                   error=type(e).__name__)
+        return False
+    if not row:
+        return False
+    (sid_, name, parent, tool, status, cwd, worktree, cc_session,
+     last_user, last_at, output_json) = row
+    try:
+        output = [(k, v) for k, v in json.loads(output_json or "[]")]
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_subsession_hydrate", _exc, expected=True)
+        output = []
+    if status == "running":
+        # running 永不被 sweep;DB 還寫著 running 只會是舊行程殘骸,
+        # 照 _subsessions_load 的規則標 interrupted。
+        status = "interrupted"
+        output.append(("text", "\n\n_(bridge 重啟,行程已中斷,可追問續跑)_\n"))
+    SUBSESSIONS.setdefault(sid_, {
+        "name": name, "parent": parent, "tool": tool, "status": status,
+        "cwd": cwd, "worktree": worktree, "cc_session": cc_session,
+        "last_user": last_user, "lastAt": last_at, "proc": None,
+        "output": output,
+        # 回收時鐘用(見 _sub_active_at):撈回即視為活動,否則 lastAt 太舊
+        # 會被下一輪 sweep 立刻收回去,甚至趕在呼叫端讀到之前。
+        "hydratedAt": time.time(),
+    })
+    _log_event("subsession_hydrated", sid=sid)
+    return True
+
+
 _WORK_ORDER_PREFIX = {
     "xcash": "XW",
     "pantianqing": "PT",
@@ -6171,6 +6373,11 @@ async def chat_completions(request: Request):
     created = int(time.time())
 
     # Sub-session (dispatched CC/Codex) — replay + follow its work transcript.
+    if model not in SUBSESSIONS and model.startswith("sub-"):
+        # 技術債 4-5b:被記憶體 sweep 收掉的舊派工,點開時從 canonical.db
+        # 現場撈回 —— 不 hydrate 的話這個 sid 會掉進下面的 persona fallback,
+        # 把追問無聲送給 xcash 人格。
+        await asyncio.to_thread(_subsession_hydrate, model)
     if model in SUBSESSIONS:
         sub = SUBSESSIONS[model]
 
@@ -16704,6 +16911,48 @@ def _cc_read_spawn_config(name: str) -> dict:
 
 # headless dispatch 子程序的 BYO key/config(記憶體 only,永不持久化/log)。
 _SPAWN_SECRETS: dict = {}
+_SPAWN_SECRETS_TS: dict = {}       # sid -> 最後使用(開派/追問)時間
+# TTL 取捨(技術債 4-5b):consumer 只有 _run_dispatch(開派當下)與
+# _run_resume(追問,可能在數天後發生)。過期被收走後追問 fallback {} ——
+# 跟「bridge 重啟後追問」完全同一條既有路徑(secrets 本來就刻意不持久化),
+# session 降級用預設 env 續跑,不是壞掉。所以 TTL 寧長勿短:7 天沒有任何
+# 追問的派工,BYO api_key 不該繼續駐留 RAM(數月 launchd 進程)。
+_SPAWN_SECRETS_TTL_SECS = float(
+    os.environ.get("BRIDGE_SPAWN_SECRET_TTL", str(7 * 86400)))
+_SPAWN_SECRETS_MAX = int(os.environ.get("BRIDGE_SPAWN_SECRET_MAX", "256"))
+
+
+def _spawn_secret_put(sid: str, cfg: dict) -> None:
+    _SPAWN_SECRETS[sid] = cfg
+    _SPAWN_SECRETS_TS[sid] = time.time()
+
+
+def _spawn_secret_get(sid: str):
+    cfg = _SPAWN_SECRETS.get(sid)
+    if cfg is not None:
+        _SPAWN_SECRETS_TS[sid] = time.time()   # 活躍追問刷新 TTL
+    return cfg
+
+
+def _spawn_secrets_sweep(now: float | None = None) -> int:
+    """TTL + 容量上限回收(技術債 4-5b),housekeeping 週期呼叫。"""
+    now = time.time() if now is None else now
+    evicted = [sid for sid, ts in list(_SPAWN_SECRETS_TS.items())
+               if now - ts > _SPAWN_SECRETS_TTL_SECS]
+    overflow = len(_SPAWN_SECRETS) - len(evicted) - _SPAWN_SECRETS_MAX
+    if overflow > 0:
+        # 超額:最久沒用的先走(resume 會刷新 ts,活躍派工不會淪為最舊)。
+        evicted_set = set(evicted)
+        rest = sorted((s for s in _SPAWN_SECRETS if s not in evicted_set),
+                      key=lambda s: _SPAWN_SECRETS_TS.get(s, 0.0))
+        evicted.extend(rest[:overflow])
+    for sid in evicted:
+        _SPAWN_SECRETS.pop(sid, None)
+        _SPAWN_SECRETS_TS.pop(sid, None)
+    if evicted:
+        _log_event("spawn_secrets_evicted", count=len(evicted),
+                   remaining=len(_SPAWN_SECRETS))
+    return len(evicted)
 
 
 def _claude_argv(parent: str, prompt: str, resume: str | None = None,
@@ -16830,7 +17079,7 @@ async def _run_dispatch(sid: str, tool: str, task: str, cwd: str, isolate: bool 
     """Spawn a headless Claude Code / Codex sub-agent for the initial task.
     `config` = 已驗證 spawn config(含 BYO api_key,只在此進子程序 env)。"""
     sub = SUBSESSIONS[sid]
-    cfg = config or _SPAWN_SECRETS.get(sid) or {}
+    cfg = config or _spawn_secret_get(sid) or {}
     provider = "cx" if tool == "codex" else "cc"
     run_cwd = cwd
     if isolate:
@@ -16857,7 +17106,7 @@ async def _run_resume(sid: str, prompt: str):
     the sub-agent keeps its full prior context."""
     sub = SUBSESSIONS[sid]
     cwd = sub.get("cwd") or HOME_ROOT
-    cfg = _SPAWN_SECRETS.get(sid) or {}   # 沿用開派時的 spawn config + BYO key
+    cfg = _spawn_secret_get(sid) or {}   # 沿用開派時的 spawn config + BYO key
     if sub.get("tool") == "codex":
         argv = [_resolve_codex_bin(), "exec"] + _spawn_cx_exec_flags(cfg) + ["--json", prompt]
         env = _spawn_env(cfg, "cx")
@@ -19926,6 +20175,34 @@ async def cc_set_app_owned(request: Request):
     return {"ok": True, "count": len(clean), "names": clean}
 
 
+_CC_STREAM_TAIL_WINDOWS = (262_144, 4_194_304, 16_777_216)
+
+
+def _cc_tail_lines_and_size(jsonl: str, replay: int):
+    """transcript jsonl 的結尾 `replay` 行 + 開檔當下的大小(= follow 起點)。
+    sync、to_thread 專用(技術債 4-2):原版在 async gen 裡整檔同步讀,
+    現場最大 transcript 212MB,一個開流就把事件圈凍住數秒。改成從 EOF
+    倒退讀固定視窗(256KB→4MB→16MB,同 _cc_context_usage 的退階法);
+    視窗起點非 BOF 時丟掉開頭半行。16MB 還湊不滿 replay 行就回湊到的
+    (行肥成那樣,再往前讀只是把整檔讀事故換個姿勢重演)。小檔(視窗
+    內含 BOF)輸出與整檔 read().splitlines()[-replay:] 完全一致。"""
+    with open(jsonl, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        if replay <= 0:
+            return [], size
+        lines: list = []
+        for window in _CC_STREAM_TAIL_WINDOWS:
+            start = max(0, size - window)
+            f.seek(start)
+            lines = f.read(size - start).decode("utf-8", "replace").splitlines()
+            if start > 0 and lines:
+                lines = lines[1:]          # 半行開頭丟掉
+            if start == 0 or len(lines) >= replay:
+                break
+        return lines[-replay:], size
+
+
 @app.get("/ccsessions/{name}/stream")
 async def cc_session_stream(name: str, request: Request, replay: int = 80):
     """Live transcript of a ccsess session: replay the recent tail of its
@@ -19948,16 +20225,17 @@ async def cc_session_stream(name: str, request: Request, replay: int = 80):
         jsonl = await _cc_session_jsonl(name, workdir)
         pos = 0
         if jsonl and os.path.exists(jsonl):
+            # replay<=0 means "follow only" (reconnect):helper 只回檔案大小,
+            # 不讀內容 —— 以前 lines[-0:] == lines[0:] 會在每次重連整檔重播,
+            # 撐爆 app 的 buffer。讀尾走 to_thread(技術債 4-2):sync I/O
+            # 不准跑在事件圈上。
             try:
-                lines = open(jsonl, encoding="utf-8", errors="replace").read().splitlines()
+                tail, pos = await asyncio.to_thread(
+                    _cc_tail_lines_and_size, jsonl, replay)
             except Exception as _exc:  # noqa: BLE001
                 _log_exc("cc_session_stream.gen", _exc, expected=True)
-                lines = []
-            # replay=0 means "follow only" (reconnect). Guard against Python's
-            # lines[-0:] == lines[0:] which would replay the ENTIRE file on every
-            # reconnect — that ballooned the app's buffer and made it scroll
-            # forever after an idle stream drop.
-            for line in (lines[-replay:] if replay > 0 else []):
+                tail, pos = [], os.path.getsize(jsonl)
+            for line in tail:
                 try:
                     c = _fmt_cc_event(json.loads(line))
                 except Exception as _exc:  # noqa: BLE001
@@ -19965,7 +20243,6 @@ async def cc_session_stream(name: str, request: Request, replay: int = 80):
                     continue
                 if c:
                     yield chunk({"content": c})
-            pos = os.path.getsize(jsonl)
         # follow
         idle = 0
         last_data = time.monotonic()
@@ -28125,6 +28402,20 @@ async def _guest_message_decide(aid: str, d: dict, b: dict) -> dict:
 # ── Usage summary(2026-11-04,抄 t3code usage 面板的資料面)────────────
 
 
+def _usage_summary_rows_db(cutoff: float):
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        return con.execute(
+            "SELECT session, type, COUNT(*) FROM event_log"
+            " WHERE created_at > ? AND type IN"
+            " ('turn','card.milestone','message.upsert')"
+            " GROUP BY session, type", (cutoff,)).fetchall()
+    finally:
+        con.close()
+
+
 @app.get("/app/v1/usage/summary")
 async def usage_summary(request: Request, window: str = "7d"):
     """按 provider 匯總回合、訊息與已知的 provider token samples。
@@ -28135,18 +28426,9 @@ async def usage_summary(request: Request, window: str = "7d"):
     _check_auth(request)
     days = {"1d": 1, "7d": 7, "30d": 30}.get(window, 7)
     cutoff = time.time() - days * 86400
-    import sqlite3
     per: dict = {}
     try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            rows = con.execute(
-                "SELECT session, type, COUNT(*) FROM event_log"
-                " WHERE created_at > ? AND type IN"
-                " ('turn','card.milestone','message.upsert')"
-                " GROUP BY session, type", (cutoff,)).fetchall()
-        finally:
-            con.close()
+        rows = await asyncio.to_thread(_usage_summary_rows_db, cutoff)
     except Exception as exc:  # noqa: BLE001
         _log_event("usage_summary_read_failed", error=type(exc).__name__)
         rows = []
@@ -28165,7 +28447,9 @@ async def usage_summary(request: Request, window: str = "7d"):
     # tokenUsage/usage payload.  Merge them without changing the old shape;
     # providers that have no token source remain explicitly null.
     try:
-        stored = t3code_runtime.usage_summary(CANON_DB, cutoff)
+        # 同 4-1:t3code 的 usage samples 也是 sqlite 讀,進池不佔圈。
+        stored = await asyncio.to_thread(t3code_runtime.usage_summary,
+                                         CANON_DB, cutoff)
     except Exception as exc:  # noqa: BLE001
         _log_event("usage_sample_summary_failed", error=type(exc).__name__)
         stored = {}
@@ -35131,6 +35415,33 @@ async def app_get_report(report_id: str, request: Request):
     return {"report": r}
 
 
+def _reaction_overlay_db(session: str):
+    """G2/#39 reaction/pin overlay 一次撈齊 →(legacy overlay, meta)。
+    sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。"""
+    import sqlite3
+    con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
+    try:
+        rows = con.execute("SELECT msg_id, reaction FROM reactions WHERE session=?",
+                           (session,)).fetchall()
+        overlay = {r[0]: r[1] for r in rows if r[1]}
+        # Canonical multi-emoji reactions + pins (G2/#39 final contract). Both
+        # fields are optional in the payload: omitted when there's no data.
+        meta_rows = con.execute(
+            "SELECT message_id, reactions, pinned, deleted FROM message_meta").fetchall()
+    finally:
+        con.close()
+    meta = {}
+    for mid_, rx, pn, dl in meta_rows:
+        try:
+            lst = json.loads(rx) if rx else []
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("_reaction_overlay_db", _exc, expected=True)
+            lst = []
+        meta[mid_] = ([str(r) for r in lst if r] if isinstance(lst, list) else [],
+                      bool(pn), bool(dl))
+    return overlay, meta
+
+
 @app.get("/app/v1/messages")
 async def app_get_messages(session: str, request: Request, limit: int = 200):
     """Canonical history for a persona: app turns (bridge canonical store) merged
@@ -35186,45 +35497,24 @@ async def app_get_messages(session: str, request: Request, limit: int = 200):
     # (canonical mids and tg-<ts> alike), so reactions survive reinstall and
     # show identically on every device.
     try:
-        import sqlite3
-        con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
-        try:
-            rows = con.execute("SELECT msg_id, reaction FROM reactions WHERE session=?",
-                               (session,)).fetchall()
-            overlay = {r[0]: r[1] for r in rows if r[1]}
-            # Canonical multi-emoji reactions + pins (G2/#39 final contract). Both
-            # fields are optional in the payload: omitted when there's no data.
-            meta_rows = con.execute(
-                "SELECT message_id, reactions, pinned, deleted FROM message_meta").fetchall()
-            con.close()
-            meta = {}
-            for mid_, rx, pn, dl in meta_rows:
-                try:
-                    lst = json.loads(rx) if rx else []
-                except Exception as _exc:  # noqa: BLE001
-                    _log_exc("app_get_messages", _exc, expected=True)
-                    lst = []
-                meta[mid_] = ([str(r) for r in lst if r] if isinstance(lst, list) else [],
-                              bool(pn), bool(dl))
-            for m in out:
-                mid_ = str(m.get("id"))
-                legacy = overlay.get(mid_)
-                if legacy:
-                    m["reaction"] = legacy
-                if mid_ in meta:
-                    reactions, pinned, deleted = meta[mid_]
-                    if reactions:
-                        m["reactions"] = reactions
-                    if pinned:
-                        m["pinned"] = True
-                    if deleted:
-                        m["deleted"] = True    # G4 tombstone: row stays, flagged
-                elif legacy:
-                    # Older builds wrote the single-reaction overlay only; surface
-                    # it in the new list field too so nothing disappears mid-migration.
-                    m["reactions"] = [legacy]
-        finally:
-            con.close()
+        overlay, meta = await asyncio.to_thread(_reaction_overlay_db, session)
+        for m in out:
+            mid_ = str(m.get("id"))
+            legacy = overlay.get(mid_)
+            if legacy:
+                m["reaction"] = legacy
+            if mid_ in meta:
+                reactions, pinned, deleted = meta[mid_]
+                if reactions:
+                    m["reactions"] = reactions
+                if pinned:
+                    m["pinned"] = True
+                if deleted:
+                    m["deleted"] = True    # G4 tombstone: row stays, flagged
+            elif legacy:
+                # Older builds wrote the single-reaction overlay only; surface
+                # it in the new list field too so nothing disappears mid-migration.
+                m["reactions"] = [legacy]
     except Exception as e:  # noqa: BLE001
         # Failing open (messages without reactions/pins) is right, but silent
         # failure made it undiagnosable (issue #7).
@@ -36170,6 +36460,23 @@ def _read_cursor_write(body: dict) -> dict:
             "global": gcur}
 
 
+def _set_reaction_db(mid: str, session: str, reaction: str) -> None:
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        if reaction:
+            con.execute("INSERT INTO reactions(msg_id, session, reaction, updated_at) "
+                        "VALUES(?,?,?,?) ON CONFLICT(msg_id) DO UPDATE SET "
+                        "reaction=excluded.reaction, updated_at=excluded.updated_at",
+                        (mid, session, reaction, time.time()))
+        else:
+            con.execute("DELETE FROM reactions WHERE msg_id=?", (mid,))
+        con.commit()
+    finally:
+        con.close()
+
+
 @app.post("/app/v1/messages/{mid}/reaction")
 async def app_set_reaction(mid: str, request: Request):
     """Set / clear one emoji reaction on a message (G2/#39). Works for both
@@ -36181,21 +36488,8 @@ async def app_set_reaction(mid: str, request: Request):
     if session not in PERSONAS:
         raise http_err(400, "SESSION_NOT_FOUND", "unknown session")
     reaction = (body.get("reaction") or "").strip()[:8]   # one emoji, not an essay
-    import sqlite3
     try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            if reaction:
-                con.execute("INSERT INTO reactions(msg_id, session, reaction, updated_at) "
-                            "VALUES(?,?,?,?) ON CONFLICT(msg_id) DO UPDATE SET "
-                            "reaction=excluded.reaction, updated_at=excluded.updated_at",
-                            (mid, session, reaction, time.time()))
-            else:
-                con.execute("DELETE FROM reactions WHERE msg_id=?", (mid,))
-            con.commit()
-            con.close()
-        finally:
-            con.close()
+        await asyncio.to_thread(_set_reaction_db, mid, session, reaction)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(e)[:200])
     return {"ok": True, "reaction": reaction or None}
@@ -36241,6 +36535,26 @@ def _message_meta_upsert(con, message_id: str, reactions: list,
          pinned, session, time.time()))
 
 
+def _reactions_toggle_db(message_id: str, emoji: str, action: str) -> list:
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        con.execute("PRAGMA busy_timeout=30000")
+        reactions, pinned = _message_meta_load(con, message_id)
+        if action == "add":
+            if emoji not in reactions:
+                reactions.append(emoji)
+        else:
+            reactions = [r for r in reactions if r != emoji]
+        _message_meta_upsert(con, message_id, reactions, pinned,
+                             session=_message_session_of(con, message_id))
+        con.commit()
+        return reactions
+    finally:
+        con.close()
+
+
 @app.post("/app/v1/reactions")
 async def app_reactions(request: Request):
     """Canonical reactions (G2/#39): add/remove one emoji on a message and
@@ -36254,28 +36568,28 @@ async def app_reactions(request: Request):
     if not message_id or not emoji or action not in ("add", "remove"):
         raise HTTPException(status_code=400,
                             detail="message_id, emoji and action=add|remove required")
-    import sqlite3
     try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            con.execute("PRAGMA busy_timeout=30000")
-            reactions, pinned = _message_meta_load(con, message_id)
-            if action == "add":
-                if emoji not in reactions:
-                    reactions.append(emoji)
-            else:
-                reactions = [r for r in reactions if r != emoji]
-            _message_meta_upsert(con, message_id, reactions, pinned,
-                                 session=_message_session_of(con, message_id))
-            con.commit()
-            con.close()
-        finally:
-            con.close()
+        reactions = await asyncio.to_thread(_reactions_toggle_db,
+                                            message_id, emoji, action)
     except Exception as e:  # noqa: BLE001
         _log_event("message_meta_write_failed", kind="reaction",
                    message_id=message_id, error=type(e).__name__)
         raise HTTPException(status_code=500, detail=str(e)[:200])
     return {"ok": True, "reactions": reactions}
+
+
+def _pin_set_db(message_id: str, pinned: int) -> None:
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        con.execute("PRAGMA busy_timeout=30000")
+        reactions, _old = _message_meta_load(con, message_id)
+        _message_meta_upsert(con, message_id, reactions, pinned,
+                             session=_message_session_of(con, message_id))
+        con.commit()
+    finally:
+        con.close()
 
 
 @app.post("/app/v1/pins")
@@ -36287,23 +36601,40 @@ async def app_pins(request: Request):
     if not message_id:
         raise HTTPException(status_code=400, detail="message_id required")
     pinned = 1 if body.get("pinned") else 0
-    import sqlite3
     try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            con.execute("PRAGMA busy_timeout=30000")
-            reactions, _old = _message_meta_load(con, message_id)
-            _message_meta_upsert(con, message_id, reactions, pinned,
-                                 session=_message_session_of(con, message_id))
-            con.commit()
-            con.close()
-        finally:
-            con.close()
+        await asyncio.to_thread(_pin_set_db, message_id, pinned)
     except Exception as e:  # noqa: BLE001
         _log_event("message_meta_write_failed", kind="pin",
                    message_id=message_id, error=type(e).__name__)
         raise HTTPException(status_code=500, detail=str(e)[:200])
     return {"ok": True}
+
+
+def _patch_message_reaction_db(mid: str, reaction: str) -> None:
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    # 404(非 canonical id)在這裡 raise,穿過 to_thread 原樣到 handler。
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        con.execute("PRAGMA busy_timeout=30000")
+        session = _message_session_of(con, mid)
+        if session is None:
+            raise http_err(404, "MESSAGE_NOT_FOUND",
+                           "no canonical message with this id",
+                           "TG/cron-sourced ids: use POST /app/v1/reactions")
+        _reactions_old, pinned = _message_meta_load(con, mid)
+        if reaction:
+            con.execute("INSERT INTO reactions(msg_id, session, reaction, updated_at) "
+                        "VALUES(?,?,?,?) ON CONFLICT(msg_id) DO UPDATE SET "
+                        "reaction=excluded.reaction, updated_at=excluded.updated_at",
+                        (mid, session, reaction, time.time()))
+            _message_meta_upsert(con, mid, [reaction], pinned, session=session)
+        else:
+            con.execute("DELETE FROM reactions WHERE msg_id=?", (mid,))
+            _message_meta_upsert(con, mid, [], pinned, session=session)
+        con.commit()
+    finally:
+        con.close()
 
 
 @app.patch("/app/v1/messages/{mid}")
@@ -36320,31 +36651,8 @@ async def app_patch_message(mid: str, request: Request):
         raise http_err(400, "BAD_REQUEST", "body must carry a 'reaction' key")
     raw = body.get("reaction")
     reaction = str(raw).strip()[:16] if raw is not None else ""
-    import sqlite3
     try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            con.execute("PRAGMA busy_timeout=30000")
-            session = _message_session_of(con, mid)
-            if session is None:
-                con.close()
-                raise http_err(404, "MESSAGE_NOT_FOUND",
-                               "no canonical message with this id",
-                               "TG/cron-sourced ids: use POST /app/v1/reactions")
-            _reactions_old, pinned = _message_meta_load(con, mid)
-            if reaction:
-                con.execute("INSERT INTO reactions(msg_id, session, reaction, updated_at) "
-                            "VALUES(?,?,?,?) ON CONFLICT(msg_id) DO UPDATE SET "
-                            "reaction=excluded.reaction, updated_at=excluded.updated_at",
-                            (mid, session, reaction, time.time()))
-                _message_meta_upsert(con, mid, [reaction], pinned, session=session)
-            else:
-                con.execute("DELETE FROM reactions WHERE msg_id=?", (mid,))
-                _message_meta_upsert(con, mid, [], pinned, session=session)
-            con.commit()
-            con.close()
-        finally:
-            con.close()
+        await asyncio.to_thread(_patch_message_reaction_db, mid, reaction)
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
@@ -36365,6 +36673,29 @@ def _session_pinned_ids(con, session: str) -> list:
     return [r[0] for r in rows]
 
 
+def _session_pins_replace_db(sid: str, ids: list) -> list:
+    """全量替換 session 置頂(sync、to_thread 專用,技術債 4-1)。
+    原版沒有 try/finally,丟例外時 connection 直接漏掉(全檔 91 處
+    con.close 唯一漏的一處,技術債 4-5a)—— 這裡一併補上。"""
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        con.execute("PRAGMA busy_timeout=30000")
+        for stale in _session_pinned_ids(con, sid):
+            if stale in ids:
+                continue
+            reactions, _pin = _message_meta_load(con, stale)
+            _message_meta_upsert(con, stale, reactions, 0, session=sid)
+        for mid in ids:
+            reactions, _pin = _message_meta_load(con, mid)
+            _message_meta_upsert(con, mid, reactions, 1, session=sid)
+        pinned_now = _session_pinned_ids(con, sid)
+        con.commit()
+        return pinned_now
+    finally:
+        con.close()
+
+
 @app.put("/app/v1/sessions/{sid}/pin")
 async def app_put_session_pins(sid: str, request: Request):
     """G2/#39 issue 合約收尾:per-session 置頂全量替換。body
@@ -36381,21 +36712,8 @@ async def app_put_session_pins(sid: str, request: Request):
         raise http_err(400, "BAD_REQUEST",
                        "pinned_message_ids must be a list of message ids")
     ids = [i.strip() for i in ids]
-    import sqlite3
     try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        con.execute("PRAGMA busy_timeout=30000")
-        for stale in _session_pinned_ids(con, sid):
-            if stale in ids:
-                continue
-            reactions, _pin = _message_meta_load(con, stale)
-            _message_meta_upsert(con, stale, reactions, 0, session=sid)
-        for mid in ids:
-            reactions, _pin = _message_meta_load(con, mid)
-            _message_meta_upsert(con, mid, reactions, 1, session=sid)
-        pinned_now = _session_pinned_ids(con, sid)
-        con.commit()
-        con.close()
+        pinned_now = await asyncio.to_thread(_session_pins_replace_db, sid, ids)
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
@@ -36405,6 +36723,16 @@ async def app_put_session_pins(sid: str, request: Request):
     return {"ok": True, "session": sid, "pinned_message_ids": pinned_now}
 
 
+def _session_pins_read_db(sid: str) -> list:
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    import sqlite3
+    con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
+    try:
+        return _session_pinned_ids(con, sid)
+    finally:
+        con.close()
+
+
 @app.get("/app/v1/sessions/{sid}/pin")
 async def app_get_session_pins(sid: str, request: Request):
     """PUT 的讀回面(G2/#39):本 session 目前置頂的訊息 id 清單。
@@ -36412,13 +36740,25 @@ async def app_get_session_pins(sid: str, request: Request):
     _check_auth(request)
     if sid not in PERSONAS:
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
+    pinned = await asyncio.to_thread(_session_pins_read_db, sid)
+    return {"session": sid, "pinned_message_ids": pinned}
+
+
+def _message_retract_db(message_id: str) -> None:
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
     import sqlite3
-    con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
+    con = sqlite3.connect(CANON_DB, timeout=30)
     try:
-        pinned = _session_pinned_ids(con, sid)
+        con.execute("PRAGMA busy_timeout=30000")
+        reactions, pinned = _message_meta_load(con, message_id)
+        con.execute("INSERT INTO message_meta(message_id, reactions, pinned, deleted, updated_at) "
+                    "VALUES(?,?,?,1,?) ON CONFLICT(message_id) DO UPDATE SET "
+                    "deleted=1, updated_at=excluded.updated_at",
+                    (message_id, json.dumps(reactions, ensure_ascii=False),
+                     pinned, time.time()))
+        con.commit()
     finally:
         con.close()
-    return {"session": sid, "pinned_message_ids": pinned}
 
 
 @app.post("/app/v1/messages/retract")
@@ -36431,21 +36771,8 @@ async def app_message_retract(request: Request):
     message_id = str(body.get("message_id") or "").strip()
     if not message_id:
         raise HTTPException(status_code=400, detail="message_id required")
-    import sqlite3
     try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            con.execute("PRAGMA busy_timeout=30000")
-            reactions, pinned = _message_meta_load(con, message_id)
-            con.execute("INSERT INTO message_meta(message_id, reactions, pinned, deleted, updated_at) "
-                        "VALUES(?,?,?,1,?) ON CONFLICT(message_id) DO UPDATE SET "
-                        "deleted=1, updated_at=excluded.updated_at",
-                        (message_id, json.dumps(reactions, ensure_ascii=False),
-                         pinned, time.time()))
-            con.commit()
-            con.close()
-        finally:
-            con.close()
+        await asyncio.to_thread(_message_retract_db, message_id)
     except Exception as e:  # noqa: BLE001
         _log_event("message_meta_write_failed", kind="retract",
                    message_id=message_id, error=type(e).__name__)
@@ -37615,6 +37942,25 @@ async def _persona_inject_turn(session: str, content: str, via: str):
                          canonical_user_ok, cid)
 
 
+def _approval_insert_db(aid: str, title, session_id: str, risk, detail,
+                        now: float, ttl: float, callback, kind: str, options):
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        con.execute("INSERT OR REPLACE INTO approvals"
+                    "(id,title,source,risk,detail,created_at,expires_at,status,decided_at,result,callback,"
+                    "session_id,provider,kind,options) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (aid, title, session_id, risk,
+                     detail, now, now + ttl, "pending", None, None, callback,
+                     session_id or None, _approval_provider_of(session_id), kind,
+                     json.dumps(options, ensure_ascii=False) if options else None))
+        con.commit()
+    finally:
+        con.close()
+
+
 @app.post("/app/v1/approvals")
 async def approval_create(request: Request):
     """Create a pending approval (called by Hermes / a skill).
@@ -37622,7 +37968,6 @@ async def approval_create(request: Request):
     `kind`(permission|question|notice,預設 permission)與 `options`
     (建立方宣告的鍵,bridge 驗形狀、收斂 style 字彙;缺席由讀取端給預設)。"""
     _check_auth(request)
-    import sqlite3
     b = await request.json()
     aid = b.get("id") or uuid.uuid4().hex
     try:
@@ -37669,36 +38014,26 @@ async def approval_create(request: Request):
             norm.append(ent)
         options = norm
     now = time.time()
-    con = sqlite3.connect(CANON_DB, timeout=30)
+    title = b.get("title") or "需要核准"
+    await asyncio.to_thread(_approval_insert_db, aid, title, session_id,
+                            b.get("risk") or "", b.get("detail") or "",
+                            now, ttl, callback, kind, options)
     try:
-        con.execute("INSERT OR REPLACE INTO approvals"
-                    "(id,title,source,risk,detail,created_at,expires_at,status,decided_at,result,callback,"
-                    "session_id,provider,kind,options) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (aid, b.get("title") or "需要核准", session_id, b.get("risk") or "",
-                     b.get("detail") or "", now, now + ttl, "pending", None, None, callback,
-                     session_id or None, _approval_provider_of(session_id), kind,
-                     json.dumps(options, ensure_ascii=False) if options else None))
-        con.commit()
-        con.close()
-        title = b.get("title") or "需要核准"
-        try:
-            # A3:hermes create 流程補齊卡片流 — pending → approval 卡(與
-            # cc/codex 同一組 wire shape,見 carddigest.ApprovalCardMixin)。
-            _hp_cards_feed_approval(session_id, _approval_get_row(aid) or {})
-        except Exception as e:  # noqa: BLE001
-            _log_event("hp_cards_feed_error", error=str(e)[:160])
-        if b.get("push") is False:
-            # A3:建立方已用自己的通道通知過(例:cron 報告本體已推)→ 不疊
-            # 推播;待審列/卡片照常存在。
-            return {"id": aid, "status": "pending", "expires_at": now + ttl,
-                    "kind": kind, "session_id": session_id}
-        body = (b.get("detail") or session_id or "點開查看並決定")[:120]
-        _approval_push(aid, title, body, session_id)
+        # A3:hermes create 流程補齊卡片流 — pending → approval 卡(與
+        # cc/codex 同一組 wire shape,見 carddigest.ApprovalCardMixin)。
+        row = await asyncio.to_thread(_approval_get_row, aid)
+        _hp_cards_feed_approval(session_id, row or {})
+    except Exception as e:  # noqa: BLE001
+        _log_event("hp_cards_feed_error", error=str(e)[:160])
+    if b.get("push") is False:
+        # A3:建立方已用自己的通道通知過(例:cron 報告本體已推)→ 不疊
+        # 推播;待審列/卡片照常存在。
         return {"id": aid, "status": "pending", "expires_at": now + ttl,
                 "kind": kind, "session_id": session_id}
-    finally:
-        con.close()
+    body = (b.get("detail") or session_id or "點開查看並決定")[:120]
+    _approval_push(aid, title, body, session_id)
+    return {"id": aid, "status": "pending", "expires_at": now + ttl,
+            "kind": kind, "session_id": session_id}
 
 
 @app.post("/app/v1/devices")
@@ -37765,15 +38100,9 @@ async def push_test(request: Request):
             "disabled": res.get("disabled", False)}
 
 
-@app.get("/app/v1/approvals")
-async def approval_list(request: Request, status: str = "", limit: int = 50,
-                        offset: int = 0):
-    """List approvals. B4 (issue #9): paginated — limit is clamped, `offset`
-    pages back, `total` lets the app render 'N more'."""
-    _check_auth(request)
+def _approval_list_db(status: str, lim: int, off: int):
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
     import sqlite3
-    lim = max(1, min(int(limit or 50), 200))
-    off = max(0, int(offset or 0))
     con = sqlite3.connect(CANON_DB, timeout=30)
     try:
         _approvals_expire(con)
@@ -37789,10 +38118,34 @@ async def approval_list(request: Request, status: str = "", limit: int = 50,
             rows = con.execute(f"SELECT {_APPROVAL_COLS} "
                                "FROM approvals ORDER BY created_at DESC LIMIT ? OFFSET ?",
                                (lim, off)).fetchall()
+        return rows, total
+    finally:
         con.close()
-        out = [_approval_row(r) for r in rows]
-        return {"approvals": out, "total": total,
-                "next_offset": (off + lim) if off + lim < total else None}
+
+
+@app.get("/app/v1/approvals")
+async def approval_list(request: Request, status: str = "", limit: int = 50,
+                        offset: int = 0):
+    """List approvals. B4 (issue #9): paginated — limit is clamped, `offset`
+    pages back, `total` lets the app render 'N more'."""
+    _check_auth(request)
+    lim = max(1, min(int(limit or 50), 200))
+    off = max(0, int(offset or 0))
+    rows, total = await asyncio.to_thread(_approval_list_db, status, lim, off)
+    out = [_approval_row(r) for r in rows]
+    return {"approvals": out, "total": total,
+            "next_offset": (off + lim) if off + lim < total else None}
+
+
+def _approval_fetch_db(aid: str):
+    # sync、to_thread 專用(技術債 4-1):sqlite 不准跑在事件圈上。
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        _approvals_expire(con)
+        con.commit()
+        return con.execute(f"SELECT {_APPROVAL_COLS} "
+                           "FROM approvals WHERE id=?", (aid,)).fetchone()
     finally:
         con.close()
 
@@ -37801,19 +38154,10 @@ async def approval_list(request: Request, status: str = "", limit: int = 50,
 async def approval_get(aid: str, request: Request):
     """Poll a decision (called by the requesting skill)."""
     _check_auth(request)
-    import sqlite3
-    con = sqlite3.connect(CANON_DB, timeout=30)
-    try:
-        _approvals_expire(con)
-        con.commit()
-        r = con.execute(f"SELECT {_APPROVAL_COLS} "
-                        "FROM approvals WHERE id=?", (aid,)).fetchone()
-        con.close()
-        if not r:
-            raise http_err(404, "APPROVAL_NOT_FOUND", "unknown approval")
-        return _approval_row(r)
-    finally:
-        con.close()
+    r = await asyncio.to_thread(_approval_fetch_db, aid)
+    if not r:
+        raise http_err(404, "APPROVAL_NOT_FOUND", "unknown approval")
+    return _approval_row(r)
 
 
 @app.post("/app/v1/approvals/{aid}/decision")
@@ -37835,6 +38179,24 @@ async def _approval_decide_core(aid: str, b: dict) -> dict:
         return await _approval_decide_serial(aid, b)
 
 
+def _approval_decide_write_db(aid: str, status: str, result_val: str):
+    """UPDATE pending→decided + 撈 callback(sync、to_thread 專用,技術債
+    4-1:sqlite 不准跑在事件圈上)。→ (changed_rowcount, callback_row)。"""
+    import sqlite3
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        cur = con.execute("UPDATE approvals SET status=?, decided_at=?, result=? "
+                          "WHERE id=? AND status='pending'",
+                          (status, time.time(), result_val, aid))
+        con.commit()
+        changed = cur.rowcount
+        cb_row = con.execute("SELECT callback FROM approvals WHERE id=?",
+                             (aid,)).fetchone()
+        return changed, cb_row
+    finally:
+        con.close()
+
+
 async def _approval_decide_serial(aid: str, b: dict) -> dict:
     """Approval Center 決議核心 — v1 與 v2 統一路由 approve 共用。
     A1(spec §3.2):`{key}` 為決定的第一公民;`{approve: bool}` 保留為相容糖
@@ -37842,7 +38204,6 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
     permission→approved|denied、question→answered(result=key)、
     notice→acknowledged。新決議寫 `denied`(拍板);歷史列的 `rejected`
     讀取端一律視為等價,A4 收斂。"""
-    import sqlite3
     key = str(b.get("key") or "").strip()
     # #13 收尾:契約 body {"approval_id","decision":"approve"|"deny"} 的
     # decision 字串與 {approve: bool} 等價 —— 入口統一折成 approve bool,
@@ -38027,47 +38388,38 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
     # result:question/notice 的答案就是 key(spec §2);permission 維持舊預設
     # (建立方自帶 result 優先,否則空字串)以免驚動既有 callback 消費者。
     result_val = str(b.get("result") or "") or (key if kind != "permission" else "")
-    con = sqlite3.connect(CANON_DB, timeout=30)
+    changed, cb_row = await asyncio.to_thread(
+        _approval_decide_write_db, aid, status, result_val)
+    if not changed:
+        raise HTTPException(status_code=409, detail="already decided or expired")
+    # B2:終局即廣播(persisted approval.resolved)— 多端只有一端答得進
+    # (UPDATE … WHERE status='pending' 先到先贏),其餘端收到事件收卡。
+    _approval_resolved_broadcast(aid, status, key=key, row=d)
     try:
-        cur = con.execute("UPDATE approvals SET status=?, decided_at=?, result=? "
-                          "WHERE id=? AND status='pending'",
-                          (status, time.time(), result_val, aid))
-        con.commit()
-        changed = cur.rowcount
-        cb_row = con.execute("SELECT callback FROM approvals WHERE id=?", (aid,)).fetchone()
-        con.close()
-        if not changed:
-            raise HTTPException(status_code=409, detail="already decided or expired")
-        # B2:終局即廣播(persisted approval.resolved)— 多端只有一端答得進
-        # (UPDATE … WHERE status='pending' 先到先贏),其餘端收到事件收卡。
-        _approval_resolved_broadcast(aid, status, key=key, row=d)
-        try:
-            # A3:hermes 決定發生時收尾卡片流(同一決定路徑,三 provider 一致)。
-            # _hp_cards_feed_approval 內部會篩 session_id 前綴,非 hermes: 的列
-            # (例如舊資料 session_id 空缺)在這裡是安全 no-op。
-            _hp_cards_feed_approval(str((d or {}).get("session_id") or ""),
-                                   d or {}, resolved=status)
-        except Exception as e:  # noqa: BLE001
-            _log_event("hp_cards_feed_error", error=str(e)[:160])
-        # B4 (issue #9): push the decision back to the creator (Hermes skill / TG
-        # flow) so it doesn't have to poll GET /app/v1/approvals/{id}.
-        if cb_row and cb_row[0]:
-            asyncio.create_task(_approval_fire_callback(
-                aid, cb_row[0], status, result_val, key=key))
-        # 2b:人格 choices 審核決議 → 把選項的 send 文字當人格回合送回(如 FLiPER
-        # 「解除待檢討」→ 送 "resume 386563" 給潘天晴,與聊天視窗點按鈕等效)。
-        if src.startswith("hermes:") and status == "answered":
-            persona = src.split(":", 1)[1]
-            chosen = next((o for o in options if str(o.get("key")) == key), None)
-            send_text = (chosen or {}).get("send")
-            if persona in PERSONAS and send_text:
-                asyncio.create_task(
-                    _persona_inject_turn(persona, str(send_text), "approval-choice"))
-                _log_event("hp_choices_decision_relayed", session=persona,
-                           approval_id=aid, key=key)
-        return {"id": aid, "status": status, "key": key}
-    finally:
-        con.close()
+        # A3:hermes 決定發生時收尾卡片流(同一決定路徑,三 provider 一致)。
+        # _hp_cards_feed_approval 內部會篩 session_id 前綴,非 hermes: 的列
+        # (例如舊資料 session_id 空缺)在這裡是安全 no-op。
+        _hp_cards_feed_approval(str((d or {}).get("session_id") or ""),
+                               d or {}, resolved=status)
+    except Exception as e:  # noqa: BLE001
+        _log_event("hp_cards_feed_error", error=str(e)[:160])
+    # B4 (issue #9): push the decision back to the creator (Hermes skill / TG
+    # flow) so it doesn't have to poll GET /app/v1/approvals/{id}.
+    if cb_row and cb_row[0]:
+        asyncio.create_task(_approval_fire_callback(
+            aid, cb_row[0], status, result_val, key=key))
+    # 2b:人格 choices 審核決議 → 把選項的 send 文字當人格回合送回(如 FLiPER
+    # 「解除待檢討」→ 送 "resume 386563" 給潘天晴,與聊天視窗點按鈕等效)。
+    if src.startswith("hermes:") and status == "answered":
+        persona = src.split(":", 1)[1]
+        chosen = next((o for o in options if str(o.get("key")) == key), None)
+        send_text = (chosen or {}).get("send")
+        if persona in PERSONAS and send_text:
+            asyncio.create_task(
+                _persona_inject_turn(persona, str(send_text), "approval-choice"))
+            _log_event("hp_choices_decision_relayed", session=persona,
+                       approval_id=aid, key=key)
+    return {"id": aid, "status": status, "key": key}
 
 
 @app.post("/dispatch")
@@ -38105,7 +38457,7 @@ async def dispatch(request: Request):
                         "spawn_config": _spawn_config_public(spawn_cfg)}
     # 完整 config(含 api_key)只放記憶體,供追問 resume 重建 env;絕不持久化。
     if spawn_cfg:
-        _SPAWN_SECRETS[sid] = spawn_cfg
+        _spawn_secret_put(sid, spawn_cfg)
     _subsession_persist(sid)   # issue #5: registered rows survive a restart
     _registry_register(sid, provider="dispatch", name=task[:40],
                        purpose=(body.get("purpose") or "").strip() or task[:200],
@@ -39730,6 +40082,12 @@ async def _housekeeping_loop():
             # The janitor must never die — a dead loop silently stops rotating
             # logs too, which is the failure this issue exists to prevent.
             _log_exc("_housekeeping_loop.reap", _exc, expected=True)
+        try:
+            # 技術債 4-5b:SUBSESSIONS / _SPAWN_SECRETS 記憶體上限回收。
+            _spawn_secrets_sweep()
+            _subsessions_sweep()
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("_housekeeping_loop.bound", _exc, expected=True)
         await asyncio.sleep(_LOG_ROTATE_CHECK_SECS)
 
 
@@ -43418,6 +43776,9 @@ async def _start_agent_registry():
 async def _start_housekeeping():
     global _MAIN_LOOP
     _MAIN_LOOP = asyncio.get_running_loop()
+    # 技術債 1-1:import 時已裝過;這裡補一次,防 import 之後 logging 被重配
+    # (uvicorn reload/自訂 log config)把 handler 換掉。冪等。
+    _install_secret_mask_filters()
     task = asyncio.create_task(_housekeeping_loop())
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
