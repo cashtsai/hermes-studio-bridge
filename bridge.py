@@ -24143,7 +24143,7 @@ def _roster_summary_text(raw: str) -> str:
     return cjk_text.clip(t, _ROSTER_SUMMARY_CHARS)
 
 
-def _roster_enrich(ids: list) -> dict:
+def _roster_enrich(ids: list, defer: list | None = None) -> dict:
     """一口氣撈每條 session 的 (updated_ts, last_turn_summary)。
 
     單一 ro 連線 + 走 idx_event_session_seq,整包 roster 一次 build 只開一條
@@ -24157,6 +24157,15 @@ def _roster_enrich(ids: list) -> dict:
 
     讀路徑永遠不等 LLM —— roster 是 3 秒心跳的 SSE 來源,在這裡 await 網路
     會讓整條訂閱抖(而且 textgen 沒設定時每一輪都白等)。
+
+    `defer`(2026-12-06,to_thread 遷移的回歸修補):本函式從 `_roster_build`
+    下放到 `asyncio.to_thread` 之後,**不能再自己呼 `_turn_summary_schedule`**
+    —— 那支第一件事是 `asyncio.get_running_loop()`,池執行緒沒有 running
+    loop,`except RuntimeError: return` 會讓它在 `_TURN_SUMMARY_TRIED.add()`
+    與 `create_task()` 之前**每次都安靜 return**,結果是 S3 的 LLM 摘要一筆
+    都不生成、一行 log 都不留。呼叫端傳一個 list 進來(`defer`)就改成只
+    蒐集 `(rid, raw_material)`,排程由事件圈那端做。
+    `defer is None` = 同步呼叫端(測試/未來的同圈呼叫),照舊就地排程。
     """
     import sqlite3
     out = {i: (0.0, "") for i in ids}
@@ -24196,7 +24205,10 @@ def _roster_enrich(ids: list) -> dict:
                         better = _turn_summary_cached(rid, raw_material)
                         summary = better or text
                         if not better:
-                            _turn_summary_schedule(rid, raw_material)
+                            if defer is None:
+                                _turn_summary_schedule(rid, raw_material)
+                            else:
+                                defer.append((rid, raw_material))
                         break
                 out[rid] = (ts, summary)
         finally:
@@ -24242,8 +24254,13 @@ async def _roster_build(request: Request) -> dict:
     base = await v2_sessions(request)
     rows = base.get("sessions") or []
     remote = getattr(getattr(request, "state", None), "console_remote", False) is True
+    # `_roster_enrich` 跑在池執行緒(那裡沒有 running loop),所以摘要排程
+    # 一律帶回這裡做 —— 見 `_roster_enrich` 的 `defer` 說明。
+    defer: list = []
     enrich = {} if remote else (await asyncio.to_thread(
-        _roster_enrich, [str(r.get("id") or "") for r in rows]))
+        _roster_enrich, [str(r.get("id") or "") for r in rows], defer))
+    for _rid, _raw in defer:
+        _turn_summary_schedule(_rid, _raw)
     out = []
     for r in rows:
         rid = str(r.get("id") or "")
