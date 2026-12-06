@@ -17084,7 +17084,8 @@ async def _stream_agent(sid: str, argv: list, cwd: str, fail_label: str,
         # Isolated dispatch: reclaim the worktree if the agent left it clean.
         if sub.get("worktree"):
             await _cleanup_worktree(sid, sub)
-        _subsession_persist(sid)   # issue #5: flush transcript + resume target
+        # issue #5: flush transcript + resume target
+        await asyncio.to_thread(_subsession_persist, sid)
         # M23: push when a dispatched CC/Codex task finishes, so the app surfaces
         # it even when backgrounded (Telegram is the fallback now, not the primary
         # signal). Fire-and-forget; failures are swallowed inside push_notify.
@@ -17709,7 +17710,8 @@ async def persona_messages(persona: str, request: Request, limit: int = 100):
     if persona not in PERSONAS:
         raise HTTPException(status_code=404, detail="unknown persona")
     _, home = PERSONAS[persona]
-    return {"messages": _persona_history(home, max(1, min(limit, 500)))}
+    return {"messages": (await asyncio.to_thread(
+        _persona_history, home, max(1, min(limit, 500))))}
 
 
 # ───────────────────────── ccsess remote Claude Code sessions ──────────────
@@ -22060,8 +22062,9 @@ async def tg_mirror_event(request: Request):
     basis = "|".join((session, str(body.get("chat_id") or ""),
                       str(body.get("thread_id") or ""), anchor, role, chash))
     mid = "tgm-" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:24]
-    _, ok = _canon_add(session, role, content, attachments, mid=mid,
-                       created_at=ts, push=False)
+    _, ok = await asyncio.to_thread(
+        _canon_add, session, role, content, attachments, mid=mid,
+        created_at=ts, push=False)
     _log_event("tg_mirror_event", session=session, role=role, stored=ok,
                mid=mid, event_type=str(body.get("event_type") or ""),
                content_chars=len(content), attachment_count=len(attachments))
@@ -24239,7 +24242,8 @@ async def _roster_build(request: Request) -> dict:
     base = await v2_sessions(request)
     rows = base.get("sessions") or []
     remote = getattr(getattr(request, "state", None), "console_remote", False) is True
-    enrich = {} if remote else _roster_enrich([str(r.get("id") or "") for r in rows])
+    enrich = {} if remote else (await asyncio.to_thread(
+        _roster_enrich, [str(r.get("id") or "") for r in rows]))
     out = []
     for r in rows:
         rid = str(r.get("id") or "")
@@ -24654,7 +24658,8 @@ async def _v2_persona_input(session: str, session_id: str, body: dict,
     inflight_entry = None
     if client_id:
         # 冪等(與 v1 同款):已完成 → replayed;進行中 → in_flight,不重跑。
-        prior = _canon_reply_for_client(session, client_id)
+        prior = await asyncio.to_thread(
+            _canon_reply_for_client, session, client_id)
         if prior is not None:
             return {"ok": True, "session_id": session_id, "replayed": True}
         async with _APP_TURN_INFLIGHT_LOCK:
@@ -28636,7 +28641,7 @@ async def v2_app_thread_rebind(thread_id: str, request: Request):
     if result.get("changed"):
         binding = result["binding"]
         previous = result.get("previous") or None
-        _event_append(thread_id, "thread.rebound", {
+        await asyncio.to_thread(_event_append, thread_id, "thread.rebound", {
             "app_thread_id": thread_id,
             "from": ({"provider": previous["provider"],
                       "provider_thread_id": previous["provider_thread_id"],
@@ -28769,9 +28774,11 @@ async def v2_app_thread_transfer(thread_id: str, request: Request):
         "prompt_chars": handoff["prompt_chars"],
     }
     if result.get("changed"):
-        _event_append(thread_id, "thread.transferred", {
-            "app_thread_id": thread_id, "reason": "transfer", **transfer_meta,
-        }, external_id=f"thread.transferred:{new_binding['id']}")
+        await asyncio.to_thread(
+            _event_append, thread_id, "thread.transferred", {
+                "app_thread_id": thread_id, "reason": "transfer",
+                **transfer_meta,
+            }, external_id=f"thread.transferred:{new_binding['id']}")
     _log_event("thread_transferred", session=thread_id,
                from_session=source_session, to_session=new_session_id,
                turns=handoff["turns"], truncated=handoff["truncated"])
@@ -33903,7 +33910,8 @@ async def cron_toggle(job_id: str, action: str, request: Request):
 @app.get("/reports")
 async def reports(request: Request, limit: int = 20):
     _check_auth(request)
-    return {"reports": _reports(max(1, min(limit, 50)))}
+    return {"reports": (await asyncio.to_thread(
+        _reports, max(1, min(limit, 50))))}
 
 
 # ───────────────────────── versioned app API (M20) ─────────────────────────
@@ -35358,7 +35366,7 @@ async def app_post_persona_report(request: Request):
         # {label,url}(http/https 驗過才收),點了開連結(StudioLinkRouter)。
         "actions": _report_actions_normalize(body.get("actions")),
     }
-    rid = _report_upsert(session, report)
+    rid = await asyncio.to_thread(_report_upsert, session, report)
     return {"ok": True, "id": rid}
 
 
@@ -35416,8 +35424,9 @@ async def app_get_reports(session: str, request: Request, limit: int = 20,
         raise http_err(400, "SESSION_NOT_FOUND", "unknown persona session")
     limit = max(1, min(int(limit or 20), 100))
     _sync_persona_reports(session, max(limit, 50))
-    rows = _report_events(session, limit, newest_first=True,
-                          include_diagnostics=include_diagnostics)
+    rows = await asyncio.to_thread(
+        _report_events, session, limit, newest_first=True,
+        include_diagnostics=include_diagnostics)
     return {"reports": [{
         "id": r["id"], "session": session, "label": r["label"] or "",
         "name": r["name"] or "", "ts": r["ts"],
@@ -35439,7 +35448,8 @@ async def app_get_meetings(request: Request, limit: int = 50):
     limit = max(1, min(int(limit or 50), 200))
     items = []
     for pid in list(PERSONAS.keys()):
-        for r in _report_events(pid, max(limit, 50), newest_first=True):
+        for r in (await asyncio.to_thread(
+            _report_events, pid, max(limit, 50), newest_first=True)):
             if (r.get("external_source") or "") != "meeting-recorder":
                 continue
             items.append({
@@ -35458,7 +35468,7 @@ async def app_get_report(report_id: str, request: Request):
     report_events.id / external_id / `rep-<id>` / `card-hp-rep-<id>` 四形
     (app 從人格卡片流拿到的是卡片 id,直接原樣打過來即可)。"""
     _check_auth(request)
-    r = _report_lookup(report_id)
+    r = await asyncio.to_thread(_report_lookup, report_id)
     if not r:
         raise http_err(404, "REPORT_NOT_FOUND", "no such report")
     return {"report": r}
@@ -35501,7 +35511,7 @@ async def app_get_messages(session: str, request: Request, limit: int = 200):
         return await _openclaw_v1_messages(session, limit)
     if session not in PERSONAS:
         raise http_err(400, "SESSION_NOT_FOUND", "unknown session")
-    out = _canon_messages(session, limit)
+    out = await asyncio.to_thread(_canon_messages, session, limit)
     _, home = PERSONAS[session]
     # 同一則訊息會在兩個來源各留一份:
     # - assistant:app 回合寫 canonical(正文+〈🔧 執行步驟〉摺疊附錄、帶
@@ -35524,7 +35534,7 @@ async def app_get_messages(session: str, request: Request, limit: int = 200):
     _turn_started = _session_turn_started_at(session)
     def _tg_quarantined(m) -> bool:
         return _tg_assistant_in_quarantine(_turn_started, m["role"], m["ts"] or 0)
-    for m in _persona_history(home, limit):
+    for m in (await asyncio.to_thread(_persona_history, home, limit)):
         if _tg_dup(m) or _tg_quarantined(m):
             continue
         out.append({"id": f"tg-{m['ts']}", "role": m["role"], "content": m["content"],
@@ -36402,7 +36412,7 @@ async def app_v2_read_get(session: str, request: Request):
     _check_auth(request)
     if session not in PERSONAS:
         raise http_err(400, "SESSION_NOT_FOUND", "unknown session")
-    rows = _read_cursor_rows(session)
+    rows = await asyncio.to_thread(_read_cursor_rows, session)
     return {"session": session, "cursors": rows,
             "global": _read_cursor_global(rows)}
 
@@ -36416,7 +36426,7 @@ async def app_v2_read_post(request: Request):
     同步已讀狀態 — 未讀從此有伺服器真相,不再是各裝置本地計數器瞎猜。"""
     _check_auth(request)
     body = await _json_body(request)
-    return _read_cursor_write(body)
+    return await asyncio.to_thread(_read_cursor_write, body)
 
 
 @app.post("/app/v2/sessions/{session_id}/read")
@@ -36954,7 +36964,8 @@ async def personas_list(request: Request):
     # (auto 模式對兩個 provider 都回 True,會讓沒設 env 的 Hermes 主機被劫持)。
     if _dashboard_active_provider() == "openclaw":
         return {"personas": await _openclaw_v1_personas()}
-    rows = {r[0]: r for r in _personas_db_rows()}
+    db_rows = await asyncio.to_thread(_personas_db_rows)
+    rows = {r[0]: r for r in db_rows}
     out = []
     for pid, (disp, home) in _PERSONAS_BUILTIN.items():
         r = rows.pop(pid, None)
@@ -36997,7 +37008,7 @@ async def personas_create(request: Request):
     if not name:
         raise HTTPException(status_code=400, detail="name required")
 
-    existing = _persona_row_get(pid)
+    existing = await asyncio.to_thread(_persona_row_get, pid)
     if pid in PERSONAS or (existing and not existing[4]):
         raise http_err(409, "PERSONA_EXISTS", "persona id already in use")
     home = _persona_home_from_body(body)
@@ -37011,7 +37022,7 @@ async def personas_create(request: Request):
     if not os.path.isdir(home):
         raise HTTPException(status_code=400,
                             detail=f"persona home not found: {home}")
-    _persona_row_upsert(pid, name, home, 1, 0)
+    await asyncio.to_thread(_persona_row_upsert, pid, name, home, 1, 0)
     _personas_reload()
     _log_event("persona_created", id=pid, home=home,
                provisioned=bool(description))
@@ -37024,7 +37035,7 @@ async def personas_patch(pid: str, request: Request):
     enabled=true also un-deletes, so DELETE is reversible from the app."""
     _check_auth(request)
     body = await request.json()
-    row = _persona_row_get(pid)
+    row = await asyncio.to_thread(_persona_row_get, pid)
     builtin = _PERSONAS_BUILTIN.get(pid)
     if row is None and builtin is None:
         raise http_err(404, "PERSONA_NOT_FOUND", "unknown persona")
@@ -37051,7 +37062,9 @@ async def personas_patch(pid: str, request: Request):
         deleted = False if enabled else cur_deleted
     else:
         enabled, deleted = cur_enabled, cur_deleted
-    _persona_row_upsert(pid, name, home, 1 if enabled else 0, 1 if deleted else 0)
+    await asyncio.to_thread(
+        _persona_row_upsert, pid, name, home,
+        1 if enabled else 0, 1 if deleted else 0)
     _personas_reload()
     _log_event("persona_patched", id=pid, enabled=enabled, deleted=deleted)
     return _persona_public(pid, name, home, enabled and not deleted, deleted)
@@ -37062,13 +37075,13 @@ async def personas_delete(pid: str, request: Request):
     """Soft delete: the row is kept (deleted=1, enabled=0) and the persona
     drops out of routing; PATCH {"enabled": true} restores it."""
     _check_auth(request)
-    row = _persona_row_get(pid)
+    row = await asyncio.to_thread(_persona_row_get, pid)
     builtin = _PERSONAS_BUILTIN.get(pid)
     if row is None and builtin is None:
         raise http_err(404, "PERSONA_NOT_FOUND", "unknown persona")
     name = (row[1] if row else None) or (builtin[0] if builtin else pid)
     home = (row[2] if row else None) or (builtin[1] if builtin else HOME_ROOT)
-    _persona_row_upsert(pid, name, home, 0, 1)
+    await asyncio.to_thread(_persona_row_upsert, pid, name, home, 0, 1)
     _personas_reload()
     _log_event("persona_deleted", id=pid)
     return {"ok": True}
@@ -37327,7 +37340,8 @@ async def app_post_message(request: Request):
     # before it saw the reply), replay that reply — do NOT re-run the turn or
     # repeat its side effects (e.g. creating the calendar event twice).
     if not dry_run and client_id:
-        prior = _canon_reply_for_client(session, client_id)
+        prior = await asyncio.to_thread(
+            _canon_reply_for_client, session, client_id)
         if prior is not None:
             async def replay_agen():
                 done_sent = False
@@ -38510,7 +38524,8 @@ async def dispatch(request: Request):
     # 完整 config(含 api_key)只放記憶體,供追問 resume 重建 env;絕不持久化。
     if spawn_cfg:
         _spawn_secret_put(sid, spawn_cfg)
-    _subsession_persist(sid)   # issue #5: registered rows survive a restart
+    # issue #5: registered rows survive a restart
+    await asyncio.to_thread(_subsession_persist, sid)
     _registry_register(sid, provider="dispatch", name=task[:40],
                        purpose=(body.get("purpose") or "").strip() or task[:200],
                        cls=reg_cls, parent=reg_parent)
