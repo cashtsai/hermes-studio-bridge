@@ -400,5 +400,106 @@ class FollowerWiringTest(unittest.TestCase):
         self.assertIn('d.get("apiError")', self.src)
 
 
+class TerminalHookEventsTest(unittest.TestCase):
+    """第二道終止訊號:`StopFailure` / `Interrupt`。
+
+    2026-12-06 查 Claude Code 2.1.337 的 hook 事件表(從 CLI 二進位的事件清單
+    與內建說明讀出,見 commit 說明)確認:
+      ‧ `Stop` 的語意是「Right before Claude concludes its response」= **正常**
+        收尾;
+      ‧ `StopFailure` 官方說明原文「Fires **instead of** Stop when an API error
+        (rate limit, auth failure, etc.) ended the turn. Fire-and-forget」——
+        所以上游 API 錯誤結束的那一輪根本不會有 Stop,只裝 Stop 等於對這一整類
+        結束瞎了,正是這次假忙碌的 hook 側根因;
+      ‧ `Interrupt` 帶 source(user|session|system)= 回合被誰停掉。
+    同一份事件表裡沒有別的「回合結束」候選 —— SessionEnd 是整個 session 收掉,
+    Notification 是通知,都不能當回合終止訊號。
+    """
+
+    def setUp(self):
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+        bridge._CC_TURN_STARTED_AT.pop(NAME, None)
+
+    def tearDown(self):
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+        bridge._CC_TURN_STARTED_AT.pop(NAME, None)
+
+    def test_the_three_terminal_events_are_tracked(self):
+        for ev in ("Stop", "StopFailure", "Interrupt"):
+            self.assertIn(ev, bridge._CC_TERMINAL_HOOK_EVENTS)
+            self.assertIn(ev, bridge._CC_TRACKED_HOOK_EVENTS)
+        self.assertIn("UserPromptSubmit", bridge._CC_TRACKED_HOOK_EVENTS)
+
+    def test_stop_failure_ends_the_turn(self):
+        bridge._cc_hook_commit(NAME, "UserPromptSubmit", {"cwd": "/tmp"}, "", "t")
+        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"])
+        st = bridge._cc_hook_commit(
+            NAME, "StopFailure",
+            {"cwd": "/tmp", "error": "connection_failed",
+             "last_assistant_message": "一半就斷了"}, "", "t")
+        self.assertFalse(st["busy"])
+        self.assertEqual(st["last_assistant_message"], "一半就斷了",
+                         "StopFailure 的 payload 也帶這欄,別丟掉")
+        self.assertNotIn(NAME, bridge._CC_TURN_STARTED_AT)
+
+    def test_interrupt_ends_the_turn(self):
+        bridge._cc_hook_commit(NAME, "UserPromptSubmit", {"cwd": "/tmp"}, "", "t")
+        st = bridge._cc_hook_commit(NAME, "Interrupt",
+                                    {"cwd": "/tmp", "source": "user"}, "", "t")
+        self.assertFalse(st["busy"])
+        self.assertNotIn(NAME, bridge._CC_TURN_STARTED_AT)
+
+    def test_extra_hooks_are_version_gated(self):
+        """不認得的事件名會讓 CC 的 settings schema 檢查整個 hooks 物件報
+        unrecognized_keys —— 連本來好的 UserPromptSubmit/Stop 都可能一起失效。
+        所以舊 CLI 維持原本兩個(= 現狀,不回歸),版本問不到也走保守路。"""
+        saved = list(bridge._CC_CLI_VERSION_CACHE)
+        try:
+            bridge._CC_CLI_VERSION_CACHE[:] = [(2, 1, 337)]
+            self.assertEqual(bridge._cc_hook_events_to_install(),
+                             bridge._CC_TRACKED_HOOK_EVENTS)
+            bridge._CC_CLI_VERSION_CACHE[:] = [(2, 1, 200)]
+            self.assertEqual(bridge._cc_hook_events_to_install(),
+                             ("UserPromptSubmit", "Stop"))
+            bridge._CC_CLI_VERSION_CACHE[:] = [None]
+            self.assertEqual(bridge._cc_hook_events_to_install(),
+                             ("UserPromptSubmit", "Stop"),
+                             "問不到版本就保守 —— 寧可少一道訊號")
+        finally:
+            bridge._CC_CLI_VERSION_CACHE[:] = saved
+
+    def test_installed_settings_carry_every_tracked_event(self):
+        """真的寫出去那一步也要驗 —— 事件表改了但寫入迴圈沒跟上,就是
+        「函式寫好了沒接線」的老病。"""
+        saved = list(bridge._CC_CLI_VERSION_CACHE)
+        wd = tempfile.mkdtemp(prefix="cc-hooks-")
+        try:
+            bridge._CC_CLI_VERSION_CACHE[:] = [(2, 1, 337)]
+            bridge._cc_native_hooks(wd)
+            with open(os.path.join(wd, ".claude", "settings.json"),
+                      encoding="utf-8") as f:
+                hooks = json.load(f)["hooks"]
+            for ev in bridge._CC_TRACKED_HOOK_EVENTS:
+                self.assertIn(ev, hooks)
+            # 重跑不該越疊越多(原本就有的冪等性,別被這刀弄壞)。
+            bridge._cc_native_hooks(wd)
+            with open(os.path.join(wd, ".claude", "settings.json"),
+                      encoding="utf-8") as f:
+                again = json.load(f)["hooks"]
+            self.assertEqual({k: len(v) for k, v in again.items()},
+                             {k: len(v) for k, v in hooks.items()})
+        finally:
+            bridge._CC_CLI_VERSION_CACHE[:] = saved
+
+    def test_this_box_really_has_the_extra_events(self):
+        """前提自檢:閘門訂在 2.1.337 是因為那版實測有這兩個事件。這台的 CLI
+        若比閘門舊,上面那些就只是在測一條永遠走不到的路 —— 讓它說出來。"""
+        ver = bridge._cc_cli_version()
+        if not ver:
+            self.skipTest("問不到 claude --version(這台沒裝 CLI)")
+        self.assertGreaterEqual(ver, bridge._CC_EXTRA_HOOK_MIN_VERSION,
+                                f"這台是 {ver},比閘門舊 → 實機不會裝到新 hook")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -17704,6 +17704,29 @@ POCKET_AGENT_LANES = os.path.join(os.path.dirname(CCSESS_CONF), "pocket-agent-la
 _CC_HOOK_STATE: dict[str, dict] = {}
 _CC_HOOK_TTL = 600.0
 
+# ── 回合終止的 hook 事件(2026-12-06 查 Claude Code 2.1.337 的 hook 事件表)──
+# 原本只裝 UserPromptSubmit / Stop 兩個,而 Stop 的官方語意是「Right before
+# Claude concludes its response」—— **正常收尾**。這版 CLI 另外有:
+#   ‧ `StopFailure`:官方說明原文「Fires instead of Stop when an API error
+#     (rate limit, auth failure, etc.) ended the turn. Fire-and-forget」。
+#     注意 **instead of** —— 上游 API 錯誤結束的那一輪根本不會有 Stop,只裝
+#     Stop 就等於對這一整類結束瞎了,正是 2026-12-06 假忙碌 604 秒的來源。
+#     payload 另帶 error / error_details / last_assistant_message。
+#   ‧ `Interrupt`:回合被誰停掉(source: user|session|system)。
+# (同一份事件表裡沒有「回合結束」的其他候選:SessionEnd 是整個 session 收掉、
+#  Notification 是通知,都不能當回合終止訊號。)
+# 這三個在 bridge 眼裡語意相同 = 「這輪結束了」。
+_CC_TERMINAL_HOOK_EVENTS = ("Stop", "StopFailure", "Interrupt")
+_CC_TRACKED_HOOK_EVENTS = ("UserPromptSubmit",) + _CC_TERMINAL_HOOK_EVENTS
+
+# 寫進使用者 settings.json 的事件,要先確認這台的 CLI 認得 —— 不認得的 hook
+# 事件名會讓 CC 的 settings schema 檢查整個 hooks 物件報 unrecognized_keys,
+# 連本來好的 UserPromptSubmit/Stop 都可能一起失效。StopFailure / Interrupt 是
+# 在 2.1.337 的事件表上**實測**到的,所以閘門就訂在這個版本:更舊的 CLI 維持
+# 原本兩個 hook(= 現狀,不會回歸),新的才多裝兩道終止訊號。
+_CC_EXTRA_HOOK_MIN_VERSION = (2, 1, 337)
+_CC_CLI_VERSION_CACHE: list = []      # [parsed_tuple_or_None]
+
 # P0 修復(2026-07-10,root cause #3 — "Escape 打錯 turn"):
 # 每個 session 一個單調遞增的 turn 世代編號,由 UserPromptSubmit hook 事件遞增
 # (代表一個新 turn 開始了)。_cc_interrupt_core 在自己的 3 次重試迴圈中,每次
@@ -19482,11 +19505,47 @@ def _cc_spawn_flags(name: str, model_done: bool) -> list[str]:
     return argv
 
 
+def _cc_cli_version() -> tuple | None:
+    """這台 `claude` 的版本 tuple(例:(2, 1, 337));問不到回 None。
+    一個行程只問一次 —— CLI 不會在行程生命週期內換版。"""
+    if _CC_CLI_VERSION_CACHE:
+        return _CC_CLI_VERSION_CACHE[0]
+    parsed = None
+    try:
+        out = subprocess.run([CLAUDE_BIN, "--version"], capture_output=True,
+                             text=True, timeout=5).stdout
+        head = (out or "").strip().split()[0]          # "2.1.337 (Claude Code)"
+        parsed = tuple(int(x) for x in head.split(".")[:3])
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc_cli_version", _exc, expected=True)
+        parsed = None
+    _CC_CLI_VERSION_CACHE.append(parsed)
+    return parsed
+
+
+def _cc_hook_events_to_install() -> tuple:
+    """要寫進使用者 settings.json 的 hook 事件名。
+
+    `StopFailure` / `Interrupt` 只在確認 CLI 認得時才裝 —— 理由見
+    `_CC_EXTRA_HOOK_MIN_VERSION` 的註解(不認得的事件名會讓整個 hooks 物件
+    的 schema 檢查掛掉,連本來好的那兩個一起賠進去)。版本問不到就保守走舊的。
+    """
+    ver = _cc_cli_version()
+    if ver and ver >= _CC_EXTRA_HOOK_MIN_VERSION:
+        return _CC_TRACKED_HOOK_EVENTS
+    return ("UserPromptSubmit", "Stop")
+
+
 def _cc_native_hooks(workdir: str) -> None:
-    """把 UserPromptSubmit / Stop 兩個 hook 併進 `<workdir>/.claude/settings.json`。
+    """把回合追蹤用的 hook 併進 `<workdir>/.claude/settings.json`。
 
     這不是選配:app 的回合追蹤、審核流程都靠 `/ccsessions/_hook` 收事件。
     少了它 session 開得起來,但「現在跑到哪」會永遠停住 —— 又一種安靜的壞。
+
+    裝哪些事件見 `_cc_hook_events_to_install`:起手 UserPromptSubmit + Stop,
+    CLI 夠新再補 StopFailure(API 錯誤結束的那一輪**取代** Stop 發)與
+    Interrupt —— 只裝 Stop 會對這兩類結束瞎掉,那正是 2026-12-06 機主回報
+    「回覆中卡十分鐘」的 hook 側根因。
 
     合併而不是覆寫:那個檔案是**使用者的**,裡面可能有他自己的 hook 與設定。
     壞 JSON 一律不動(寧可沒有 hook,也不要把人家的設定檔寫壞)。
@@ -19515,7 +19574,7 @@ def _cc_native_hooks(workdir: str) -> None:
         return
     entry = {"hooks": [{"type": "command", "command": cmd}]}
     changed = False
-    for event in ("UserPromptSubmit", "Stop"):
+    for event in _cc_hook_events_to_install():
         lst = hooks.setdefault(event, [])
         if not isinstance(lst, list):
             _log_event("cc_hooks_skipped", path=path, why=f"{event}_not_list")
@@ -21717,7 +21776,7 @@ async def _cc_disambiguate_hook_name(body: dict, names: list[str],
         if len(matched) > 1:
             return None, "sid_history_ambiguous"
     event = body.get("hook_event_name")
-    if event == "Stop":
+    if event in _CC_TERMINAL_HOOK_EVENTS:
         active = [n for n in names if (_cc_fresh_hook_state(n) or {}).get("busy")]
         active = _cc_unique_names(active)
         if len(active) == 1:
@@ -21748,7 +21807,10 @@ def _cc_hook_commit(name: str, event: str, body: dict, hook_sid: str,
             pass
     state = {"busy": event == "UserPromptSubmit", "updated_at": time.time(),
              "source": "hook"}
-    if event == "Stop":
+    if event in _CC_TERMINAL_HOOK_EVENTS:
+        # Stop / StopFailure / Interrupt 在這裡語意相同 = 這輪結束了。
+        # StopFailure 的 payload 也帶 last_assistant_message(就是串流被切斷前
+        # 已經產出的那段),Interrupt 不帶 → 存 None,與原本行為一致。
         state["last_assistant_message"] = body.get("last_assistant_message")
         _CC_TURN_STARTED_AT.pop(name, None)
     if event == "UserPromptSubmit":
@@ -21995,7 +22057,7 @@ async def cc_session_hook(request: Request):
         _log_hook_dropped("body_not_dict", None, {})
         return {"ok": True, "ignored": True}
     event = body.get("hook_event_name")
-    if event not in ("UserPromptSubmit", "Stop"):
+    if event not in _CC_TRACKED_HOOK_EVENTS:
         _log_hook_dropped("event_not_tracked", event, body)
         return {"ok": True, "ignored": True}
     # 同 workdir 撞名時只在能唯一消歧時才把 hook 記到某個 name;拒絕
