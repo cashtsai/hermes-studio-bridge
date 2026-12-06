@@ -19509,23 +19509,24 @@ _CC_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
 
 
 def _cc_cli_version() -> tuple | None:
-    """這台 `claude` 的版本 tuple(例:(2, 1, 337));問不到回 None。
-    一個行程只問一次 —— CLI 不會在行程生命週期內換版。
+    """這台 `claude` 的版本 tuple(例:(2, 1, 337));解不出來回 None。
+    一個行程只解一次 —— CLI 不會在行程生命週期內換版。
 
-    先走**零成本**那條:官方安裝器把 `claude` 做成指向
-    `~/.local/share/claude/versions/<version>` 的 symlink,版本就在路徑裡。
-    只有解不出來才 fork 一次 `claude --version` —— `_cc_native_hooks` 是同步
-    函式、跑在 event loop 上,能不 fork 就不 fork(實測 0.25s/次)。
+    官方安裝器把 `claude` 做成指向 `~/.local/share/claude/versions/<version>`
+    的 symlink,版本就在路徑裡 —— 一次 realpath 就夠。
+
+    **刻意不 fork `claude --version` 當退路**,兩個理由:
+      ‧ `_cc_native_hooks` 是同步函式、跑在 event loop 上,實測一次 fork 要
+        0.25 秒(fix/debt-eventloop-remnants 那條線正在清這類阻塞);
+      ‧ 裸 `subprocess.*` 是本 repo 棘輪(scripts/ratchet)擋死的新債。
+    解不出來的安裝佈局(例如 npm global)就回 None,呼叫端保守走舊的兩個
+    hook —— 少一道終止訊號,但第一刀與第二刀都不依賴它,行為等於修前。
     """
     if _CC_CLI_VERSION_CACHE:
         return _CC_CLI_VERSION_CACHE[0]
     parsed = None
     try:
         m = _CC_VERSION_RE.match(os.path.basename(os.path.realpath(CLAUDE_BIN)))
-        if not m:
-            out = subprocess.run([CLAUDE_BIN, "--version"], capture_output=True,
-                                 text=True, timeout=5).stdout
-            m = _CC_VERSION_RE.match((out or "").strip())  # "2.1.337 (Claude Code)"
         parsed = tuple(int(g) for g in m.groups()) if m else None
     except Exception as _exc:  # noqa: BLE001
         _log_exc("_cc_cli_version", _exc, expected=True)
