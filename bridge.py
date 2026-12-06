@@ -4673,9 +4673,23 @@ def _delegation_insert(row: dict) -> None:
         con.close()
 
 
-def _delegation_update(delegation_id: str, **fields) -> None:
+def _delegation_update(delegation_id: str, *, expect_status: str = "",
+                       **fields) -> bool:
+    """更新一列委派,回傳「真的改到了嗎」(rowcount > 0)。
+
+    `expect_status`(2026-12-06,to_thread 遷移的競態修補):把狀態守門做進
+    **SQL 本身**(`WHERE id=? AND status=?`),誰拿到 rowcount=1 就是誰贏。
+
+    為什麼需要:`_delegation_codex_completed` 的「只回流一次」原本靠
+    `_delegation_rows()` → `if status != 'running': return` → `_delegation_update()`
+    這一整段**同步無 await** 保證原子性。兩段各自下放 to_thread 之後中間
+    多了讓出點,而這支當時只有 `WHERE id=?`、沒有狀態守門,三個
+    fire-and-forget 呼叫點就可能雙雙通過檢查、雙雙回流 + 雙雙通知。
+    刻意**不加 asyncio.Lock** —— 原子性本來就該由 DB 給,新鎖只是把問題
+    換成另一個更難查的問題。
+    """
     if not fields:
-        return
+        return False
     import sqlite3
     allowed = {"status", "updated_at", "last_error", "provider_session_id",
                "codex_thread_id", "cc_session_name", "meta"}
@@ -4688,13 +4702,19 @@ def _delegation_update(delegation_id: str, **fields) -> None:
             val = json.dumps(val or {}, ensure_ascii=False)
         args.append(val)
     if not sets:
-        return
+        return False
+    sql = f"UPDATE delegations SET {', '.join(sets)} WHERE id=?"
     args.append(delegation_id)
+    if expect_status:
+        sql += " AND status=?"
+        args.append(expect_status)
     con = sqlite3.connect(CANON_DB, timeout=30)
     try:
-        con.execute(f"UPDATE delegations SET {', '.join(sets)} WHERE id=?", args)
+        cur = con.execute(sql, args)
         con.commit()
+        changed = bool(cur.rowcount)
         con.close()
+        return changed
     finally:
         con.close()
 
@@ -4847,7 +4867,14 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
 
 
 async def _delegation_codex_completed(tid: str, outcome: str, err_msg: str = "") -> None:
-    """codex turn/completed → 對應委派 running→idle/failed 一次性回流。"""
+    """codex turn/completed → 對應委派 running→idle/failed 一次性回流。
+
+    「只回流一次」由 **SQL 守門**(`expect_status="running"`)保證,不靠
+    底下那句 `if status != 'running'` 的記憶體檢查:這支有三個
+    fire-and-forget 呼叫點,而撈列與寫回各自下放 to_thread 之後中間有讓出
+    點 —— 兩個同 tid 的呼叫會雙雙通過記憶體檢查。rowcount 說誰贏,輸的
+    那個**不准**再送通知(老闆會收到兩則「完成」)。
+    """
     for row in (await asyncio.to_thread(_delegation_rows, limit=200)):
         d = dict(row)
         if d.get("provider") != "codex":
@@ -4855,13 +4882,18 @@ async def _delegation_codex_completed(tid: str, outcome: str, err_msg: str = "")
         if (d.get("codex_thread_id") or d.get("provider_session_id") or "") != tid:
             continue
         if (d.get("status") or "") != "running":
-            return                       # 只在 running→完成 的轉換回流一次
+            return                       # 快篩:常見情況省一次寫入嘗試
         failed = outcome == "failed"
         new_status = "failed" if failed else "idle"
-        await asyncio.to_thread(
-            _delegation_update, d["id"], status=new_status,
-            updated_at=time.time(),
+        won = await asyncio.to_thread(
+            _delegation_update, d["id"], expect_status="running",
+            status=new_status, updated_at=time.time(),
             last_error=(err_msg[:300] if failed else ""))
+        if not won:
+            # 真正的守門在這裡:另一個呼叫已經把 running 翻掉了 → 收手。
+            _log_event("delegation_codex_completed_raced",
+                       delegation_id=d["id"], thread_id=tid, outcome=outcome)
+            return
         d["status"] = new_status
         await _delegation_notify(d, "done" if outcome == "completed" else outcome,
                                  summary=(err_msg if failed else ""))
