@@ -17799,6 +17799,29 @@ POCKET_AGENT_LANES = os.path.join(os.path.dirname(CCSESS_CONF), "pocket-agent-la
 _CC_HOOK_STATE: dict[str, dict] = {}
 _CC_HOOK_TTL = 600.0
 
+# ── 回合終止的 hook 事件(2026-12-06 查 Claude Code 2.1.337 的 hook 事件表)──
+# 原本只裝 UserPromptSubmit / Stop 兩個,而 Stop 的官方語意是「Right before
+# Claude concludes its response」—— **正常收尾**。這版 CLI 另外有:
+#   ‧ `StopFailure`:官方說明原文「Fires instead of Stop when an API error
+#     (rate limit, auth failure, etc.) ended the turn. Fire-and-forget」。
+#     注意 **instead of** —— 上游 API 錯誤結束的那一輪根本不會有 Stop,只裝
+#     Stop 就等於對這一整類結束瞎了,正是 2026-12-06 假忙碌 604 秒的來源。
+#     payload 另帶 error / error_details / last_assistant_message。
+#   ‧ `Interrupt`:回合被誰停掉(source: user|session|system)。
+# (同一份事件表裡沒有「回合結束」的其他候選:SessionEnd 是整個 session 收掉、
+#  Notification 是通知,都不能當回合終止訊號。)
+# 這三個在 bridge 眼裡語意相同 = 「這輪結束了」。
+_CC_TERMINAL_HOOK_EVENTS = ("Stop", "StopFailure", "Interrupt")
+_CC_TRACKED_HOOK_EVENTS = ("UserPromptSubmit",) + _CC_TERMINAL_HOOK_EVENTS
+
+# 寫進使用者 settings.json 的事件,要先確認這台的 CLI 認得 —— 不認得的 hook
+# 事件名會讓 CC 的 settings schema 檢查整個 hooks 物件報 unrecognized_keys,
+# 連本來好的 UserPromptSubmit/Stop 都可能一起失效。StopFailure / Interrupt 是
+# 在 2.1.337 的事件表上**實測**到的,所以閘門就訂在這個版本:更舊的 CLI 維持
+# 原本兩個 hook(= 現狀,不會回歸),新的才多裝兩道終止訊號。
+_CC_EXTRA_HOOK_MIN_VERSION = (2, 1, 337)
+_CC_CLI_VERSION_CACHE: list = []      # [parsed_tuple_or_None]
+
 # P0 修復(2026-07-10,root cause #3 — "Escape 打錯 turn"):
 # 每個 session 一個單調遞增的 turn 世代編號,由 UserPromptSubmit hook 事件遞增
 # (代表一個新 turn 開始了)。_cc_interrupt_core 在自己的 3 次重試迴圈中,每次
@@ -18810,10 +18833,15 @@ async def _cc_row_build(name: str, workdir: str):
         # home list can animate a running CC session (parity with Codex).
         try:
             pane = await _tmux_capture_cached(name)
-            if hook_state:
-                busy = bool(hook_state.get("busy"))
-            else:
-                busy = _cc_pane_busy(pane)
+            # busy 判讀**必須**與 `_cc_status_core` 走同一支 `_cc_busy_verdict`。
+            # 2026-12-06 驗收抓到的 blocker:這裡原本是那段遮蔽邏輯的第二份拷貝
+            # (`if hook_state: busy = bool(...)`,完全不看 pane),所以 hook 漏發
+            # 終止事件時卡片流已經修好了、首頁列表這行的 running 動畫還是假忙碌
+            # 到 _CC_HOOK_TTL 到期。別再拷第三份。
+            busy = (await _cc_busy_verdict(
+                name, pane, hook_state,
+                captured_at=_cc_pane_captured_at(name),
+                get_title=lambda: _tmux_pane_title_cached(name)))["busy"]
             # Parked on a permission / approval prompt → the home list flags it
             # ("待放行") so a session waiting on you is never invisible.
             if not busy and _cc_prompt(pane) is not None:
@@ -18899,18 +18927,48 @@ async def _cc_sessions():
 # tmux 存成 pane_title;前面帶狀態字元(✳ / braille spinner ⠂⠐ / ✓ …),剝掉取乾淨標題。
 _CC_TITLE_STRIP_RE = re.compile(r"^[\s☀-➿⠀-⣿·•⏺*]+")
 
+# pane_title 的**原始值**快取,TTL 與 _PANE_CACHE 同步(同一張畫面的兩個訊號源,
+# 不同鮮度只會互相打架)。有快取才敢把 title 餵進 cc_detect 的熱路徑:
+# cc_detect 的 `osc_title_working`(braille/半圓 spinner)優先序 1100,是**最穩**
+# 的忙碌訊號(見 cc_detect.DEFAULT_MANIFEST 的註解),但它住在 tmux
+# display-message 裡 —— 不快取就是每次輪詢多一次 subprocess,正是 issue #8
+# 當年為 capture-pane 加快取的理由。
+_CC_TITLE_CACHE: dict = {}   # name -> (cached_at_monotonic, raw_title)
+
+
+async def _tmux_pane_title_cached(name: str) -> str:
+    """tmux pane_title 的**原始值**(含狀態字元前綴),`_PANE_CACHE_TTL` 秒快取。
+
+    `_cc_pane_title` 會把前綴剝掉 —— 而那個前綴正是 cc_detect 要看的 spinner,
+    所以忙碌判讀一律用這支,顯示用才走 `_cc_pane_title`。取不到回 ""(不是
+    None):空字串餵進 cc_detect 等於「這個訊號源沒話說」,其他規則照常跑。
+    """
+    now = time.monotonic()
+    hit = _CC_TITLE_CACHE.get(name)
+    if hit and now - hit[0] < _PANE_CACHE_TTL:
+        return hit[1]
+    try:
+        rc, out, _ = await _tmux_run("display-message", "-t", name, "-p", "#{pane_title}")
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_tmux_pane_title_cached", _exc, expected=True)
+        return ""            # 失敗不進快取 —— 下一圈還能再試
+    title = (out or "").strip() if rc == 0 else ""
+    _CC_TITLE_CACHE[name] = (now, title)
+    return title
+
+
+async def _cc_pane_title_fresh(name: str) -> str:
+    """原始 pane_title,**不吃快取**。用在「舊值會騙人」的地方(例如驗證停止鍵
+    有沒有真的打中:5 秒前的 spinner 前綴會讓一個已經停掉的回合看起來還在跑)。"""
+    _CC_TITLE_CACHE.pop(name, None)
+    return await _tmux_pane_title_cached(name)
+
 
 async def _cc_pane_title(name: str):
     """這條 CC session 的 Claude 標題(終端 pane_title,剝掉前置狀態字元)。桌面
     App 的 rename 改的就是這個。給 app 當副標題;取不到/空 → None。絕不 raise。"""
-    try:
-        rc, out, _ = await _tmux_run("display-message", "-t", name, "-p", "#{pane_title}")
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_pane_title", _exc, expected=True)
-        return None
-    if rc != 0:
-        return None
-    t = _CC_TITLE_STRIP_RE.sub("", (out or "").strip()).strip()
+    raw = await _tmux_pane_title_cached(name)
+    t = _CC_TITLE_STRIP_RE.sub("", raw).strip()
     return t or None
 
 
@@ -19577,11 +19635,59 @@ def _cc_spawn_flags(name: str, model_done: bool) -> list[str]:
     return argv
 
 
+_CC_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+
+
+def _cc_cli_version() -> tuple | None:
+    """這台 `claude` 的版本 tuple(例:(2, 1, 337));解不出來回 None。
+    一個行程只解一次 —— CLI 不會在行程生命週期內換版。
+
+    官方安裝器把 `claude` 做成指向 `~/.local/share/claude/versions/<version>`
+    的 symlink,版本就在路徑裡 —— 一次 realpath 就夠。
+
+    **刻意不 fork `claude --version` 當退路**,兩個理由:
+      ‧ `_cc_native_hooks` 是同步函式、跑在 event loop 上,實測一次 fork 要
+        0.25 秒(fix/debt-eventloop-remnants 那條線正在清這類阻塞);
+      ‧ 裸 `subprocess.*` 是本 repo 棘輪(scripts/ratchet)擋死的新債。
+    解不出來的安裝佈局(例如 npm global)就回 None,呼叫端保守走舊的兩個
+    hook —— 少一道終止訊號,但第一刀與第二刀都不依賴它,行為等於修前。
+    """
+    if _CC_CLI_VERSION_CACHE:
+        return _CC_CLI_VERSION_CACHE[0]
+    parsed = None
+    try:
+        m = _CC_VERSION_RE.match(os.path.basename(os.path.realpath(CLAUDE_BIN)))
+        parsed = tuple(int(g) for g in m.groups()) if m else None
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc_cli_version", _exc, expected=True)
+        parsed = None
+    _CC_CLI_VERSION_CACHE.append(parsed)
+    return parsed
+
+
+def _cc_hook_events_to_install() -> tuple:
+    """要寫進使用者 settings.json 的 hook 事件名。
+
+    `StopFailure` / `Interrupt` 只在確認 CLI 認得時才裝 —— 理由見
+    `_CC_EXTRA_HOOK_MIN_VERSION` 的註解(不認得的事件名會讓整個 hooks 物件
+    的 schema 檢查掛掉,連本來好的那兩個一起賠進去)。版本問不到就保守走舊的。
+    """
+    ver = _cc_cli_version()
+    if ver and ver >= _CC_EXTRA_HOOK_MIN_VERSION:
+        return _CC_TRACKED_HOOK_EVENTS
+    return ("UserPromptSubmit", "Stop")
+
+
 def _cc_native_hooks(workdir: str) -> None:
-    """把 UserPromptSubmit / Stop 兩個 hook 併進 `<workdir>/.claude/settings.json`。
+    """把回合追蹤用的 hook 併進 `<workdir>/.claude/settings.json`。
 
     這不是選配:app 的回合追蹤、審核流程都靠 `/ccsessions/_hook` 收事件。
     少了它 session 開得起來,但「現在跑到哪」會永遠停住 —— 又一種安靜的壞。
+
+    裝哪些事件見 `_cc_hook_events_to_install`:起手 UserPromptSubmit + Stop,
+    CLI 夠新再補 StopFailure(API 錯誤結束的那一輪**取代** Stop 發)與
+    Interrupt —— 只裝 Stop 會對這兩類結束瞎掉,那正是 2026-12-06 機主回報
+    「回覆中卡十分鐘」的 hook 側根因。
 
     合併而不是覆寫:那個檔案是**使用者的**,裡面可能有他自己的 hook 與設定。
     壞 JSON 一律不動(寧可沒有 hook,也不要把人家的設定檔寫壞)。
@@ -19610,7 +19716,7 @@ def _cc_native_hooks(workdir: str) -> None:
         return
     entry = {"hooks": [{"type": "command", "command": cmd}]}
     changed = False
-    for event in ("UserPromptSubmit", "Stop"):
+    for event in _cc_hook_events_to_install():
         lst = hooks.setdefault(event, [])
         if not isinstance(lst, list):
             _log_event("cc_hooks_skipped", path=path, why=f"{event}_not_list")
@@ -19999,6 +20105,10 @@ async def _pocket_tmux_replace(name: str, cwd: str, argv: list[str]) -> None:
     await _tmux_run("set-option", "-t", name, "remain-on-exit", "on")
     await _tmux_run("set-option", "-t", name, "destroy-unattached", "off")
     _PANE_CACHE.pop(name, None)
+    # 標題快取也要一起丟:這裡是**同名換了一條新 session**,留著的舊標題(例如
+    # 前一條還停在 spinner 前綴)會被 `_cc_busy_verdict` 當成新 session 的忙碌
+    # 訊號 —— 快取只能存在同一條 session 的生命週期內。
+    _CC_TITLE_CACHE.pop(name, None)
 
 
 async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
@@ -21355,6 +21465,195 @@ def _cc_pane_blocked(pane: str, title: str | None = None) -> bool:
     return cc_detect.classify(pane, title)["state"] == "blocked"
 
 
+# ── 第二刀:hook 漏發終止事件時的 pane 兜底(2026-12-06 機主實機 build 257)──
+# `_cc_status_core` 原本只要 hook state 還在 `_CC_HOOK_TTL`(600s)內就**完全
+# 不看 pane**。Claude Code 的 Stop hook 會漏發 —— 同一份 bridge.out.log 當天
+# 470 次 UserPromptSubmit 只對上 413 次 Stop,漏發是常態不是意外 —— 漏掉那輪
+# app 的「回覆中」就一路亮到 TTL 到期才翻面(實測 604 秒)。
+#
+# 解法刻意**不是**把 TTL 調小:那只是把假忙碌縮短,沒解決「hook 遮蔽事實」這個
+# 結構問題(而且 TTL 另有用途,長回合要靠它撐住「它還活著」的訊號)。
+# 改成:**hook 說 busy、但 pane 連續 K 秒掃不到 spinner → 信 pane**。
+#
+# K 怎麼定:
+#   ‧ 下限綁 `_PANE_CACHE_TTL`(pane 擷取有 5 秒快取)的兩倍 —— 不然「連續 K
+#     秒」可能從頭到尾都在看**同一張**快取 pane,一次擷取抖動就足以翻面。
+#     2×TTL 保證這段時間內至少換過一張新 pane。
+#   ‧ 工具長時間執行期間 spinner 仍在(cc_detect 判 working),所以跑半小時的
+#     Bash 不會被誤判;真正會停在 idle 的只有「回合已經結束」。
+#   ‧ 上限只要遠小於 600 秒就達到目的 —— 10 秒 vs 604 秒是兩個量級。
+_CC_PANE_IDLE_GRACE = max(8.0, _PANE_CACHE_TTL * 2)
+
+# 「連續 K 秒」在稀疏輪詢下**不等於**看了很多張畫面:沒有訂閱者時 follower 走
+# 低頻巡(見 `_cc_card_follower` 的 bg_watch 節奏),兩次取樣可能相隔十幾秒 ——
+# 於是「連續 10 秒閒置」實際只有兩個樣本,而 TUI 重繪中途、tmux 回半截畫面都是
+# 單張就夠騙人的東西。所以秒數之外再加一條硬條件:這段連續閒置必須是**N 張
+# 不同的 pane 擷取**都說閒置。N=2 是下限(一張都能翻面才是真的危險),搭配
+# 秒數門檻等於「至少兩次獨立取樣、且橫跨 ≥K 秒」。
+_CC_BUSY_MIN_IDLE_SAMPLES = 2
+
+_CC_PANE_IDLE_SINCE: dict[str, float] = {}      # name -> 連續閒置的起算 epoch
+_CC_PANE_IDLE_SAMPLES: dict[str, tuple] = {}    # name -> (張數, 最後計入的擷取戳)
+_CC_BUSY_FIXUP_LOGGED: dict[str, tuple] = {}    # name -> 已記過的 (事件, hook 戳)
+
+# 由 bridge **自己推論**出來的 busy=False(不是 CLI 發的 Stop hook)。
+# 推論不是事實,所以凡是來源落在這裡的 idle 都要留逃生門:
+#   ‧ `_cc_busy_verdict`:pane 還在轉就以 pane 為準(反向逃生門);
+#   ‧ `_cc_interrupt_core`:**不准**靠它走 already_idle 捷徑(否則停止鈕謊報);
+#   ‧ `busy_since` 不准在這種翻面時被清掉(撤銷後要還得回來)。
+_CC_SOFT_IDLE_SOURCES = ("api_error",)
+
+
+def _cc_pane_clearly_idle(pane: str, title: str | None = None) -> bool:
+    """這張畫面**明確**閒置嗎? —— 注意「明確閒置」≠「不忙」,差別是兩種會騙人
+    的畫面,兩個呼叫端(兜底計時、停止鍵捷徑)都必須一樣保守:
+      ‧ `blocked`(卡權限/確認框)不算閒置 —— 那種回合還活著、還在等人;
+      ‧ 空畫面不算閒置 —— tmux 逾時 / capture 失敗都回 ""(見 `_tmux_run` 的
+        rc=124 路徑),而 cc_detect 把空字串判成 idle。
+    """
+    return (bool(str(pane or "").strip())
+            and cc_detect.classify(pane, title)["state"] == "idle")
+
+
+def _cc_pane_captured_at(name: str) -> float:
+    """這張快取 pane 是什麼時候擷取的(monotonic);沒有快取紀錄回 0.0。
+    用來分辨「兩次判讀看的是不同畫面」還是「同一張快取被看了兩次」。"""
+    hit = _PANE_CACHE.get(name)
+    try:
+        return float(hit[0]) if hit else 0.0
+    except (TypeError, ValueError, IndexError):
+        return 0.0
+
+
+def _cc_pane_idle_streak(name: str, pane: str, hook_state: dict | None,
+                         title: str | None = None, now: float | None = None,
+                         captured_at: float = 0.0, commit: bool = True) -> tuple:
+    """pane 連續「明確閒置」的 (秒數, 獨立取樣張數)。pane 一忙就整段歸零。
+
+    三個刻意的保守條款(每一條都是為了「寧可晚翻面,也不要誤翻」):
+      ‧ 「明確閒置」的定義見 `_cc_pane_clearly_idle` —— blocked 與空畫面都不算
+        (前者回合還活著、翻掉會把一個 turn 拆成兩段,而「它在等人」另有
+        `st["blocked"]` 在報;後者 tmux 打個嗝就能把真忙碌的回合翻成閒置)。
+      ‧ 計時起點不得早於 hook 說「開始忙」的那一刻。UserPromptSubmit 回來後
+        spinner 要 ~0.5-2.5s 才畫出來(見 `_cc_hook_deferred_disambiguate`),
+        沒這個下限的話,上一輪殘留的閒置計時會讓新回合一開跑就被翻掉。
+      ‧ 張數只在**擷取戳變了**才加一 —— 同一張快取 pane 被看兩次只算一個樣本
+        (呼叫端兩條路徑共用這份狀態,不然首頁列表與 status 互相幫對方湊數)。
+        擷取戳問不到(0.0,例如測試替身繞過 `_PANE_CACHE`)時退回「一次呼叫算
+        一個樣本」—— 秒數門檻仍在,不會因此變寬。
+
+    `commit=False` = 「不推進計時、只看一眼」,給「這次值不值得花一次 tmux 去抓
+    OSC 標題」那個決定用(見 `_cc_busy_verdict`)。同一份算式兩種用法,不另寫
+    一份偷看邏輯 —— 兩份一定會漂移。
+    """
+    now = time.time() if now is None else now
+    if not _cc_pane_clearly_idle(pane, title):
+        if commit:
+            _CC_PANE_IDLE_SINCE.pop(name, None)
+            _CC_PANE_IDLE_SAMPLES.pop(name, None)
+        return 0.0, 0
+    since = (_CC_PANE_IDLE_SINCE.setdefault(name, now) if commit
+             else _CC_PANE_IDLE_SINCE.get(name, now))
+    seen, last_at = _CC_PANE_IDLE_SAMPLES.get(name, (0, -1.0))
+    cap = float(captured_at or 0.0)
+    if cap <= 0.0 or cap != last_at:
+        seen += 1
+        if commit:
+            _CC_PANE_IDLE_SAMPLES[name] = (seen, cap)
+    floor = 0.0
+    if hook_state:
+        try:
+            floor = float(hook_state.get("updated_at") or 0.0)
+        except (TypeError, ValueError):
+            floor = 0.0
+    return max(0.0, now - max(since, floor)), seen
+
+
+def _cc_log_busy_fixup(name: str, event: str, hook_state: dict, **fields) -> None:
+    """同一個「被兜底修掉的 hook 狀態」只記一次 log。
+
+    卡片開著時 status 每 1.2~2.5 秒打一次,而被翻掉的 hook state 會一直留著
+    (兜底刻意不回寫),不節流就是每秒一行把 log 洗掉。"""
+    key = (event, str(hook_state.get("updated_at") or ""))
+    if _CC_BUSY_FIXUP_LOGGED.get(name) == key:
+        return
+    _CC_BUSY_FIXUP_LOGGED[name] = key
+    _log_event(event, session=name,
+               hook_source=str(hook_state.get("source") or ""), **fields)
+
+
+async def _cc_busy_verdict(name: str, pane: str, hook_state: dict | None,
+                           title: str | None = None,
+                           captured_at: float = 0.0,
+                           get_title=None) -> dict:
+    """**「hook 遮蔽 vs pane 兜底」的唯一判斷點。**
+
+    2026-12-06 的驗收抓到:這段邏輯原本在 `_cc_status_core` 與 `_cc_row_build`
+    各有一份一模一樣的拷貝,第一輪只修了 status —— app 首頁列表那行的 running
+    動畫因此照樣假忙碌到 TTL 到期。複製貼上第二份的代價就是「下次又只修一邊」,
+    所以兩條路一律走這支;要驗的話驗這支(見 tests/test_cc_busy_truth.py 的
+    `SharedVerdictTest`:同一份假 busy 的 hook state,兩條路徑必須同結論)。
+
+    OSC 標題(cc_detect 最高優先、最穩的忙碌訊號)**只在它能改變結論的那一刻才
+    抓**:`get_title` 是個 lazy 取得器,只有在我們正要拿推論蓋掉對方時才被
+    await —— 翻面的門檻都滿足了(秒數 + 張數)、或推論說 idle 而 pane 看起來
+    不忙。理由是成本:它要一次 tmux display-message,而 `_cc_status_core` 是
+    熱路徑(卡片 follower 每秒一圈、模式切換迴圈最多連按 6 次、審批決策也會打),
+    平常那些「hook 說 busy、pane 也在轉」的輪詢根本用不到它。沒有 hook state 時
+    維持 pane-only(= 修前行為,沒有推論要防);兩條路徑共用同一條規則,所以
+    結論一致。
+
+    回 dict:
+      busy       對外該報的忙碌狀態
+      reason     hook / pane / pane_override / soft_idle_revoked
+      soft_idle  這個 busy=False 是**推論**出來的(呼叫端不准拿它當事實,
+                 尤其不准因此清掉 `busy_since` —— 推論可能下一圈就被撤銷)
+      idle_s / idle_samples  連續閒置的秒數與獨立取樣張數(log/測試用)
+    """
+    if title is None and get_title is not None and hook_state:
+        # 兩個「意見相左」的方向,各給標題一次說話的機會,而且都挑在最後一刻:
+        #   ‧ 翻面的門檻(秒數 + 張數)都滿足了 → 抓一次標題當最後一道否決權
+        #     (標題還在轉就代表回合其實活著,`_cc_pane_idle_streak` 下面那次
+        #     正式計算會因此歸零,這一圈維持 busy);
+        #   ‧ 推論說 idle、pane 看起來不忙 → 標題還在轉就翻案。
+        if bool(hook_state.get("busy")):
+            peek_s, peek_n = _cc_pane_idle_streak(
+                name, pane, hook_state, captured_at=captured_at, commit=False)
+            want = (peek_s >= _CC_PANE_IDLE_GRACE
+                    and peek_n >= _CC_BUSY_MIN_IDLE_SAMPLES)
+        else:
+            want = (hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
+                    and not _cc_pane_busy(pane))
+        if want:
+            title = await get_title()
+    idle_s, samples = _cc_pane_idle_streak(
+        name, pane, hook_state, title=title, captured_at=captured_at)
+    if not hook_state:
+        return {"busy": _cc_pane_busy(pane, title), "reason": "pane",
+                "soft_idle": False, "idle_s": idle_s, "idle_samples": samples}
+    busy = bool(hook_state.get("busy"))
+    soft_source = hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
+    reason = "hook"
+    if busy and idle_s >= _CC_PANE_IDLE_GRACE and samples >= _CC_BUSY_MIN_IDLE_SAMPLES:
+        # 第二刀:hook 說 busy,但 pane 已經連續 _CC_PANE_IDLE_GRACE 秒、至少
+        # _CC_BUSY_MIN_IDLE_SAMPLES 張畫面明確閒置 → hook 漏發終止事件,信 pane。
+        # 刻意**不**回寫 _CC_HOOK_STATE:這是推論不是事實,寫進去會讓下一輪真的
+        # 忙起來時被自己的推論遮住(方向相反的同一個病)。不回寫也代表下一圈
+        # pane 一轉起來 busy 就自動回 True,不需要任何解除機制。
+        busy, reason = False, "pane_override"
+        _cc_log_busy_fixup(name, "cc_hook_busy_overridden", hook_state,
+                           pane_idle_s=round(idle_s, 1), samples=samples)
+    elif not busy and soft_source and _cc_pane_busy(pane, title):
+        # 反向逃生門:這個 busy=False 是 bridge 從 transcript 推論出來的
+        # (api_error),不是 CLI 發的 Stop。pane 還在轉就以 pane 為準 —— 否則
+        # 萬一 CC 自己重試成功、回合其實還活著,我們的推論會把它遮到 TTL 到期。
+        busy, reason = True, "soft_idle_revoked"
+        _cc_log_busy_fixup(name, "cc_soft_idle_revoked", hook_state)
+    return {"busy": busy, "reason": reason,
+            "soft_idle": (not busy) and (reason == "pane_override" or soft_source),
+            "idle_s": idle_s, "idle_samples": samples}
+
+
 # CC interrupt + busy status (parity with Codex's stop/active). The app uses
 # these to offer a stop button and to detect a running turn reliably instead of
 # guessing from stream silence (which mis-fires on long, quiet commands).
@@ -21387,6 +21686,9 @@ async def _cc_interrupt_core(name: str) -> dict:
          tmux 操作 —— 這同時涵蓋「使用者快速連按兩次停止鍵」:第一次已經真的
          中斷成功並同步了 busy=False(見前次 P0 修復),第二次點擊此時應該
          被判定為無事可做,而不是再送一個 Escape 去賭運氣。
+         **2026-12-06 補:這條捷徑只信 CLI 說的 busy=False**,bridge 自己推論
+         出來的(`_CC_SOFT_IDLE_SOURCES`)要先看一張現在的 pane —— 理由見下面
+         的行內註解(謊報「已停止」比假忙碌嚴重)。
       2) 重試迴圈中,每次送出 Escape 之前、以及送出後等待驗證之前,都比對
          _CC_TURN_GEN 的世代編號是否還等於呼叫開始時記下的 gen0。世代編號由
          UserPromptSubmit hook 遞增,代表「一個新 turn 開始了」。只要世代變了
@@ -21399,10 +21701,35 @@ async def _cc_interrupt_core(name: str) -> dict:
     fresh = _cc_fresh_hook_state(name)
     if fresh is not None and fresh.get("busy") is False:
         # hook 有新鮮資料且明確說「不忙碌」→ 沒有活躍 turn 可中斷,不送 Escape。
-        _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
-                   reason="already_idle_per_hook")
-        return {"ok": True, "interrupted": True, "attempts": 0,
-                "reason": "already_idle"}
+        #
+        # 但「不忙碌」有兩種成色,2026-12-06 驗收抓到的 blocker 就在這裡:
+        # `_cc_api_error_stop` 會把 bridge **自己推論**出來的
+        # `{busy: False, source: "api_error"}` 寫進 `_CC_HOOK_STATE`,而這條捷徑
+        # 原本照單全收 → 回合其實還活著時使用者按停止,我們回報
+        # `{interrupted: true}` 卻連一個 Escape 都沒送 =「使用者以為停了,其實
+        # 還在跑」。那是比假忙碌更嚴重的靜默失敗(假忙碌只是顯示錯,這個是
+        # 控制權失效)。頻率低不是理由:停止鈕是遠端遙控最後的安全閥。
+        #
+        # 所以推論來源(`_CC_SOFT_IDLE_SOURCES`)不足以放掉停止鍵 —— 回去看
+        # 一張**現在**的 pane(+ 原始 OSC 標題,兩者都不吃快取:5 秒前的畫面在
+        # 這裡會騙人)。門檻用 `_cc_pane_clearly_idle` 而不是「不忙」:卡在權限
+        # 框(blocked)的回合還活著、還在等人,空畫面則代表 capture 失敗 ——
+        # 這兩種都不足以放掉停止鍵,落下去照送 Escape(打不中有重試迴圈與
+        # `_CC_TURN_GEN` 世代比對擋著,比謊報成功安全得多)。
+        if fresh.get("source") not in _CC_SOFT_IDLE_SOURCES:
+            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
+                       reason="already_idle_per_hook")
+            return {"ok": True, "interrupted": True, "attempts": 0,
+                    "reason": "already_idle"}
+        pane_now = await _cc_capture_pane_fresh(name)
+        if _cc_pane_clearly_idle(pane_now, await _cc_pane_title_fresh(name)):
+            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
+                       reason="already_idle_soft_confirmed",
+                       hook_source=str(fresh.get("source") or ""))
+            return {"ok": True, "interrupted": True, "attempts": 0,
+                    "reason": "already_idle"}
+        _log_event("cc_interrupt_soft_idle_distrusted", session=name,
+                   hook_source=str(fresh.get("source") or ""))
     gen0 = _CC_TURN_GEN.get(name, 0)
     attempts = 0
     interrupted = False
@@ -21747,7 +22074,7 @@ async def _cc_disambiguate_hook_name(body: dict, names: list[str],
         if len(matched) > 1:
             return None, "sid_history_ambiguous"
     event = body.get("hook_event_name")
-    if event == "Stop":
+    if event in _CC_TERMINAL_HOOK_EVENTS:
         active = [n for n in names if (_cc_fresh_hook_state(n) or {}).get("busy")]
         active = _cc_unique_names(active)
         if len(active) == 1:
@@ -21778,7 +22105,10 @@ def _cc_hook_commit(name: str, event: str, body: dict, hook_sid: str,
             pass
     state = {"busy": event == "UserPromptSubmit", "updated_at": time.time(),
              "source": "hook"}
-    if event == "Stop":
+    if event in _CC_TERMINAL_HOOK_EVENTS:
+        # Stop / StopFailure / Interrupt 在這裡語意相同 = 這輪結束了。
+        # StopFailure 的 payload 也帶 last_assistant_message(就是串流被切斷前
+        # 已經產出的那段),Interrupt 不帶 → 存 None,與原本行為一致。
         state["last_assistant_message"] = body.get("last_assistant_message")
         _CC_TURN_STARTED_AT.pop(name, None)
     if event == "UserPromptSubmit":
@@ -22025,7 +22355,7 @@ async def cc_session_hook(request: Request):
         _log_hook_dropped("body_not_dict", None, {})
         return {"ok": True, "ignored": True}
     event = body.get("hook_event_name")
-    if event not in ("UserPromptSubmit", "Stop"):
+    if event not in _CC_TRACKED_HOOK_EVENTS:
         _log_hook_dropped("event_not_tracked", event, body)
         return {"ok": True, "ignored": True}
     # 同 workdir 撞名時只在能唯一消歧時才把 hook 記到某個 name;拒絕
@@ -22177,10 +22507,14 @@ async def _cc_status_core(name: str) -> dict:
         return {"busy": False, "running": False, "mode": None, "prompt": None}
     pane = await _tmux_capture_cached(name)
     hook_state = _cc_fresh_hook_state(name)
-    if hook_state:
-        busy = bool(hook_state.get("busy"))
-    else:
-        busy = _cc_pane_busy(pane)
+    # OSC 標題的 spinner 是 cc_detect 最高優先、也最穩的忙碌訊號(優先序 1100),
+    # 兜底判斷直接受益 —— 但它要一次 tmux round-trip,所以傳 lazy 取得器:只有
+    # hook 與 pane 意見相左的那一刻才真的去抓(見 `_cc_busy_verdict`),抓到的
+    # 也有 `_CC_TITLE_CACHE`(與 pane 同 TTL)墊著。
+    verdict = await _cc_busy_verdict(
+        name, pane, hook_state, captured_at=_cc_pane_captured_at(name),
+        get_title=lambda: _tmux_pane_title_cached(name))
+    busy = verdict["busy"]
     low = pane.lower()
     # S3 (wave 2): this box's Claude Code cycles FOUR states on shift+tab —
     # normal → accept edits → plan → auto mode → normal. "accept edits" and
@@ -22239,8 +22573,15 @@ async def _cc_status_core(name: str) -> dict:
         started = _CC_TURN_STARTED_AT.get(name)
         if started:
             st["busy_since"] = started
-    else:
+    elif not verdict["soft_idle"]:
         # 防 Stop hook 漏掉:看到不忙就把起算點清掉,殘留最多活到下一次輪詢。
+        # 但**推論**出來的 idle 不算看到不忙(`soft_idle`)—— pop 掉就再也回不來,
+        # 下一圈 pane 一轉回來(兜底自動撤銷、或反向逃生門撤銷 api_error 推論)
+        # busy 變回 True 卻沒有 busy_since,app 的 WorkingBar 就退化成只有一顆
+        # 脈動點:使用者又分不出「在跑」與「死了」。推論期間留著它完全無害 ——
+        # `busy_since` 只在 busy 為真時才外送,而真正的回合結束有 hook
+        # (`_cc_hook_commit` 的終止事件)與「hook state 過期後走 pane」兩條路
+        # 都會把它清掉。
         _CC_TURN_STARTED_AT.pop(name, None)
     # `blocked`:**它在等人,但我解不出選項**。
     # 2026-08-18 的「session 叫不起來」事故就是這個狀態:pane 停在一個 Pocket
@@ -25547,6 +25888,21 @@ def _cc_digest_lines(store, lines, jsonl_path: str, start_lineno: int) -> int:
         except Exception as _exc:  # noqa: BLE001
             _log_exc("_cc_digest_lines", _exc, expected=True)
             continue
+        if d.get("isApiErrorMessage") or d.get("apiError"):
+            # 第一刀(2026-12-06,機主實機回報 build 257「回覆中」卡 10 分鐘):
+            # 上游 API 串流中斷/額度用盡結束的那一輪,Claude Code **不發 Stop
+            # hook**,但它寫進 transcript 的那一行自帶終止旗標 ——
+            # `isApiErrorMessage` / `apiError`(connection_failed、
+            # usage_limit_reached…)/ `streamCutCause` / `truncatedAfterOutput`。
+            # 在這裡認下來,`_cc_api_error_stop` 下一圈就能把假忙碌翻掉,不必
+            # 等 `_CC_HOOK_TTL` 的 600 秒。
+            # 時間戳取**那一行自己的** timestamp(不是「我現在看到它」):冷啟
+            # seed 會掃到 transcript 尾端的歷史錯誤,拿 now 當起算點會讓一個
+            # 真的在跑的回合被歷史錯誤翻掉。
+            store.api_error_at = (_roster_ts_epoch(d.get("timestamp"))
+                                  or time.time())
+            store.api_error_kind = str(
+                d.get("apiError") or d.get("error") or "api_error")[:64]
         media_payloads.append(d)
         uid = _cc_card_uid(d, jsonl_path, start_lineno + off)
         cards = carddigest.cc_event_to_cards(
@@ -25580,6 +25936,45 @@ def _cc_digest_lines(store, lines, jsonl_path: str, start_lineno: int) -> int:
         #    `_cc_digest_lines` 同時服務 seed 與 live tail,兩條一次到位。
         _schedule_media_attach(store, sid)
     return n
+
+
+def _cc_api_error_stop(name: str, store) -> bool:
+    """transcript 的 api-error 行 → 把 hook state 打平成 busy=False。
+
+    app 的「回覆中」完全由 bridge 的 `session.status.busy` 驅動,而 bridge 對
+    CC 的 busy 真相來源是 Claude Code 的 hook。上游串流中斷那輪**沒有 Stop
+    hook**,`_cc_status_core` 只要 hook state 還新鮮就不看 pane,於是假忙碌一路
+    亮到 `_CC_HOOK_TTL`(600s)到期 —— 2026-12-06 bridge.out.log 實測
+    06:26:39Z UserPromptSubmit → 06:36:43Z 才 turnend_push,相距 604 秒。
+    寫法比照 `_cc_interrupt_core` 成功時的同步(見那邊 2026-07-10 的 P0 註解),
+    source 標 `api_error` 以便與真 hook 區分。
+
+    回 True 代表這一圈真的翻了面;follower 緊接著的 `_cc_status_core` 就會算出
+    busy=False,推出 `turn.end` + `status{busy:false}`,app 端一行都不用改。
+    """
+    at = float(getattr(store, "api_error_at", 0.0) or 0.0)
+    if not at or at <= float(getattr(store, "api_error_handled_at", 0.0) or 0.0):
+        return False
+    store.api_error_handled_at = at          # 同一行只處理一次
+    fresh = _cc_fresh_hook_state(name)
+    if not (fresh and fresh.get("busy")):
+        return False                          # 本來就不忙 → 沒事可做
+    started = float(_CC_TURN_STARTED_AT.get(name) or 0.0)
+    if started and at < started:
+        # 這行錯誤屬於**更早的回合**(冷啟 seed 掃到 transcript 歷史尾端),
+        # 不能拿它翻掉現在這一輪。
+        return False
+    _CC_HOOK_STATE[name] = {"busy": False, "updated_at": time.time(),
+                            "source": "api_error"}
+    # **刻意不清 `_CC_TURN_STARTED_AT`**:這是推論,`_cc_busy_verdict` 的反向
+    # 逃生門隨時可能把它撤銷(pane 還在轉 → busy 回 True)。清掉就再也回不來,
+    # 撤銷後 app 的 WorkingBar 沒有 busy_since 可用,退化成一顆分不出死活的
+    # 脈動點。留著無害:`busy_since` 只在 busy 為真時外送,而真正的回合結束有
+    # hook 終止事件與「hook state 過期後走 pane」兩條路都會清掉它。
+    _log_event("cc_api_error_turn_end", session=name,
+               kind=str(getattr(store, "api_error_kind", "") or ""),
+               hook_source=str(fresh.get("source") or ""))
+    return True
 
 
 async def _cc_card_seed(store, name: str, workdir: str):
@@ -25671,6 +26066,9 @@ async def _cc_card_follower(name: str, workdir: str):
                     bg_watch = True
             elif subs_now <= 0:
                 store._turnend_tick = 0
+            # 第一刀:剛 tail 進來的行若帶 api-error 終止旗標,先把 hook state
+            # 打平,下面這次 _cc_status_core 才會算出 busy=False(≤1 圈 ≈ 1 秒)。
+            _cc_api_error_stop(name, store)
             if subs_now > 0 or bg_watch:
                 st = await _cc_status_core(name)
                 busy = bool(st.get("busy"))
