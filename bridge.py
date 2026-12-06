@@ -5598,7 +5598,8 @@ async def _apns_send_live_activity(session_id: str, busy: bool,
     if _live_activity_update_throttled(session_id, busy):
         return {"sent": False, "reason": "throttled"}
     state = "running" if busy else (terminal_state or "completed")
-    seq = live_update_event.next_seq(session_id, _event_latest_seq(session_id))
+    seq = live_update_event.next_seq(session_id, (await asyncio.to_thread(
+        _event_latest_seq, session_id)))
     shared_event = live_update_event.make_event(
         session_id, seq, state, phase=phase_label or ended_label)
     content_state = live_update_event.apns_content_state(
@@ -5705,7 +5706,8 @@ async def _apns_send_activity_update(rec: dict, busy: bool,
                 return {"sent": False, "reason": "throttled"}
     state = "running" if busy else (terminal_state or "completed")
     try:
-        seq = live_update_event.next_seq(sid, _event_latest_seq(sid))
+        seq = live_update_event.next_seq(sid, (await asyncio.to_thread(
+            _event_latest_seq, sid)))
         shared_event = live_update_event.make_event(
             sid, seq, state, phase=phase_label or ended_label)
         content_state = live_update_event.apns_content_state(
@@ -5866,10 +5868,11 @@ async def push_notify(title: str, body: str, data: dict | None = None,
     if problem:
         # 不進逐台迴圈:每台都會因同一個原因失敗,只會多寫 N 行難懂的 httpx 錯誤。
         _log_event("push_dependency_missing", title=title[:48], problem=problem[:200])
-        return {"sent": 0, "total": len(_devices()), "skipped": 0,
+        n_dev = len(await asyncio.to_thread(_devices))
+        return {"sent": 0, "total": n_dev, "skipped": 0,
                 "failures": [{"code": "dependency", "detail": problem[:160], "token": "-"}],
                 "dependency_missing": True}
-    toks = _devices()
+    toks = await asyncio.to_thread(_devices)
     prefs = _push_prefs_load()
     sent = 0
     skipped = 0
@@ -5893,7 +5896,7 @@ async def push_notify(title: str, body: str, data: dict | None = None,
             elif (code == 410 or "BadDeviceToken" in text or "Unregistered" in text
                   or "DeviceTokenNotForTopic" in text):
                 # DeviceTokenNotForTopic = 舊 SUN(.ios)遺留 token,對 .kernel 永遠不合 → 清掉。
-                _device_remove(tok)
+                await asyncio.to_thread(_device_remove, tok)
                 failures.append({"code": code, "detail": "wrong-app/unregistered→pruned",
                                  "token": tok[:8]})
             else:
@@ -11619,11 +11622,12 @@ async def line_helper_token(request: Request):
     # HOME_ROOT 是 main 人格的家(機主實測:指過去就會用袁方的人設回話)。
     # 第一次建家時種最小 SOUL(繁中精簡助理 + handoff 契約)與 bin/handoff。
     if "pocket" not in PERSONAS:
-        row = _persona_row_get("pocket")
+        row = await asyncio.to_thread(_persona_row_get, "pocket")
         if row is None or row[4]:          # 不存在,或先前被刪 → 復活
             pocket_home = os.path.join(HOME_ROOT, "profiles", "pocket")
             _line_seed_pocket_home(pocket_home)
-            _persona_row_upsert("pocket", "Pocket 小幫手", pocket_home, 1, 0)
+            await asyncio.to_thread(_persona_row_upsert, "pocket",
+                                    "Pocket 小幫手", pocket_home, 1, 0)
             _personas_reload()
             _log_event("persona_created", id="pocket", home=pocket_home,
                        provisioned=False, via="line_bind_default")
@@ -11901,6 +11905,16 @@ async def pair_revoke(request: Request):
         body = {}
     dev_id = (body.get("id") or "").strip()
     removed = 0
+    # ⚠️ 這一處**刻意不下放 to_thread**(技術債 4-1 的例外,2026-12-06)。
+    # `_PAIR_LOCK` 是 `threading.Lock`,不是 `asyncio.Lock`:在持有它的
+    # 期間 `await` 等於把一顆同步鎖留在事件圈手上讓出控制權 —— 另一個
+    # coroutine(例如同時進來的 /pair/issue)一旦跑到 `with _PAIR_LOCK`
+    # 就會「同步地」阻塞整個事件圈,等的又是只有自己讓回去才放的鎖,
+    # 直接死鎖,比它要修的 30 秒卡頓嚴重得多。
+    # 這裡被包在鎖內的只有單列 UPDATE(`_account_device_revoke`),而且
+    # 迴圈長度是「同一短 id 的 token 數」= 實際上 1 筆,風險可接受。
+    # 真要還這條債得先把 `_PAIR_LOCK` 換成 asyncio 鎖(它同時被同步與
+    # async 兩邊用),那是獨立一條債,不在機械遷移的範圍。
     with _PAIR_LOCK:
         for t in [t for t in _DEVICE_TOKENS if _short_hash(t) == dev_id]:
             dev = _DEVICE_TOKENS.pop(t, None)
@@ -12512,7 +12526,7 @@ async def _hosts_watch_loop() -> None:
                 _hosts_push_save(hosts)       # 第一次:只建立基準
                 _log_event("hosts_watch_seeded", hosts=len(hosts))
                 continue
-            if not _devices():
+            if not (await asyncio.to_thread(_devices)):
                 _hosts_push_save(hosts)       # 沒裝置可推,但基準要跟上
                 continue
             # **一定要帶 host_id。** 這條推播會扇出給**所有**註冊過的裝置
@@ -34245,7 +34259,9 @@ async def app_auth_apple(request: Request):
         ).strip()
     display_name = str(display_name or "").strip() or None
     email = str(body.get("email") or claims.get("email") or "").strip() or None
-    user = _account_upsert_user(apple_user_id, email=email, display_name=display_name)
+    user = await asyncio.to_thread(
+        _account_upsert_user, apple_user_id, email=email,
+        display_name=display_name)
     session_token, expires_at = _account_session_create(apple_user_id)
     _log_event("apple_auth_success",
                apple_user_hash=_short_hash(apple_user_id),
@@ -34968,7 +34984,9 @@ async def app_usage(request: Request):
 @app.get("/app/v1/account")
 async def app_account(request: Request, include_revoked: bool = False):
     user = _account_user_from_request(request)
-    devices = _account_devices_for_user(user["apple_user_id"], include_revoked=include_revoked)
+    devices = await asyncio.to_thread(
+        _account_devices_for_user, user["apple_user_id"],
+        include_revoked=include_revoked)
     return {
         "user": _account_public_user(user),
         "devices": [_account_public_device(d) for d in devices],
@@ -34979,10 +34997,12 @@ async def app_account(request: Request, include_revoked: bool = False):
 @app.post("/app/v1/devices/{device_id}/revoke")
 async def app_revoke_account_device(device_id: str, request: Request):
     user = _account_user_from_request(request)
-    device = _account_device_by_id(user["apple_user_id"], device_id)
+    device = await asyncio.to_thread(
+        _account_device_by_id, user["apple_user_id"], device_id)
     if not device:
         raise HTTPException(status_code=404, detail="unknown device")
-    revoked = _account_device_revoke(user["apple_user_id"], device_id)
+    revoked = await asyncio.to_thread(
+        _account_device_revoke, user["apple_user_id"], device_id)
     token = device.get("device_token")
     if revoked and token:
         with _PAIR_LOCK:
@@ -38073,14 +38093,14 @@ async def register_device(request: Request):
     token = (b.get("token") or "").strip()
     if not token:
         raise HTTPException(status_code=400, detail="missing token")
-    _device_add(token, b.get("platform") or "ios")
-    return {"ok": True, "devices": len(_devices())}
+    await asyncio.to_thread(_device_add, token, b.get("platform") or "ios")
+    return {"ok": True, "devices": len(await asyncio.to_thread(_devices))}
 
 
 @app.get("/app/v1/devices")
 async def list_devices(request: Request):
     _check_auth(request)
-    return {"count": len(_devices())}
+    return {"count": len(await asyncio.to_thread(_devices))}
 
 
 @app.post("/app/v1/push/register")
@@ -38105,11 +38125,12 @@ async def push_register(request: Request):
     personas = b.get("personas")
     if personas is not None and not isinstance(personas, list):
         raise HTTPException(status_code=400, detail="personas must be a list or null")
-    _device_add(token, b.get("platform") or "ios")
+    await asyncio.to_thread(_device_add, token, b.get("platform") or "ios")
     prefs = _push_pref_set(token,
                            preview=b.get("preview") is not False,
                            personas=personas)
-    return {"ok": True, "devices": len(_devices()), "prefs": prefs,
+    n_dev = len(await asyncio.to_thread(_devices))
+    return {"ok": True, "devices": n_dev, "prefs": prefs,
             "apns_configured": apns_configured()}
 
 
