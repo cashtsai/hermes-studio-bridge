@@ -1,0 +1,265 @@
+"""CC 的 busy 真相:hook 漏發終止事件時,bridge 不准繼續謊報「回覆中」。
+
+2026-12-06 機主實機回報(build 257):送出訊息後 app 的「回覆中」亮了十分鐘
+才翻面,而 Claude Code 那輪其實早就因為上游 API 串流中斷結束了。
+
+根因鏈(bridge.out.log 實證):
+  ‧ app 的「回覆中」**完全**由 bridge 的 `session.status.busy` 驅動;
+  ‧ bridge 對 CC 的 busy 真相來源是 Claude Code 的 hook;
+  ‧ 串流中斷那輪 CC **沒發 Stop hook**(同一份 log 當天 470 次
+    UserPromptSubmit 只對上 413 次 Stop —— 漏發是常態,不是意外);
+  ‧ `_cc_status_core` 只要 hook state 還「新鮮」就**完全不看 pane**,而新鮮期
+    `_CC_HOOK_TTL` 是 600 秒 —— 實測 06:26:39Z UserPromptSubmit →
+    06:36:43Z 才 turnend_push,相距 604 秒,正好是 TTL 到期後靠 pane 翻的。
+
+兩刀:
+  **第一刀(精準)** CC 寫進 transcript 的那一行自帶終止旗標
+  (`isApiErrorMessage` / `apiError` / `streamCutCause` /
+  `truncatedAfterOutput`),兩個 repo 原本 grep 命中 0 —— 完全沒人消費。
+  認下來 → follower 下一圈(≤1s)就送 `turn.end` + `status{busy:false}`。
+
+  **第二刀(通殺)** 不管 hook 為什麼漏:hook 說 busy、但 pane 連續
+  `_CC_PANE_IDLE_GRACE` 秒掃不到 spinner → 信 pane。
+  刻意**不**把 `_CC_HOOK_TTL` 調小了事 —— 那只是把假忙碌縮短,沒解決
+  「hook 遮蔽事實」這個結構問題。
+"""
+import _isolation  # noqa: F401
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+_TMP = tempfile.mkdtemp(prefix="cc-busy-truth-")
+os.environ.setdefault("POCKET_CANON_DB", os.path.join(_TMP, "canonical.db"))
+os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import bridge  # noqa: E402
+import carddigest  # noqa: E402
+
+NAME = "unit-cc-busy-truth"
+
+IDLE_PANE = """\
+────────────────────────────────────────
+ ❯
+   ? for shortcuts
+"""
+
+BUSY_PANE = """\
+ · Fermenting… (1m 51s · ↓ 6.5k tokens)
+   esc to interrupt
+"""
+
+
+def _api_error_line(ts: str, *, flagged: bool = True) -> str:
+    """CC 2.1.x 真的寫進 transcript 的那一行(欄位照抄實機樣本)。"""
+    return json.dumps({
+        "parentUuid": "02109f03-b322-4d51-a2ea-4df41c172662",
+        "isSidechain": False,
+        "type": "assistant",
+        "uuid": "8514d764-cd95-4d80-ab08-d08ab00c94a9",
+        "timestamp": ts,
+        "message": {"id": "c2ea9ac7", "model": "<synthetic>",
+                    "role": "assistant", "stop_reason": "stop_sequence",
+                    "content": [{"type": "text", "text": "API Error"}]},
+        "apiError": "connection_failed" if flagged else None,
+        "error": "server_error" if flagged else None,
+        "truncatedAfterOutput": True if flagged else None,
+        "isApiErrorMessage": bool(flagged),
+        "streamCutCause": "stale_connection" if flagged else None,
+        "sessionId": "b76fe7a2-3be4-4ef4-9a67-33fd52482632",
+        "cwd": "/tmp",
+    })
+
+
+def _iso(epoch: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace(
+        "+00:00", "Z")
+
+
+class _StoreHarness(unittest.TestCase):
+    """`_cc_digest_lines` 的媒體庫副作用與本刀無關,換成假貨免得排程進背景。"""
+
+    def setUp(self):
+        self._saved = {k: getattr(bridge, k) for k in
+                       ("_schedule_media_capture", "_schedule_media_attach")}
+        bridge._schedule_media_capture = lambda sid, payloads: None
+        bridge._schedule_media_attach = lambda store, sid: None
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+        bridge._CC_TURN_STARTED_AT.pop(NAME, None)
+        self.store = carddigest.SessionCardStore()
+        self.store.media_session_id = f"claude_code:{NAME}"
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(bridge, k, v)
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+        bridge._CC_TURN_STARTED_AT.pop(NAME, None)
+
+    def digest(self, *lines):
+        return bridge._cc_digest_lines(self.store, list(lines), "/tmp/x.jsonl", 0)
+
+    def mark_busy(self, started_ago: float = 30.0):
+        now = time.time()
+        bridge._CC_HOOK_STATE[NAME] = {"busy": True, "updated_at": now,
+                                       "source": "hook"}
+        bridge._CC_TURN_STARTED_AT[NAME] = now - started_ago
+
+
+class ApiErrorStopTest(_StoreHarness):
+    """第一刀:transcript 的終止旗標 → hook state 立刻打平。"""
+
+    def test_api_error_line_is_recognised(self):
+        self.digest(_api_error_line(_iso(time.time())))
+        self.assertGreater(getattr(self.store, "api_error_at", 0.0), 0.0,
+                           "這一行自帶終止旗標,不能再像以前一樣整個丟掉")
+        self.assertEqual(self.store.api_error_kind, "connection_failed")
+
+    def test_timestamp_comes_from_the_line_not_from_now(self):
+        """起算點必須是**那一行自己的** timestamp。
+
+        冷啟 seed 會掃到 transcript 尾端的歷史錯誤;拿 now 當起算點,會讓一個
+        真的在跑的回合被一行三天前的錯誤翻掉。
+        """
+        ts = time.time() - 86400
+        self.digest(_api_error_line(_iso(ts)))
+        self.assertAlmostEqual(self.store.api_error_at, ts, delta=1.0)
+
+    def test_flattens_a_busy_hook_state(self):
+        self.mark_busy()
+        self.digest(_api_error_line(_iso(time.time())))
+        self.assertTrue(bridge._cc_api_error_stop(NAME, self.store))
+        st = bridge._CC_HOOK_STATE[NAME]
+        self.assertFalse(st["busy"])
+        self.assertEqual(st["source"], "api_error",
+                         "要與真 hook 區分 —— 這是推論,不是 CLI 說的")
+        self.assertNotIn(NAME, bridge._CC_TURN_STARTED_AT,
+                         "回合結束 → 計時起算點不得留給下一輪繼承")
+
+    def test_flatten_is_idempotent(self):
+        """同一行只准翻一次 —— follower 每秒跑一圈,不然每圈都在重寫狀態。"""
+        self.mark_busy()
+        self.digest(_api_error_line(_iso(time.time())))
+        self.assertTrue(bridge._cc_api_error_stop(NAME, self.store))
+        self.mark_busy()                      # 假裝下一輪真的開始忙了
+        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store),
+                         "舊的那一行不准再翻掉新回合")
+        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"])
+
+    def test_historic_error_does_not_kill_the_current_turn(self):
+        """seed 掃到的歷史錯誤比這輪的起算點還早 → 不准翻。"""
+        self.mark_busy(started_ago=30.0)
+        self.digest(_api_error_line(_iso(time.time() - 3600)))
+        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store))
+        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"])
+
+    def test_non_error_line_is_ignored(self):
+        """`isApiErrorMessage: false` 的合成助手訊息是**正常**的 —— 實機
+        transcript 裡兩種都有,把 false 當真就會把好端端的回合砍斷。"""
+        self.mark_busy()
+        self.digest(_api_error_line(_iso(time.time()), flagged=False))
+        self.assertEqual(getattr(self.store, "api_error_at", 0.0), 0.0)
+        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store))
+        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"])
+
+    def test_idle_session_needs_no_fixup(self):
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "hook"}
+        self.digest(_api_error_line(_iso(time.time())))
+        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store))
+
+
+class _StatusHarness(unittest.TestCase):
+    """把 `_cc_status_core` 的外部依賴換掉,只留 busy 判讀那段。"""
+
+    def setUp(self):
+        self.pane = IDLE_PANE
+        self._alive = True
+        self._saved = {k: getattr(bridge, k) for k in
+                       ("_tmux_alive", "_tmux_capture_cached", "_cc_prompt",
+                        "_cc_conf_rows", "_cc_refine_q_index")}
+
+        async def _alive_stub(name):
+            return self._alive
+
+        async def _capture_stub(name):
+            return self.pane
+
+        async def _refine_stub(name, prompt):
+            return None
+
+        bridge._tmux_alive = _alive_stub
+        bridge._tmux_capture_cached = _capture_stub
+        bridge._cc_prompt = lambda pane: None
+        bridge._cc_conf_rows = lambda: []
+        bridge._cc_refine_q_index = _refine_stub
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+        bridge._CC_TURN_STARTED_AT.pop(NAME, None)
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(bridge, k, v)
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+        bridge._CC_TURN_STARTED_AT.pop(NAME, None)
+
+    def status(self):
+        return asyncio.run(bridge._cc_status_core(NAME))
+
+
+class ApiErrorStatusTest(_StatusHarness):
+    """打平之後,status 真的要回 busy=False(= follower 會送 turn.end)。"""
+
+    def test_status_turns_false_after_the_flatten(self):
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
+        self.assertFalse(self.status()["busy"])
+
+    def test_soft_idle_is_revoked_while_the_pane_still_spins(self):
+        """反向逃生門:`api_error` 的 busy=False 是**推論**。
+
+        pane 還在轉(例如 CC 自己重試成功、回合其實還活著)就以 pane 為準 ——
+        否則我們的推論會把事實遮到 TTL 到期,變成方向相反的同一個病。
+        """
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
+        self.pane = BUSY_PANE
+        self.assertTrue(self.status()["busy"])
+
+    def test_real_stop_hook_is_not_revoked_by_a_stale_pane(self):
+        """CLI 真的發了 Stop → 那是事實,不給 pane 翻案(pane 擷取有 5 秒快取,
+        剛結束那一瞬間常常還留著 spinner)。"""
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "hook"}
+        self.pane = BUSY_PANE
+        self.assertFalse(self.status()["busy"])
+
+
+class FollowerWiringTest(unittest.TestCase):
+    """接線自檢 —— 出貨版的 CC 畫面走卡片流 follower,不是 v1
+    `/ccsessions/{name}/status`。漏接線就等於沒修(`_cc_pane_blocked` 當年
+    函式寫好沒人呼叫,洞開兩個月)。"""
+
+    def setUp(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "bridge.py"), encoding="utf-8") as f:
+            self.src = f.read()
+
+    def test_follower_flattens_before_reading_status(self):
+        i = self.src.find("_cc_api_error_stop(name, store)")
+        j = self.src.find("st = await _cc_status_core(name)", i)
+        self.assertGreater(i, 0, "follower 必須呼叫 _cc_api_error_stop")
+        self.assertGreater(j, i, "且必須在取 st 之前 —— 順序反了就慢一圈")
+
+    def test_the_terminal_flags_are_actually_consumed(self):
+        """這些欄位在修之前兩個 repo grep 命中 0。別再變成沒人消費的旗標。"""
+        self.assertIn('d.get("isApiErrorMessage")', self.src)
+        self.assertIn('d.get("apiError")', self.src)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

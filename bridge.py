@@ -22083,6 +22083,13 @@ async def _cc_status_core(name: str) -> dict:
     hook_state = _cc_fresh_hook_state(name)
     if hook_state:
         busy = bool(hook_state.get("busy"))
+        if (not busy and hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
+                and _cc_pane_busy(pane)):
+            # 這個 busy=False 是 bridge 從 transcript 推論出來的(api_error),
+            # 不是 CLI 發的 Stop。pane 還在轉就以 pane 為準 —— 否則萬一 CC 自己
+            # 重試成功、回合其實還活著,我們的推論會把它遮到 TTL 到期(方向
+            # 相反的同一個病)。
+            busy = True
     else:
         busy = _cc_pane_busy(pane)
     low = pane.lower()
@@ -25420,6 +25427,21 @@ def _cc_digest_lines(store, lines, jsonl_path: str, start_lineno: int) -> int:
         except Exception as _exc:  # noqa: BLE001
             _log_exc("_cc_digest_lines", _exc, expected=True)
             continue
+        if d.get("isApiErrorMessage") or d.get("apiError"):
+            # 第一刀(2026-12-06,機主實機回報 build 257「回覆中」卡 10 分鐘):
+            # 上游 API 串流中斷/額度用盡結束的那一輪,Claude Code **不發 Stop
+            # hook**,但它寫進 transcript 的那一行自帶終止旗標 ——
+            # `isApiErrorMessage` / `apiError`(connection_failed、
+            # usage_limit_reached…)/ `streamCutCause` / `truncatedAfterOutput`。
+            # 在這裡認下來,`_cc_api_error_stop` 下一圈就能把假忙碌翻掉,不必
+            # 等 `_CC_HOOK_TTL` 的 600 秒。
+            # 時間戳取**那一行自己的** timestamp(不是「我現在看到它」):冷啟
+            # seed 會掃到 transcript 尾端的歷史錯誤,拿 now 當起算點會讓一個
+            # 真的在跑的回合被歷史錯誤翻掉。
+            store.api_error_at = (_roster_ts_epoch(d.get("timestamp"))
+                                  or time.time())
+            store.api_error_kind = str(
+                d.get("apiError") or d.get("error") or "api_error")[:64]
         media_payloads.append(d)
         uid = _cc_card_uid(d, jsonl_path, start_lineno + off)
         cards = carddigest.cc_event_to_cards(
@@ -25453,6 +25475,47 @@ def _cc_digest_lines(store, lines, jsonl_path: str, start_lineno: int) -> int:
         #    `_cc_digest_lines` 同時服務 seed 與 live tail,兩條一次到位。
         _schedule_media_attach(store, sid)
     return n
+
+
+# 由 bridge **自己推論**出來的 busy=False(不是 CLI 發的 Stop hook)。
+# `_cc_status_core` 對這類來源留一條反向逃生門:pane 還在轉就以 pane 為準,
+# 不讓推論蓋掉事實(例如 CC 自己重試成功、回合其實還活著)。
+_CC_SOFT_IDLE_SOURCES = ("api_error",)
+
+
+def _cc_api_error_stop(name: str, store) -> bool:
+    """transcript 的 api-error 行 → 把 hook state 打平成 busy=False。
+
+    app 的「回覆中」完全由 bridge 的 `session.status.busy` 驅動,而 bridge 對
+    CC 的 busy 真相來源是 Claude Code 的 hook。上游串流中斷那輪**沒有 Stop
+    hook**,`_cc_status_core` 只要 hook state 還新鮮就不看 pane,於是假忙碌一路
+    亮到 `_CC_HOOK_TTL`(600s)到期 —— 2026-12-06 bridge.out.log 實測
+    06:26:39Z UserPromptSubmit → 06:36:43Z 才 turnend_push,相距 604 秒。
+    寫法比照 `_cc_interrupt_core` 成功時的同步(見那邊 2026-07-10 的 P0 註解),
+    source 標 `api_error` 以便與真 hook 區分。
+
+    回 True 代表這一圈真的翻了面;follower 緊接著的 `_cc_status_core` 就會算出
+    busy=False,推出 `turn.end` + `status{busy:false}`,app 端一行都不用改。
+    """
+    at = float(getattr(store, "api_error_at", 0.0) or 0.0)
+    if not at or at <= float(getattr(store, "api_error_handled_at", 0.0) or 0.0):
+        return False
+    store.api_error_handled_at = at          # 同一行只處理一次
+    fresh = _cc_fresh_hook_state(name)
+    if not (fresh and fresh.get("busy")):
+        return False                          # 本來就不忙 → 沒事可做
+    started = float(_CC_TURN_STARTED_AT.get(name) or 0.0)
+    if started and at < started:
+        # 這行錯誤屬於**更早的回合**(冷啟 seed 掃到 transcript 歷史尾端),
+        # 不能拿它翻掉現在這一輪。
+        return False
+    _CC_HOOK_STATE[name] = {"busy": False, "updated_at": time.time(),
+                            "source": "api_error"}
+    _CC_TURN_STARTED_AT.pop(name, None)
+    _log_event("cc_api_error_turn_end", session=name,
+               kind=str(getattr(store, "api_error_kind", "") or ""),
+               hook_source=str(fresh.get("source") or ""))
+    return True
 
 
 async def _cc_card_seed(store, name: str, workdir: str):
@@ -25543,6 +25606,9 @@ async def _cc_card_follower(name: str, workdir: str):
                     bg_watch = True
             elif subs_now <= 0:
                 store._turnend_tick = 0
+            # 第一刀:剛 tail 進來的行若帶 api-error 終止旗標,先把 hook state
+            # 打平,下面這次 _cc_status_core 才會算出 busy=False(≤1 圈 ≈ 1 秒)。
+            _cc_api_error_stop(name, store)
             if subs_now > 0 or bg_watch:
                 st = await _cc_status_core(name)
                 busy = bool(st.get("busy"))
