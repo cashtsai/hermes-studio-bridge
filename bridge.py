@@ -11674,7 +11674,7 @@ async def _line_approve_permission(sid, token, store, started, card, tracker, cu
             current = store.cards.get(card.get("id")) or {}
             if not tracker.owns_permission(current):
                 return
-            row = _approval_get_row(aid)
+            row = await asyncio.to_thread(_approval_get_row, aid)
             if (not row or row.get("session_id") != sid
                     or float(row.get("created_at") or 0) < int(started)
                     or float(row.get("expires_at") or 0) <= time.time()):
@@ -23252,7 +23252,7 @@ async def _hp_choices_watcher():
     while True:
         await asyncio.sleep(_HP_CHOICES_POLL_SECS)
         try:
-            _hp_choices_scan()
+            await asyncio.to_thread(_hp_choices_scan)
         except Exception as e:  # noqa: BLE001
             _log_event("hp_choices_watcher_error", error=str(e)[:160])
 
@@ -23284,12 +23284,15 @@ async def _cc_approval_watcher():
                         continue                     # 同一個 prompt,已建過
                     ask_sig = _cc_ask_sig(prompt)
                     if (active and ask_sig and active.get("ask_sig") == ask_sig
-                            and _cc_approval_update(active["aid"], name, prompt)):
+                            and (await asyncio.to_thread(
+                                _cc_approval_update, active["aid"], name,
+                                prompt))):
                         # 同一個 ask 的下一題 → 就地換內容,不過期、不重建、不重推
                         active["sig"] = sig
                         try:
                             _cc_cards_feed_approval(
-                                name, _approval_get_row(active["aid"]) or {})
+                                name, (await asyncio.to_thread(
+                                    _approval_get_row, active["aid"])) or {})
                         except Exception as e:  # noqa: BLE001
                             _log_event("cc_cards_feed_error", error=str(e)[:160])
                         _log_event("cc_approval_question_advanced", session=name,
@@ -23298,24 +23301,28 @@ async def _cc_approval_watcher():
                                    q_total=prompt.get("q_total"))
                         continue
                     if active:
-                        _cc_approval_set_status(active["aid"], "expired")
+                        await asyncio.to_thread(
+                            _cc_approval_set_status, active["aid"], "expired")
                         try:
                             _cc_cards_feed_approval(
-                                name, _approval_get_row(active["aid"]) or {},
+                                name, (await asyncio.to_thread(
+                                    _approval_get_row, active["aid"])) or {},
                                 resolved="expired")
                         except Exception as e:  # noqa: BLE001
                             _log_event("cc_cards_feed_error", error=str(e)[:160])
                     # 記憶體沒有(常見於重啟後)→ 先認領 DB 既有的同一 prompt
                     # pending 列,別另建新 aid 讓 App 手上的舊 aid 變孤兒(按了
                     # 吃 409、TUI 收不到鍵)。認領到就沿用該 aid,不重推。
-                    adopted = _cc_find_pending_aid(name, sig)
+                    adopted = await asyncio.to_thread(
+                        _cc_find_pending_aid, name, sig)
                     if adopted:
                         _CC_APPROVAL_ACTIVE[name] = {"aid": adopted, "sig": sig,
                                                      "ask_sig": ask_sig}
                         _log_event("cc_approval_adopted", session=name,
                                    approval_id=adopted)
                         continue
-                    aid = _cc_approval_create(name, prompt)
+                    aid = await asyncio.to_thread(
+                        _cc_approval_create, name, prompt)
                     _CC_APPROVAL_ACTIVE[name] = {"aid": aid, "sig": sig,
                                                  "ask_sig": ask_sig}
                     opts = " / ".join(str(o.get("label") or "")[:20]
@@ -23326,15 +23333,18 @@ async def _cc_approval_watcher():
                     try:
                         # A3:CC 卡片流補齊 — pending → approval 卡(三 provider
                         # 同一組 wire shape,見 carddigest.ApprovalCardMixin)。
-                        _cc_cards_feed_approval(name, _approval_get_row(aid) or {})
+                        _cc_cards_feed_approval(name, (await asyncio.to_thread(
+                            _approval_get_row, aid)) or {})
                     except Exception as e:  # noqa: BLE001
                         _log_event("cc_cards_feed_error", error=str(e)[:160])
                     _log_event("cc_approval_created", session=name,
                                approval_id=aid)
                 elif active:
                     # prompt 消失(TUI 上被回掉/回合結束)→ 記錄過期,feed 不留殭屍
-                    rec = _approval_get_row(active["aid"]) or {}
-                    _cc_approval_set_status(active["aid"], "expired")
+                    rec = (await asyncio.to_thread(
+                        _approval_get_row, active["aid"])) or {}
+                    await asyncio.to_thread(
+                        _cc_approval_set_status, active["aid"], "expired")
                     try:
                         _cc_cards_feed_approval(name, rec, resolved="expired")
                     except Exception as e:  # noqa: BLE001
@@ -23711,7 +23721,8 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
             # A1:meta.approval 統一物件 — 由 watcher 建的 DB 列對回。watcher
             # 巡週期 1.5s,prompt 剛出現的窄縫可能還沒有列 → 只給 prompt。
             active = _CC_APPROVAL_ACTIVE.get(name)
-            d = _approval_get_row(str(active.get("aid"))) if active else None
+            d = (await asyncio.to_thread(
+                _approval_get_row, str(active.get("aid")))) if active else None
             if d and d.get("status") == "pending":
                 meta["approval"] = d
         out.append({"id": f"claude_code:{name}", "provider": "claude_code", "title": name,
@@ -23721,7 +23732,7 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
                     "capabilities": caps, "meta": meta})
     # A1(spec §7-5):hermes persona 有 pending 待審 → waiting_approval +
     # meta.approval 統一物件(之前恆 idle 是 spec 點名的缺口)。
-    hp_pending = _hermes_pending_by_session()
+    hp_pending = await asyncio.to_thread(_hermes_pending_by_session)
     for mid, (disp, _home) in PERSONAS.items():
         read_state = await asyncio.to_thread(_persona_read_state, mid)
         pend = hp_pending.get(f"hermes:{mid}")
@@ -23773,7 +23784,8 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
                 # A1:疊上統一欄位(session_id/provider/kind/status…)。options
                 # 相容期保留記憶體版 — 現行 app 以 style=="deny" 判拒絕鍵;
                 # method/thread_id 為 codex 專屬欄位,照舊(A4 收斂)。
-                drow = _approval_get_row(str(pub.get("id") or ""))
+                drow = await asyncio.to_thread(
+                    _approval_get_row, str(pub.get("id") or ""))
                 if drow:
                     pub = {**drow,
                            **{k: pub[k] for k in ("method", "thread_id", "q_index", "q_total") if k in pub},
@@ -23834,7 +23846,7 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
                                             timeout=10.0)
             # 待審中的 session 要看得出來(同 hermes/codex 線的 §7-5):
             # 沒有這個,exec 審批一來 app 只看到 idle,使用者完全不知道在等他。
-            oc_pending = _openclaw_pending_by_session()
+            oc_pending = await asyncio.to_thread(_openclaw_pending_by_session)
             for row in (res or {}).get("sessions", [])[:20]:
                 v2 = openclaw_provider.session_v2_row(row)
                 pend = oc_pending.get(v2["id"])
@@ -24349,7 +24361,7 @@ async def v2_session_approve(session_id: str, request: Request):
             raise http_err(403, "SCOPE_FORBIDDEN", "只能處理本對話顯示的核准項目")
         if index is not None and (type(body["expected_q_index"]) is not int or body["expected_q_index"] != index):
             raise http_err(409, "STALE_QUESTION", "題目已更新，請重新確認")
-        current = _approval_get_row(uni_aid)
+        current = await asyncio.to_thread(_approval_get_row, uni_aid)
         if not current or (current.get("expires_at") and _expires_passed(current["expires_at"])):
             raise http_err(409, "APPROVAL_NOT_PENDING", "核准已失效")
         target = ("codex:" + _codex_thread_from_v2_session_id(session_id)
@@ -25483,7 +25495,8 @@ async def _cc_card_seed(store, name: str, workdir: str):
     active = _CC_APPROVAL_ACTIVE.get(name)
     if active:
         try:
-            rec = _approval_get_row(str(active.get("aid") or ""))
+            rec = await asyncio.to_thread(
+                _approval_get_row, str(active.get("aid") or ""))
             if rec and rec.get("status") == "pending":
                 _cc_cards_feed_approval(name, rec)
         except Exception as e:  # noqa: BLE001
@@ -26528,7 +26541,8 @@ async def _hp_card_digest(session: str):
             d.seed_messages(msgs)
             # A3 冷載:pending approval 從 DB 對回(與 cc/cx seed 同精神)——
             # 卡誕生時沒人訂閱這條的話,feed 是 no-op,全靠這裡補。
-            pend = _hermes_pending_by_session().get(f"hermes:{session}")
+            hp_rows = await asyncio.to_thread(_hermes_pending_by_session)
+            pend = hp_rows.get(f"hermes:{session}")
             if pend:
                 d.handle_approval(pend)
         except Exception as e:  # noqa: BLE001
@@ -27249,7 +27263,7 @@ async def _cc2_approval_reconcile_startup():
     """重啟對帳(照 _agent_call_reconcile_startup 的開機收尾模式)。刻意
     **不看** CC_SDK_PROVIDER 旗標:旗標事後關掉,殘留的 pending 列一樣
     答不了,一樣要收。"""
-    _cc2_reconcile_orphan_approvals()
+    await asyncio.to_thread(_cc2_reconcile_orphan_approvals)
 
 
 # ═══ v2 統一 session 操作表(rename / archive / history)═══════════════════
@@ -28097,7 +28111,8 @@ async def guest_suggest(token: str, request: Request):
         finally:
             con.close()
     await asyncio.to_thread(_write)
-    _guest_cards_feed(sid, _approval_get_row(aid) or {})
+    _guest_cards_feed(sid, (await asyncio.to_thread(
+        _approval_get_row, aid)) or {})
     try:
         _approval_push(aid, "訪客擬稿", text[:120], sid)
     except Exception as e:  # noqa: BLE001
@@ -30968,7 +30983,7 @@ async def _gm_on_request(req: dict):
         # 正規化成契約形狀 —— 直接塞 ACP 原形會讓 app 畫出空白按鈕(見該函式)。
         "options": _gm_normalize_options(options),
     }
-    if not _gm_approval_insert(record):
+    if not (await asyncio.to_thread(_gm_approval_insert, record)):
         return {"outcome": {"outcome": "cancelled"}}
 
     loop = asyncio.get_running_loop()
@@ -30990,7 +31005,7 @@ async def _gm_on_request(req: dict):
     try:
         approve = await asyncio.wait_for(fut, timeout=_GM_PERM_TIMEOUT)
     except asyncio.TimeoutError:
-        _gm_approval_set_status(aid, "expired")
+        await asyncio.to_thread(_gm_approval_set_status, aid, "expired")
         # 卡片流那張也要收尾 —— 不收的話對話頁會留一張還能按的 pending 卡,
         # 按了才吃 409(同 `_approvals_expire` 的 A3 教訓)。
         _gm_resolve_approval_card(key, record, "expired")
@@ -31001,7 +31016,7 @@ async def _gm_on_request(req: dict):
     except asyncio.CancelledError:
         # B2 waiter RAII:ACP 流死亡/回合被取消 → waiter 消亡也不准留懸空卡。
         # mark expired 會連動 approval.resolved 廣播(所有端收卡)。
-        _gm_approval_set_status(aid, "expired")
+        await asyncio.to_thread(_gm_approval_set_status, aid, "expired")
         _gm_resolve_approval_card(key, record, "expired")
         _log_event("gemini_permission_waiter_died", approval_id=aid, tool=tool)
         raise
@@ -31012,13 +31027,13 @@ async def _gm_on_request(req: dict):
         # allow 選項一定存在(上面已經擋過沒有的情況)。
         opt = (approve["optionId"] if isinstance(approve, dict)
                else _gm_pick_option(options, True)) or ""
-        _gm_approval_set_status(aid, "approved")
+        await asyncio.to_thread(_gm_approval_set_status, aid, "approved")
         _gm_resolve_approval_card(key, record, "approved")
         _gm_perm_card(key, f"✅ 已放行「{tool}」。")
         _log_event("gemini_permission_approved", approval_id=aid, tool=tool,
                    option=opt)
         return {"outcome": {"outcome": "selected", "optionId": opt}}
-    _gm_approval_set_status(aid, "denied")
+    await asyncio.to_thread(_gm_approval_set_status, aid, "denied")
     _gm_resolve_approval_card(key, record, "denied")
     _gm_perm_card(key, f"⛔ 已駁回「{tool}」。")
     # 有 reject 選項就明確選它;沒有就回 cancelled —— ACP 的 cancelled 本身
@@ -31716,7 +31731,7 @@ async def _gk_on_request(req: dict):
         # _gm_normalize_options 是純函式,ACP options 兩家同形,直接共用)。
         "options": _gm_normalize_options(options),
     }
-    if not _gk_approval_insert(record):
+    if not (await asyncio.to_thread(_gk_approval_insert, record)):
         return {"outcome": {"outcome": "cancelled"}}
 
     loop = asyncio.get_running_loop()
@@ -32358,7 +32373,7 @@ async def _oce_on_request(req: dict):
         # _gm_normalize_options 是純函式,ACP options 三家同形,共用一份)。
         "options": _gm_normalize_options(options),
     }
-    if not _oce_approval_insert(record):
+    if not (await asyncio.to_thread(_oce_approval_insert, record)):
         return {"outcome": {"outcome": "cancelled"}}
 
     loop = asyncio.get_running_loop()
@@ -37902,7 +37917,7 @@ async def _approval_persona_relay(aid: str, status: str, key: str):
     """決定 → persona 指令注入。expired/逾時不注入(沒人做決定就不該有動作)。"""
     if status == "expired" or not key:
         return
-    d = _approval_get_row(aid)
+    d = await asyncio.to_thread(_approval_get_row, aid)
     sid = str((d or {}).get("session_id") or "")
     if not sid.startswith("hermes:"):
         return
@@ -38211,7 +38226,7 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
     if not key and "approve" not in b and str(
             b.get("decision") or b.get("status") or b.get("action") or "").strip():
         b = {**b, "approve": _approval_bool_from_body(b)}
-    d = _approval_get_row(aid)
+    d = await asyncio.to_thread(_approval_get_row, aid)
     # 冪等收據(2026-11-04,抄 t3code「重送只回收據」):已決的審批再被
     # POST 一次 —— 推播點一次、app 裡又點一次、兩台裝置同時按 —— 第二下
     # 原本會掉進各 provider 分支換來 409「already decided」,使用者看到的
@@ -38241,14 +38256,15 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
         st = await _cc_status_core(name)
         prompt = st.get("prompt")
         if not prompt or not active or active.get("aid") != aid:
-            _cc_approval_set_status(aid, "expired")
+            await asyncio.to_thread(_cc_approval_set_status, aid, "expired")
             raise HTTPException(status_code=409, detail="already decided or expired")
         if d.get("kind") == "notice" or prompt.get("semantic") == "notice":
             # Onboarding cancel-only notice(本分支):先於 explicit_choice 攔,
             # 兩者互斥——notice 沒有可選項,只有一顆 cancel。
             if (d.get("kind") != "notice" or prompt.get("semantic") != "notice"
                     or _cc_prompt_sig(d) != _cc_prompt_sig(prompt)):
-                _cc_approval_set_status(aid, "expired")
+                await asyncio.to_thread(
+                    _cc_approval_set_status, aid, "expired")
                 raise http_err(409, "PROMPT_STALE", "onboarding is no longer open")
             # Shipped CC card clients send only an approve bool. For this
             # single-action notice either value means cancel, never Continue.
@@ -38263,7 +38279,8 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
                                    or (d.get("meta") or {}).get("requires_explicit_choice"))
             if explicit_choice:
                 if _cc_prompt_sig(prompt) != _cc_prompt_sig(d):
-                    _cc_approval_set_status(aid, "expired")
+                    await asyncio.to_thread(
+                        _cc_approval_set_status, aid, "expired")
                     raise http_err(409, "PROMPT_STALE", "the permission request has changed")
                 if not key:
                     raise http_err(400, "EXPLICIT_CHOICE_REQUIRED",
@@ -38284,7 +38301,7 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
                 await _cc_key_core(name, key, expected_prompt_sig=_cc_prompt_sig(d))
             else:
                 await _cc_key_core(name, key)
-        _cc_approval_set_status(aid, decision)
+        await asyncio.to_thread(_cc_approval_set_status, aid, decision)
         _CC_APPROVAL_ACTIVE.pop(name, None)
         try:
             # A3:決定發生時也要收尾卡片流(同一決定路徑,三 provider 一致)。
@@ -38921,7 +38938,7 @@ async def _dashboard_sessions():
     except Exception as e:  # noqa: BLE001
         _log_event("dashboard_cc_failed", error=str(e)[:160])
         degraded.append("claude_code")
-    hp = _hermes_pending_by_session()
+    hp = await asyncio.to_thread(_hermes_pending_by_session)
     p_w = sum(1 for mid in PERSONAS if f"hermes:{mid}" in hp)
     p_i = len(PERSONAS) - p_w
     cx_w = cx_i = 0
@@ -39043,12 +39060,12 @@ async def app_dashboard(request: Request):
     return {"generated_at": datetime.now(timezone.utc).isoformat(),
             "weather": weather,
             "oracle": _dashboard_oracle(),
-            "approvals": _dashboard_approvals(),
+            "approvals": (await asyncio.to_thread(_dashboard_approvals)),
             "sessions": sessions,
             "agents": agents,
             "health": {"gateways": gateways,
                        "apns_configured": apns_configured(),
-                       "devices": len(_devices())}}
+                       "devices": len((await asyncio.to_thread(_devices)))}}
 
 
 @app.get("/app/v1/agents/auth")
@@ -43801,7 +43818,7 @@ async def _reseed_cc_resume_pins():
     _log_event("cc_resume_pins_reseeded", count=n)
     # 同源盲窗:`_CC_APPROVAL_ACTIVE` 也是行程內狀態,重啟即清空 → watcher
     # 首巡前的空窗會把 App 手上舊 aid 的 CC 審核決議打成 409。先從 DB 灌回。
-    _cc_reseed_approvals_from_db()
+    await asyncio.to_thread(_cc_reseed_approvals_from_db)
 
 
 @app.on_event("startup")
