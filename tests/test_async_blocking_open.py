@@ -49,9 +49,16 @@ agent 餵進來的任意位置?會的話**不要用同步 open**。真的只是�
 
 **先別加。** 預設答案是 `await asyncio.to_thread(helper, …)` —— helper
 本來就自己開連線、自己在 `finally` 關,包起來不會拆掉任何交易。
-唯一正當的例外是「包在同步鎖(`threading.Lock`)區塊內」:那裡 await
-會把同步鎖留在事件圈手上讓出控制權,換來死鎖,比它要修的卡頓更糟。
-那種情況把 BASELINE +1,並在**碼內**寫下為什麼不能下放。
+正當的例外只有兩類,都要把 SQLITE_BASELINE +1 並在**碼內**寫下理由:
+
+1. **包在同步鎖(`threading.Lock`)區塊內**:那裡 await 會把同步鎖留在
+   事件圈手上讓出控制權,換來死鎖,比它要修的卡頓更糟。
+2. **取消路徑上的收尾寫入 fallback**:`except asyncio.CancelledError:` /
+   `finally:` 裡的 await 會被再次打斷(關機、重複 cancel),一打斷就
+   `raise` 出去 → 那筆寫入整段跳過。原本是同步、「一定寫到」是結構性
+   保證的地方,正路照走 to_thread,只在取消那條分支留一句同步呼叫。
+   (2026-12-06 加:`_stream_agent` 的 `_subsession_persist` 就是這類 ——
+   它是 resume target 唯一的落盤點。)
 """
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
 import ast
@@ -68,12 +75,17 @@ SRC = os.path.join(ROOT, "bridge.py")
 #: to_thread 讀尾(技術債 4-2)→ 23 降 22。
 BASELINE = 22
 
-#: 2026-12-06 凍結。**只准往下調。**
-#: 唯一這一處:`pair_revoke` 的 `_account_device_revoke`,被包在
-#: `with _PAIR_LOCK:`(`threading.Lock`)內 —— 持有同步鎖時 await 會讓出
-#: 事件圈卻不放鎖,另一個 coroutine 跑到同一個 `with` 就同步阻塞整圈等一把
-#: 不會放的鎖,直接死鎖。理由同時寫在 bridge.py 該處的碼內註解。
-SQLITE_BASELINE = 1
+#: 2026-12-06 凍結。**只准往下調。** 現在的兩處(兩類例外各一):
+#: 1. `pair_revoke` 的 `_account_device_revoke`,被包在 `with _PAIR_LOCK:`
+#:    (`threading.Lock`)內 —— 持有同步鎖時 await 會讓出事件圈卻不放鎖,
+#:    另一個 coroutine 跑到同一個 `with` 就同步阻塞整圈等一把不會放的鎖,
+#:    直接死鎖。
+#: 2. `_stream_agent` 的 `_subsession_persist`,只在
+#:    `except asyncio.CancelledError:` 分支裡同步呼叫(正路照走 to_thread)
+#:    —— 取消時 await 會被再次打斷,而這是 resume target 唯一的落盤點,
+#:    「一定寫到」本來是結構性保證,不能因為下放而降級成「可能不寫」。
+#: 兩處的理由都同時寫在 bridge.py 該處的碼內註解。
+SQLITE_BASELINE = 2
 
 
 def _blocking_opens(path: str) -> list[tuple[int, str]]:

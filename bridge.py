@@ -3492,6 +3492,22 @@ _EVENT_LOG_TYPES = set(EVENT_PERSISTED) | set(EVENT_PERSIST_ONLY)
 _EVENT_TYPE_WARNED: set = set()   # 每型別只警一次,不洗版
 
 
+def _sqlite_contended(exc: BaseException) -> bool:
+    """這個例外是不是「鎖等到逾時」(SQLITE_BUSY/LOCKED)?
+
+    2026-12-06:103 處同步 sqlite 寫入從「事件圈序列化」散到最多 64 條池
+    執行緒之後,互撈同一顆 DB 的寫鎖第一次在結構上變得可能。連線一律
+    `timeout=30`,所以病徵是「等 30 秒然後掉一筆」。吞錯路徑本來就會
+    `_log_event(... error=OperationalError)` 留痕(bridge.py 的無痕 except
+    上限是 0,見 test_robustness_pack),但 `OperationalError` 底下混著
+    schema 錯、磁碟滿、唯讀等一堆東西 —— 加這一個布林欄位,查「有沒有
+    因為下放而掉寫入」時可以直接 grep `contended=true`,不必剖字串。
+    """
+    import sqlite3      # 本檔的慣例:sqlite3 一律就地 import
+    return isinstance(exc, sqlite3.OperationalError) and (
+        "locked" in str(exc).lower() or "busy" in str(exc).lower())
+
+
 def _event_append(session: str, etype: str, payload: dict,
                   external_id: str | None = None,
                   con=None) -> int:
@@ -3550,7 +3566,8 @@ def _event_append(session: str, etype: str, payload: dict,
             con.close()
     except Exception as e:  # noqa: BLE001
         _log_event("event_append_failed", session=session, type=etype,
-                   error=type(e).__name__, error_message=str(e)[:160])
+                   error=type(e).__name__, error_message=str(e)[:160],
+                   contended=_sqlite_contended(e))
         return 0
 
 
@@ -3968,7 +3985,8 @@ def _canon_add(session: str, role: str, content: str, attachments=None,
                    client_id_hash=_short_hash(client_id),
                    content_chars=len(content or ""),
                    attachment_count=len(attachments or []),
-                   error=type(e).__name__, error_message=str(e)[:160])
+                   error=type(e).__name__, error_message=str(e)[:160],
+                   contended=_sqlite_contended(e))
     return mid, False
 
 
@@ -17117,7 +17135,18 @@ async def _stream_agent(sid: str, argv: list, cwd: str, fail_label: str,
         if sub.get("worktree"):
             await _cleanup_worktree(sid, sub)
         # issue #5: flush transcript + resume target
-        await asyncio.to_thread(_subsession_persist, sid)
+        #
+        # 2026-12-06:這句原本是同步的,「一定寫到」是結構性保證 —— 它是
+        # resume target(`cc_session`)唯一的落盤點,寫不到就恢復不了。改成
+        # await 之後,關機/取消時 await 會被打斷 → 整段跳過。所以保留
+        # to_thread(熱路徑不凍事件圈),但把取消那條路補上同步 fallback。
+        # 註:上面的 `_cleanup_worktree` 本來就是 await,所以帶 worktree 的
+        # dispatch 在 main 上就已經不保證了;這裡只把保證補回來,不減少。
+        try:
+            await asyncio.to_thread(_subsession_persist, sid)
+        except asyncio.CancelledError:
+            _subsession_persist(sid)    # 取消路徑:寧可凍一瞬也不准掉 resume
+            raise
         # M23: push when a dispatched CC/Codex task finishes, so the app surfaces
         # it even when backgrounded (Telegram is the fallback now, not the primary
         # signal). Fire-and-forget; failures are swallowed inside push_notify.
@@ -31094,8 +31123,14 @@ async def _gm_on_request(req: dict):
     except asyncio.CancelledError:
         # B2 waiter RAII:ACP 流死亡/回合被取消 → waiter 消亡也不准留懸空卡。
         # mark expired 會連動 approval.resolved 廣播(所有端收卡)。
-        await asyncio.to_thread(_gm_approval_set_status, aid, "expired")
+        #
+        # 順序刻意是「先收卡片、再寫 DB」(2026-12-06 改):DB 那句已經是
+        # `await`,而在 CancelledError 處理器裡 await 是會被再次打斷的
+        # (關機/重複 cancel)。被打斷就 raise 出去 → 後面的卡片收尾整段
+        # 跳過 → 對話頁留一張還能按的 pending 卡。卡片收尾是純記憶體、
+        # 冪等、不會被打斷,放前面沒有任何代價。
         _gm_resolve_approval_card(key, record, "expired")
+        await asyncio.to_thread(_gm_approval_set_status, aid, "expired")
         _log_event("gemini_permission_waiter_died", approval_id=aid, tool=tool)
         raise
     finally:
