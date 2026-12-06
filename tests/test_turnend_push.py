@@ -199,6 +199,17 @@ class CxTurnEndPushTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rec.calls[0]["kwargs"]["no_preview_body"], "回合已停止")
             activity.assert_called_with(f"codex:{self.TID}", False, ended_label="已停止",
                                         terminal_state="interrupted")
+            # 委派回流跑在背景 task(`asyncio.create_task(
+            # _delegation_codex_completed(…))`),而它的 registry 讀寫在
+            # 2026-12-06 改走 `asyncio.to_thread`(技術債 4-1:sqlite 不准
+            # 跑在事件圈上)。中間多了執行緒往返,上面那個 `sleep(0)` 的
+            # 單一 tick 不再夠它跑到 `_delegation_notify` —— 行為沒變,
+            # 只是晚幾毫秒。所以**等條件,不要等固定 tick 數**;寫死 tick
+            # 數本來就是會隨無關改動碎掉的假設。
+            for _ in range(200):
+                if report.await_args is not None:
+                    break
+                await asyncio.sleep(0.005)
             self.assertEqual(report.await_args.args[1], "interrupted")
             self.assertEqual(update.call_args.kwargs["status"], "idle")
             self.assertEqual(update.call_args.kwargs["last_error"], "")
