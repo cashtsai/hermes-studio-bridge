@@ -18743,10 +18743,10 @@ async def _cc_row_build(name: str, workdir: str):
             # (`if hook_state: busy = bool(...)`,完全不看 pane),所以 hook 漏發
             # 終止事件時卡片流已經修好了、首頁列表這行的 running 動畫還是假忙碌
             # 到 _CC_HOOK_TTL 到期。別再拷第三份。
-            busy = _cc_busy_verdict(
+            busy = (await _cc_busy_verdict(
                 name, pane, hook_state,
-                title=await _tmux_pane_title_cached(name),
-                captured_at=_cc_pane_captured_at(name))["busy"]
+                captured_at=_cc_pane_captured_at(name),
+                get_title=lambda: _tmux_pane_title_cached(name)))["busy"]
             # Parked on a permission / approval prompt → the home list flags it
             # ("待放行") so a session waiting on you is never invisible.
             if not busy and _cc_prompt(pane) is not None:
@@ -21428,7 +21428,7 @@ def _cc_pane_captured_at(name: str) -> float:
 
 def _cc_pane_idle_streak(name: str, pane: str, hook_state: dict | None,
                          title: str | None = None, now: float | None = None,
-                         captured_at: float = 0.0) -> tuple:
+                         captured_at: float = 0.0, commit: bool = True) -> tuple:
     """pane 連續「明確閒置」的 (秒數, 獨立取樣張數)。pane 一忙就整段歸零。
 
     三個刻意的保守條款(每一條都是為了「寧可晚翻面,也不要誤翻」):
@@ -21442,18 +21442,25 @@ def _cc_pane_idle_streak(name: str, pane: str, hook_state: dict | None,
         (呼叫端兩條路徑共用這份狀態,不然首頁列表與 status 互相幫對方湊數)。
         擷取戳問不到(0.0,例如測試替身繞過 `_PANE_CACHE`)時退回「一次呼叫算
         一個樣本」—— 秒數門檻仍在,不會因此變寬。
+
+    `commit=False` = 「不推進計時、只看一眼」,給「這次值不值得花一次 tmux 去抓
+    OSC 標題」那個決定用(見 `_cc_busy_verdict`)。同一份算式兩種用法,不另寫
+    一份偷看邏輯 —— 兩份一定會漂移。
     """
     now = time.time() if now is None else now
     if not _cc_pane_clearly_idle(pane, title):
-        _CC_PANE_IDLE_SINCE.pop(name, None)
-        _CC_PANE_IDLE_SAMPLES.pop(name, None)
+        if commit:
+            _CC_PANE_IDLE_SINCE.pop(name, None)
+            _CC_PANE_IDLE_SAMPLES.pop(name, None)
         return 0.0, 0
-    since = _CC_PANE_IDLE_SINCE.setdefault(name, now)
+    since = (_CC_PANE_IDLE_SINCE.setdefault(name, now) if commit
+             else _CC_PANE_IDLE_SINCE.get(name, now))
     seen, last_at = _CC_PANE_IDLE_SAMPLES.get(name, (0, -1.0))
     cap = float(captured_at or 0.0)
     if cap <= 0.0 or cap != last_at:
         seen += 1
-        _CC_PANE_IDLE_SAMPLES[name] = (seen, cap)
+        if commit:
+            _CC_PANE_IDLE_SAMPLES[name] = (seen, cap)
     floor = 0.0
     if hook_state:
         try:
@@ -21476,9 +21483,10 @@ def _cc_log_busy_fixup(name: str, event: str, hook_state: dict, **fields) -> Non
                hook_source=str(hook_state.get("source") or ""), **fields)
 
 
-def _cc_busy_verdict(name: str, pane: str, hook_state: dict | None,
-                     title: str | None = None,
-                     captured_at: float = 0.0) -> dict:
+async def _cc_busy_verdict(name: str, pane: str, hook_state: dict | None,
+                           title: str | None = None,
+                           captured_at: float = 0.0,
+                           get_title=None) -> dict:
     """**「hook 遮蔽 vs pane 兜底」的唯一判斷點。**
 
     2026-12-06 的驗收抓到:這段邏輯原本在 `_cc_status_core` 與 `_cc_row_build`
@@ -21487,6 +21495,15 @@ def _cc_busy_verdict(name: str, pane: str, hook_state: dict | None,
     所以兩條路一律走這支;要驗的話驗這支(見 tests/test_cc_busy_truth.py 的
     `SharedVerdictTest`:同一份假 busy 的 hook state,兩條路徑必須同結論)。
 
+    OSC 標題(cc_detect 最高優先、最穩的忙碌訊號)**只在它能改變結論的那一刻才
+    抓**:`get_title` 是個 lazy 取得器,只有在我們正要拿推論蓋掉對方時才被
+    await —— 翻面的門檻都滿足了(秒數 + 張數)、或推論說 idle 而 pane 看起來
+    不忙。理由是成本:它要一次 tmux display-message,而 `_cc_status_core` 是
+    熱路徑(卡片 follower 每秒一圈、模式切換迴圈最多連按 6 次、審批決策也會打),
+    平常那些「hook 說 busy、pane 也在轉」的輪詢根本用不到它。沒有 hook state 時
+    維持 pane-only(= 修前行為,沒有推論要防);兩條路徑共用同一條規則,所以
+    結論一致。
+
     回 dict:
       busy       對外該報的忙碌狀態
       reason     hook / pane / pane_override / soft_idle_revoked
@@ -21494,6 +21511,22 @@ def _cc_busy_verdict(name: str, pane: str, hook_state: dict | None,
                  尤其不准因此清掉 `busy_since` —— 推論可能下一圈就被撤銷)
       idle_s / idle_samples  連續閒置的秒數與獨立取樣張數(log/測試用)
     """
+    if title is None and get_title is not None and hook_state:
+        # 兩個「意見相左」的方向,各給標題一次說話的機會,而且都挑在最後一刻:
+        #   ‧ 翻面的門檻(秒數 + 張數)都滿足了 → 抓一次標題當最後一道否決權
+        #     (標題還在轉就代表回合其實活著,`_cc_pane_idle_streak` 下面那次
+        #     正式計算會因此歸零,這一圈維持 busy);
+        #   ‧ 推論說 idle、pane 看起來不忙 → 標題還在轉就翻案。
+        if bool(hook_state.get("busy")):
+            peek_s, peek_n = _cc_pane_idle_streak(
+                name, pane, hook_state, captured_at=captured_at, commit=False)
+            want = (peek_s >= _CC_PANE_IDLE_GRACE
+                    and peek_n >= _CC_BUSY_MIN_IDLE_SAMPLES)
+        else:
+            want = (hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
+                    and not _cc_pane_busy(pane))
+        if want:
+            title = await get_title()
     idle_s, samples = _cc_pane_idle_streak(
         name, pane, hook_state, title=title, captured_at=captured_at)
     if not hook_state:
@@ -22373,13 +22406,14 @@ async def _cc_status_core(name: str) -> dict:
         _CC_TURN_STARTED_AT.pop(name, None)
         return {"busy": False, "running": False, "mode": None, "prompt": None}
     pane = await _tmux_capture_cached(name)
-    # OSC 標題的 spinner 是 cc_detect 最高優先、也最穩的忙碌訊號(優先序 1100),
-    # 兜底判斷直接受益;取得成本靠 `_CC_TITLE_CACHE`(與 pane 同 TTL)壓到每 5 秒
-    # 一次 tmux round-trip。
-    title = await _tmux_pane_title_cached(name)
     hook_state = _cc_fresh_hook_state(name)
-    verdict = _cc_busy_verdict(name, pane, hook_state, title=title,
-                               captured_at=_cc_pane_captured_at(name))
+    # OSC 標題的 spinner 是 cc_detect 最高優先、也最穩的忙碌訊號(優先序 1100),
+    # 兜底判斷直接受益 —— 但它要一次 tmux round-trip,所以傳 lazy 取得器:只有
+    # hook 與 pane 意見相左的那一刻才真的去抓(見 `_cc_busy_verdict`),抓到的
+    # 也有 `_CC_TITLE_CACHE`(與 pane 同 TTL)墊著。
+    verdict = await _cc_busy_verdict(
+        name, pane, hook_state, captured_at=_cc_pane_captured_at(name),
+        get_title=lambda: _tmux_pane_title_cached(name))
     busy = verdict["busy"]
     low = pane.lower()
     # S3 (wave 2): this box's Claude Code cycles FOUR states on shift+tab —

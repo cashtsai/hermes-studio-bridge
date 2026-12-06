@@ -413,9 +413,13 @@ class OscTitleSignalTest(_StatusHarness):
     cc_detect 自己的 manifest 把 `osc_title_working`(braille/半圓 spinner 前綴)
     排在優先序 1100 —— 最高,註解寫明「比 pane 內容穩定得多」。第一輪的
     `_cc_pane_idle_for` 卻只傳 pane,等於兜底自願放棄最可靠的那個訊號源。
-    成本問清楚了:一次 `tmux display-message`,靠 `_CC_TITLE_CACHE`(與 pane 同
-    `_PANE_CACHE_TTL`)壓成每 5 秒一次;首頁列表本來就每輪抓一次 title 給
-    `claudeTitle`,改走同一份快取後那條路的 tmux 呼叫反而變少。
+
+    成本問清楚了:一次 `tmux display-message`。`_cc_status_core` 是熱路徑(卡片
+    follower 每秒一圈、模式切換迴圈最多連按 6 次、審批決策也會打),所以**不**
+    無條件抓:只在 hook 與 pane 意見相左、也就是正要拿推論蓋掉對方的那一刻才抓
+    (`get_title` 是 lazy 取得器),抓到的再由 `_CC_TITLE_CACHE`(與 pane 同
+    `_PANE_CACHE_TTL`)墊著。首頁列表本來就每輪抓一次 title 給 `claudeTitle`,
+    改走同一份快取後那條路的 tmux 呼叫反而變少。
     """
 
     def test_spinner_in_the_title_blocks_the_flip(self):
@@ -433,12 +437,58 @@ class OscTitleSignalTest(_StatusHarness):
         self.title = "✳ 做完了"
         self.assertFalse(self.status()["busy"])
 
-    def test_title_alone_can_report_busy_without_a_hook(self):
-        """沒有 hook state 時也要吃 title —— `_cc_pane_busy` 的第二個參數在
-        第一輪的兩處呼叫都是空的。"""
+    def test_title_revokes_an_inferred_idle(self):
+        """另一個方向:推論說 idle、pane 看起來不忙,標題還在轉 → 翻案。"""
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
         self.pane = IDLE_PANE
         self.title = "⠂ Fermenting…"
         self.assertTrue(self.status()["busy"])
+
+    def title_calls(self, fn):
+        calls = []
+        inner = bridge._tmux_pane_title_cached
+
+        async def _counting(name):
+            calls.append(name)
+            return await inner(name)
+
+        bridge._tmux_pane_title_cached = _counting
+        try:
+            fn()
+        finally:
+            bridge._tmux_pane_title_cached = inner
+        return calls
+
+    def test_title_is_only_fetched_at_the_last_moment(self):
+        """門檻還沒滿足就不抓 —— 「hook 說 busy、pane 也在轉」那種平常的輪詢
+        用不到標題,而 `_cc_status_core` 是熱路徑。"""
+        self.busy_hook(age=120.0)
+        self.pane = BUSY_PANE
+        self.assertEqual(self.title_calls(self.status), [])
+        self.reset_state()
+        self.busy_hook(age=120.0)             # pane 閒置但連續時間還不夠
+        self.pane_idle_since(1.0)
+        self.assertEqual(self.title_calls(self.status), [])
+
+    def test_title_is_fetched_when_the_flip_is_imminent(self):
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
+        self.assertEqual(self.title_calls(self.status), [NAME],
+                         "要翻面的那一刻必須抓一次標題當最後一道否決權")
+
+    def test_no_hook_state_stays_pane_only(self):
+        """沒有 hook state 就**不抓** title。
+
+        這條釘的是成本那一半:那條路沒有任何推論要防(= 修前行為),無條件抓
+        等於替每個 session 的每次輪詢加一次 tmux round-trip,而
+        `_cc_status_core` 是熱路徑。寫成測試是因為「順手多抓一次」看起來總是
+        無害 —— 直到它乘上 50 條 session × 每秒一圈。
+        """
+        self.pane = IDLE_PANE
+        self.title = "⠂ Fermenting…"
+        calls = self.title_calls(lambda: self.assertFalse(self.status()["busy"]))
+        self.assertEqual(calls, [], "沒有 hook state → 一次 title 都不該抓")
 
 
 class BusySinceSurvivesTest(_StatusHarness):
@@ -555,12 +605,18 @@ class SharedVerdictTest(_StatusHarness):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "bridge.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertEqual(src.count('busy = bool(hook_state.get("busy"))'), 1,
-                         "這行是遮蔽邏輯本體,只准存在一份;第二份就是下次"
-                         "「又只修一邊」的種子")
-        v = src.find("def _cc_busy_verdict(")
-        self.assertLess(v, src.find('busy = bool(hook_state.get("busy"))'),
-                        "那一份必須住在 _cc_busy_verdict 裡")
+        needle = 'busy = bool(hook_state.get("busy"))'
+        v0 = src.find("async def _cc_busy_verdict(")
+        v1 = src.find("\nasync def ", v0 + 10)
+        at, hits = src.find(needle), []
+        while at >= 0:
+            hits.append(at)
+            at = src.find(needle, at + 1)
+        self.assertTrue(hits, "遮蔽邏輯本體不見了?")
+        for at in hits:
+            self.assertTrue(v0 < at < v1,
+                            "hook 遮蔽的判斷只准住在 _cc_busy_verdict 裡 —— "
+                            "外面多一份就是下次「又只修一邊」的種子")
         i = src.find("async def _cc_row_build(")
         j = src.find("async def _cc_row_task(", i)
         self.assertIn("_cc_busy_verdict(", src[i:j])
