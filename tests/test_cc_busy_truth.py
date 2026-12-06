@@ -147,8 +147,10 @@ class ApiErrorStopTest(_StoreHarness):
         self.assertFalse(st["busy"])
         self.assertEqual(st["source"], "api_error",
                          "要與真 hook 區分 —— 這是推論,不是 CLI 說的")
-        self.assertNotIn(NAME, bridge._CC_TURN_STARTED_AT,
-                         "回合結束 → 計時起算點不得留給下一輪繼承")
+        self.assertIn(NAME, bridge._CC_TURN_STARTED_AT,
+                      "推論翻面**不准**清掉 busy_since 的起算點:反向逃生門隨時"
+                      "會撤銷這個推論,清掉就再也回不來(WorkingBar 退化成一顆"
+                      "分不出死活的脈動點)")
 
     def test_flatten_is_idempotent(self):
         """同一行只准翻一次 —— follower 每秒跑一圈,不然每圈都在重寫狀態。"""
@@ -188,10 +190,12 @@ class _StatusHarness(unittest.TestCase):
 
     def setUp(self):
         self.pane = IDLE_PANE
+        self.title = ""
         self._alive = True
         self._saved = {k: getattr(bridge, k) for k in
                        ("_tmux_alive", "_tmux_capture_cached", "_cc_prompt",
-                        "_cc_conf_rows", "_cc_refine_q_index")}
+                        "_cc_conf_rows", "_cc_refine_q_index",
+                        "_tmux_pane_title_cached")}
 
         async def _alive_stub(name):
             return self._alive
@@ -199,23 +203,28 @@ class _StatusHarness(unittest.TestCase):
         async def _capture_stub(name):
             return self.pane
 
+        async def _title_stub(name):
+            return self.title
+
         async def _refine_stub(name, prompt):
             return None
 
         bridge._tmux_alive = _alive_stub
         bridge._tmux_capture_cached = _capture_stub
+        bridge._tmux_pane_title_cached = _title_stub
         bridge._cc_prompt = lambda pane: None
         bridge._cc_conf_rows = lambda: []
         bridge._cc_refine_q_index = _refine_stub
-        bridge._CC_PANE_IDLE_SINCE.pop(NAME, None)
-        bridge._CC_BUSY_FIXUP_LOGGED.pop(NAME, None)
-        bridge._CC_HOOK_STATE.pop(NAME, None)
-        bridge._CC_TURN_STARTED_AT.pop(NAME, None)
+        self.reset_state()
 
     def tearDown(self):
         for k, v in self._saved.items():
             setattr(bridge, k, v)
+        self.reset_state()
+
+    def reset_state(self):
         bridge._CC_PANE_IDLE_SINCE.pop(NAME, None)
+        bridge._CC_PANE_IDLE_SAMPLES.pop(NAME, None)
         bridge._CC_BUSY_FIXUP_LOGGED.pop(NAME, None)
         bridge._CC_HOOK_STATE.pop(NAME, None)
         bridge._CC_TURN_STARTED_AT.pop(NAME, None)
@@ -230,8 +239,18 @@ class _StatusHarness(unittest.TestCase):
         bridge._CC_TURN_STARTED_AT[NAME] = st["updated_at"]
         return st
 
-    def pane_idle_since(self, ago: float) -> None:
+    def pane_idle_since(self, ago: float, samples: int | None = None) -> None:
+        """連續閒置的殘值:起算點 `ago` 秒前,外加已經累積的獨立取樣張數。
+
+        張數要一起給 —— 兜底除了秒數還要求至少 `_CC_BUSY_MIN_IDLE_SAMPLES` 張
+        **不同**的 pane 擷取都說閒置(見該常數的註解:稀疏輪詢下「連續 K 秒」
+        本身只保證兩個樣本,而單張畫面在 TUI 重繪中途就足以騙人)。
+        """
         bridge._CC_PANE_IDLE_SINCE[NAME] = time.time() - ago
+        if samples is None:
+            samples = bridge._CC_BUSY_MIN_IDLE_SAMPLES
+        if samples > 0:
+            bridge._CC_PANE_IDLE_SAMPLES[NAME] = (samples, -2.0)
 
 
 class ApiErrorStatusTest(_StatusHarness):
@@ -289,6 +308,8 @@ class PaneOverrideTest(_StatusHarness):
         self.assertTrue(self.status()["busy"])
         self.assertNotIn(NAME, bridge._CC_PANE_IDLE_SINCE,
                          "pane 一忙就該歸零,不然殘值會翻掉下一輪")
+        self.assertNotIn(NAME, bridge._CC_PANE_IDLE_SAMPLES,
+                         "張數也要一起歸零 —— 只清秒數等於留著湊好的樣本數")
 
     def test_streak_cannot_predate_the_hooks_busy_moment(self):
         """新回合剛開跑的保護。
@@ -347,6 +368,204 @@ class PaneOverrideTest(_StatusHarness):
         self.assertFalse(self.status()["busy"])
 
 
+class IdleSampleFloorTest(_StatusHarness):
+    """第二輪補洞(warning 2):秒數之外要有「至少 N 次獨立取樣」。
+
+    沒有訂閱者時 follower 走低頻巡,兩次取樣可能相隔十幾秒 —— 於是「連續 10 秒
+    閒置」實際只有兩個樣本,而 TUI 重繪中途、tmux 回半截畫面都是**單張**就足以
+    騙人。只靠秒數的話,那一張畫面就能把一個活著的回合翻成閒置。
+    """
+
+    def test_one_sample_is_never_enough(self):
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2, samples=0)
+        self.assertTrue(self.status()["busy"],
+                        "秒數到了但只看過一張畫面 → 不准翻面")
+
+    def test_a_second_independent_sample_lets_it_flip(self):
+        """反方向:同一條件再取一次樣就該翻 —— 門檻是「要兩張」,不是「不准翻」。"""
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2, samples=0)
+        self.assertTrue(self.status()["busy"])
+        self.assertFalse(self.status()["busy"])
+
+    def test_same_cached_pane_twice_counts_as_one_sample(self):
+        """同一張快取 pane 被看兩次只算一個樣本。
+
+        首頁列表(`_cc_row_build`)與 status 共用這份狀態,也共用 `_PANE_CACHE`
+        的那張 pane —— 不按擷取戳去重的話,兩條路徑會互相幫對方湊樣本數,
+        「兩次獨立取樣」就退化成「兩次呼叫」。
+        """
+        self.busy_hook(age=120.0)
+        bridge._CC_PANE_IDLE_SINCE[NAME] = time.time() - 9999
+        for _ in range(5):
+            idle_s, seen = bridge._cc_pane_idle_streak(
+                NAME, IDLE_PANE, bridge._CC_HOOK_STATE[NAME], captured_at=1234.5)
+        self.assertEqual(seen, 1, "五次呼叫、同一張擷取 → 仍然只有一個樣本")
+        _, seen2 = bridge._cc_pane_idle_streak(
+            NAME, IDLE_PANE, bridge._CC_HOOK_STATE[NAME], captured_at=1240.0)
+        self.assertEqual(seen2, 2, "換了一張新擷取才加一")
+
+
+class OscTitleSignalTest(_StatusHarness):
+    """第二輪補洞(warning 1):兜底判讀要把 OSC 標題餵進 cc_detect。
+
+    cc_detect 自己的 manifest 把 `osc_title_working`(braille/半圓 spinner 前綴)
+    排在優先序 1100 —— 最高,註解寫明「比 pane 內容穩定得多」。第一輪的
+    `_cc_pane_idle_for` 卻只傳 pane,等於兜底自願放棄最可靠的那個訊號源。
+    成本問清楚了:一次 `tmux display-message`,靠 `_CC_TITLE_CACHE`(與 pane 同
+    `_PANE_CACHE_TTL`)壓成每 5 秒一次;首頁列表本來就每輪抓一次 title 給
+    `claudeTitle`,改走同一份快取後那條路的 tmux 呼叫反而變少。
+    """
+
+    def test_spinner_in_the_title_blocks_the_flip(self):
+        """pane 看起來閒置、標題還在轉 → 不准翻面(這正是「pane 內容不可靠、
+        標題可靠」的那種畫面:TUI 還沒把 spinner 畫進 pane)。"""
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
+        self.title = "⠂ Fermenting…"
+        self.assertTrue(self.status()["busy"])
+
+    def test_idle_title_does_not_block_the_flip(self):
+        """✳ 前綴 = 回合結束後的靜態標記 → 照翻。"""
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
+        self.title = "✳ 做完了"
+        self.assertFalse(self.status()["busy"])
+
+    def test_title_alone_can_report_busy_without_a_hook(self):
+        """沒有 hook state 時也要吃 title —— `_cc_pane_busy` 的第二個參數在
+        第一輪的兩處呼叫都是空的。"""
+        self.pane = IDLE_PANE
+        self.title = "⠂ Fermenting…"
+        self.assertTrue(self.status()["busy"])
+
+
+class BusySinceSurvivesTest(_StatusHarness):
+    """第二輪補洞(warning 3):誤翻不准把 `busy_since` 弄死。
+
+    `_cc_status_core` 原本「看到不忙就 pop `_CC_TURN_STARTED_AT`」。兜底翻面是
+    **推論**,下一圈 pane 一轉回來 busy 就自動變回 True —— 但起算點已經被 pop,
+    app 的 WorkingBar 從「跳動的秒數」退化成一顆分不出「在跑」與「死了」的
+    脈動點,而那顆點正是這整條線要修掉的東西。
+    """
+
+    def test_override_keeps_busy_since_and_restores_it(self):
+        hook = self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
+        self.assertFalse(self.status()["busy"])
+        self.assertIn(NAME, bridge._CC_TURN_STARTED_AT,
+                      "推論翻面不得破壞起算點")
+        self.pane = BUSY_PANE                 # pane 轉回來 → 兜底自動撤銷
+        st = self.status()
+        self.assertTrue(st["busy"])
+        self.assertAlmostEqual(st["busy_since"], hook["updated_at"], delta=0.01,
+                               msg="撤銷後要報回原本的起算點,不是從現在重算")
+
+    def test_soft_idle_revoked_still_has_busy_since(self):
+        """api_error 推論被撤銷的那條路同理(`_cc_api_error_stop` 也不准 pop)。"""
+        bridge._CC_TURN_STARTED_AT[NAME] = time.time() - 300
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
+        self.pane = BUSY_PANE
+        st = self.status()
+        self.assertTrue(st["busy"])
+        self.assertIn("busy_since", st)
+
+    def test_real_idle_still_clears_the_start_time(self):
+        """反方向:真的閒置(hook 說不忙、或根本沒 hook state)照清 —— 不然殘值
+        會被下一個沒有 hook 的回合誤報成「已經跑了半小時」。"""
+        bridge._CC_TURN_STARTED_AT[NAME] = time.time() - 300
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "hook"}
+        self.assertFalse(self.status()["busy"])
+        self.assertNotIn(NAME, bridge._CC_TURN_STARTED_AT)
+
+    def test_no_hook_state_idle_clears_the_start_time(self):
+        bridge._CC_TURN_STARTED_AT[NAME] = time.time() - 300
+        self.assertFalse(self.status()["busy"])
+        self.assertNotIn(NAME, bridge._CC_TURN_STARTED_AT)
+
+
+class SharedVerdictTest(_StatusHarness):
+    """BLOCKER 2:`_cc_status_core` 與 `_cc_row_build` 必須得到**相同**結論。
+
+    第一輪只修了 status。`_cc_row_build`(首頁列表那一行的 running 動畫)有一份
+    與修前 status 一模一樣的遮蔽邏輯(`if hook_state: busy = bool(...)`,完全
+    不看 pane),所以列表照樣假忙碌到 `_CC_HOOK_TTL` 到期。
+    現在兩處都走 `_cc_busy_verdict`;這個 class 釘的是「同一份輸入、兩條路徑、
+    同一個結論」—— 日後誰再拷一份出去就會先紅。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self._saved_row = {k: getattr(bridge, k) for k in
+                           ("_cc_session_jsonl", "_cc_last_activity",
+                            "_cc_session_head", "_cc_pane_title",
+                            "_cc_context_usage_cached")}
+
+        async def _jsonl_stub(name, workdir):
+            return None
+
+        async def _pane_title_stub(name):
+            return None
+
+        bridge._cc_session_jsonl = _jsonl_stub
+        bridge._cc_pane_title = _pane_title_stub
+        bridge._cc_last_activity = lambda jsonl: (None, None)
+        bridge._cc_session_head = lambda jsonl: (None, None)
+        bridge._cc_context_usage_cached = lambda jsonl: None
+
+    def tearDown(self):
+        for k, v in self._saved_row.items():
+            setattr(bridge, k, v)
+        super().tearDown()
+
+    def row(self):
+        row, _reliable = asyncio.run(bridge._cc_row_build(NAME, "/tmp"))
+        return row
+
+    def both(self):
+        """兩條路徑各跑一次。狀態(連續閒置計時/張數)刻意共用 —— 生產上它們
+        就是共用的,分開重置會把「互相湊樣本數」這個坑藏起來。"""
+        return self.status()["busy"], self.row()["busy"]
+
+    def test_fake_busy_hook_is_overridden_on_both_paths(self):
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
+        s, r = self.both()
+        self.assertEqual((s, r), (False, False),
+                         "hook 漏發終止事件時,首頁列表不准還在轉")
+
+    def test_real_busy_agrees_on_both_paths(self):
+        self.busy_hook(age=5.0)
+        self.pane = BUSY_PANE
+        s, r = self.both()
+        self.assertEqual((s, r), (True, True))
+
+    def test_blocked_pane_agrees_on_both_paths(self):
+        self.busy_hook(age=120.0)
+        self.pane_idle_since(9999)
+        self.pane = BLOCKED_PANE
+        s, r = self.both()
+        self.assertEqual((s, r), (True, True))
+
+    def test_row_build_has_no_second_copy_of_the_masking_logic(self):
+        """結構防線:整份 bridge.py 只准有一個地方做這個判斷。"""
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "bridge.py"), encoding="utf-8") as f:
+            src = f.read()
+        self.assertEqual(src.count('busy = bool(hook_state.get("busy"))'), 1,
+                         "這行是遮蔽邏輯本體,只准存在一份;第二份就是下次"
+                         "「又只修一邊」的種子")
+        v = src.find("def _cc_busy_verdict(")
+        self.assertLess(v, src.find('busy = bool(hook_state.get("busy"))'),
+                        "那一份必須住在 _cc_busy_verdict 裡")
+        i = src.find("async def _cc_row_build(")
+        j = src.find("async def _cc_row_task(", i)
+        self.assertIn("_cc_busy_verdict(", src[i:j])
+
+
 class GraceConstantTest(unittest.TestCase):
     """K 的取法要有保證,不能是一個隨手寫的魔術數字。"""
 
@@ -391,8 +610,10 @@ class FollowerWiringTest(unittest.TestCase):
         i = self.src.find("async def _cc_status_core(")
         j = self.src.find("async def _cc_status_core", i + 10)
         body = self.src[i:j if j > i else i + 6000]
-        self.assertIn("_cc_pane_idle_for(name, pane, hook_state)", body)
-        self.assertIn("_CC_PANE_IDLE_GRACE", body)
+        self.assertIn("_cc_busy_verdict(", body)
+        verdict = self.src[self.src.find("def _cc_busy_verdict("):][:4000]
+        self.assertIn("_CC_PANE_IDLE_GRACE", verdict)
+        self.assertIn("_CC_BUSY_MIN_IDLE_SAMPLES", verdict)
 
     def test_the_terminal_flags_are_actually_consumed(self):
         """這些欄位在修之前兩個 repo grep 命中 0。別再變成沒人消費的旗標。"""
