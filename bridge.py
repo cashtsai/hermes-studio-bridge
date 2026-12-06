@@ -3504,6 +3504,22 @@ _EVENT_LOG_TYPES = set(EVENT_PERSISTED) | set(EVENT_PERSIST_ONLY)
 _EVENT_TYPE_WARNED: set = set()   # 每型別只警一次,不洗版
 
 
+def _sqlite_contended(exc: BaseException) -> bool:
+    """這個例外是不是「鎖等到逾時」(SQLITE_BUSY/LOCKED)?
+
+    2026-12-06:103 處同步 sqlite 寫入從「事件圈序列化」散到最多 64 條池
+    執行緒之後,互撈同一顆 DB 的寫鎖第一次在結構上變得可能。連線一律
+    `timeout=30`,所以病徵是「等 30 秒然後掉一筆」。吞錯路徑本來就會
+    `_log_event(... error=OperationalError)` 留痕(bridge.py 的無痕 except
+    上限是 0,見 test_robustness_pack),但 `OperationalError` 底下混著
+    schema 錯、磁碟滿、唯讀等一堆東西 —— 加這一個布林欄位,查「有沒有
+    因為下放而掉寫入」時可以直接 grep `contended=true`,不必剖字串。
+    """
+    import sqlite3      # 本檔的慣例:sqlite3 一律就地 import
+    return isinstance(exc, sqlite3.OperationalError) and (
+        "locked" in str(exc).lower() or "busy" in str(exc).lower())
+
+
 def _event_append(session: str, etype: str, payload: dict,
                   external_id: str | None = None,
                   con=None) -> int:
@@ -3562,7 +3578,8 @@ def _event_append(session: str, etype: str, payload: dict,
             con.close()
     except Exception as e:  # noqa: BLE001
         _log_event("event_append_failed", session=session, type=etype,
-                   error=type(e).__name__, error_message=str(e)[:160])
+                   error=type(e).__name__, error_message=str(e)[:160],
+                   contended=_sqlite_contended(e))
         return 0
 
 
@@ -3980,7 +3997,8 @@ def _canon_add(session: str, role: str, content: str, attachments=None,
                    client_id_hash=_short_hash(client_id),
                    content_chars=len(content or ""),
                    attachment_count=len(attachments or []),
-                   error=type(e).__name__, error_message=str(e)[:160])
+                   error=type(e).__name__, error_message=str(e)[:160],
+                   contended=_sqlite_contended(e))
     return mid, False
 
 
@@ -4652,7 +4670,8 @@ def _delegation_get(delegation_id: str):
 async def _t3_legacy_projection_startup():
     """Seed the additive v3 projection without making startup fragile."""
     try:
-        rows = [dict(row) for row in _delegation_rows(limit=1000)]
+        src_rows = await asyncio.to_thread(_delegation_rows, limit=1000)
+        rows = [dict(row) for row in src_rows]
         result = t3code_runtime.project_legacy_delegations(CANON_DB, rows)
         _log_event("t3code_legacy_projection", **result)
     except Exception as _exc:  # noqa: BLE001
@@ -4684,9 +4703,23 @@ def _delegation_insert(row: dict) -> None:
         con.close()
 
 
-def _delegation_update(delegation_id: str, **fields) -> None:
+def _delegation_update(delegation_id: str, *, expect_status: str = "",
+                       **fields) -> bool:
+    """更新一列委派,回傳「真的改到了嗎」(rowcount > 0)。
+
+    `expect_status`(2026-12-06,to_thread 遷移的競態修補):把狀態守門做進
+    **SQL 本身**(`WHERE id=? AND status=?`),誰拿到 rowcount=1 就是誰贏。
+
+    為什麼需要:`_delegation_codex_completed` 的「只回流一次」原本靠
+    `_delegation_rows()` → `if status != 'running': return` → `_delegation_update()`
+    這一整段**同步無 await** 保證原子性。兩段各自下放 to_thread 之後中間
+    多了讓出點,而這支當時只有 `WHERE id=?`、沒有狀態守門,三個
+    fire-and-forget 呼叫點就可能雙雙通過檢查、雙雙回流 + 雙雙通知。
+    刻意**不加 asyncio.Lock** —— 原子性本來就該由 DB 給,新鎖只是把問題
+    換成另一個更難查的問題。
+    """
     if not fields:
-        return
+        return False
     import sqlite3
     allowed = {"status", "updated_at", "last_error", "provider_session_id",
                "codex_thread_id", "cc_session_name", "meta"}
@@ -4699,13 +4732,19 @@ def _delegation_update(delegation_id: str, **fields) -> None:
             val = json.dumps(val or {}, ensure_ascii=False)
         args.append(val)
     if not sets:
-        return
+        return False
+    sql = f"UPDATE delegations SET {', '.join(sets)} WHERE id=?"
     args.append(delegation_id)
+    if expect_status:
+        sql += " AND status=?"
+        args.append(expect_status)
     con = sqlite3.connect(CANON_DB, timeout=30)
     try:
-        con.execute(f"UPDATE delegations SET {', '.join(sets)} WHERE id=?", args)
+        cur = con.execute(sql, args)
         con.commit()
+        changed = bool(cur.rowcount)
         con.close()
+        return changed
     finally:
         con.close()
 
@@ -4732,7 +4771,7 @@ async def _delegation_runtime_status(row) -> str:
 
 async def _delegation_app_sessions() -> list:
     out = []
-    for row in _delegation_rows(limit=50):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=50)):
         st = await _delegation_runtime_status(row)
         d = _delegation_public(row, st)
         out.append({
@@ -4754,7 +4793,7 @@ async def _delegation_app_sessions() -> list:
 
 async def _delegation_v2_sessions() -> list:
     out = []
-    for row in _delegation_rows(limit=50):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=50)):
         st = await _delegation_runtime_status(row)
         d = _delegation_public(row, st)
         caps = ["input", "attachments", "replay", "follow"]
@@ -4813,7 +4852,7 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
     if parent_dlg:
         # CC↔CX 互調:結果注回父 delegation 的 session(喚醒父代理繼續),
         # 不再往人格灌(避免雙份)。
-        prow = _delegation_get(parent_dlg)
+        prow = await asyncio.to_thread(_delegation_get, parent_dlg)
         if prow:
             p = dict(prow)
             note = f"[子任務 {wo} {status_txt}] " + (summary.strip()[:800] or title)
@@ -4839,7 +4878,7 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
         sid = (tk.get("pocket") or {}).get("session_id") or ""
         if sid:
             lines += ["", f"接手:{sid}"]
-        _report_upsert(parent, {
+        await asyncio.to_thread(_report_upsert, parent, {
             "label": "委派任務", "name": f"dlg-{str(d.get('id') or '')[:12]}",
             "content": "\n".join(lines), "ts": time.time(),
             "external_source": "delegation",
@@ -4858,19 +4897,33 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
 
 
 async def _delegation_codex_completed(tid: str, outcome: str, err_msg: str = "") -> None:
-    """codex turn/completed → 對應委派 running→idle/failed 一次性回流。"""
-    for row in _delegation_rows(limit=200):
+    """codex turn/completed → 對應委派 running→idle/failed 一次性回流。
+
+    「只回流一次」由 **SQL 守門**(`expect_status="running"`)保證,不靠
+    底下那句 `if status != 'running'` 的記憶體檢查:這支有三個
+    fire-and-forget 呼叫點,而撈列與寫回各自下放 to_thread 之後中間有讓出
+    點 —— 兩個同 tid 的呼叫會雙雙通過記憶體檢查。rowcount 說誰贏,輸的
+    那個**不准**再送通知(老闆會收到兩則「完成」)。
+    """
+    for row in (await asyncio.to_thread(_delegation_rows, limit=200)):
         d = dict(row)
         if d.get("provider") != "codex":
             continue
         if (d.get("codex_thread_id") or d.get("provider_session_id") or "") != tid:
             continue
         if (d.get("status") or "") != "running":
-            return                       # 只在 running→完成 的轉換回流一次
+            return                       # 快篩:常見情況省一次寫入嘗試
         failed = outcome == "failed"
         new_status = "failed" if failed else "idle"
-        _delegation_update(d["id"], status=new_status, updated_at=time.time(),
-                           last_error=(err_msg[:300] if failed else ""))
+        won = await asyncio.to_thread(
+            _delegation_update, d["id"], expect_status="running",
+            status=new_status, updated_at=time.time(),
+            last_error=(err_msg[:300] if failed else ""))
+        if not won:
+            # 真正的守門在這裡:另一個呼叫已經把 running 翻掉了 → 收手。
+            _log_event("delegation_codex_completed_raced",
+                       delegation_id=d["id"], thread_id=tid, outcome=outcome)
+            return
         d["status"] = new_status
         await _delegation_notify(d, "done" if outcome == "completed" else outcome,
                                  summary=(err_msg if failed else ""))
@@ -4886,7 +4939,7 @@ async def _delegation_cc_watcher():
     while True:
         await asyncio.sleep(15.0)
         try:
-            for row in _delegation_rows(limit=100):
+            for row in (await asyncio.to_thread(_delegation_rows, limit=100)):
                 d = dict(row)
                 if d.get("provider") != "claude_code":
                     continue
@@ -4899,13 +4952,15 @@ async def _delegation_cc_watcher():
                 if st in ("running", "waiting_approval"):
                     _DLG_CC_IDLE.pop(d["id"], None)
                     if d.get("status") == "created":
-                        _delegation_update(d["id"], status="running",
-                                           updated_at=time.time())
+                        await asyncio.to_thread(
+                            _delegation_update, d["id"], status="running",
+                            updated_at=time.time())
                     continue
                 if st == "failed":
-                    _delegation_update(d["id"], status="failed",
-                                       updated_at=time.time(),
-                                       last_error="cc session not running")
+                    await asyncio.to_thread(
+                        _delegation_update, d["id"], status="failed",
+                        updated_at=time.time(),
+                        last_error="cc session not running")
                     d["status"] = "failed"
                     await _delegation_notify(d, "failed",
                                              summary="CC session 掛了(tmux 不在)")
@@ -4914,8 +4969,9 @@ async def _delegation_cc_watcher():
                 n = _DLG_CC_IDLE.get(d["id"], 0) + 1
                 _DLG_CC_IDLE[d["id"]] = n
                 if n >= 2 and d.get("status") == "running":
-                    _delegation_update(d["id"], status="idle",
-                                       updated_at=time.time())
+                    await asyncio.to_thread(
+                        _delegation_update, d["id"], status="idle",
+                        updated_at=time.time())
                     d["status"] = "idle"
                     await _delegation_notify(d, "done")
                     _DLG_CC_IDLE.pop(d["id"], None)
@@ -5604,7 +5660,8 @@ async def _apns_send_live_activity(session_id: str, busy: bool,
     if _live_activity_update_throttled(session_id, busy):
         return {"sent": False, "reason": "throttled"}
     state = "running" if busy else (terminal_state or "completed")
-    seq = live_update_event.next_seq(session_id, _event_latest_seq(session_id))
+    seq = live_update_event.next_seq(session_id, (await asyncio.to_thread(
+        _event_latest_seq, session_id)))
     shared_event = live_update_event.make_event(
         session_id, seq, state, phase=phase_label or ended_label)
     content_state = live_update_event.apns_content_state(
@@ -5711,7 +5768,8 @@ async def _apns_send_activity_update(rec: dict, busy: bool,
                 return {"sent": False, "reason": "throttled"}
     state = "running" if busy else (terminal_state or "completed")
     try:
-        seq = live_update_event.next_seq(sid, _event_latest_seq(sid))
+        seq = live_update_event.next_seq(sid, (await asyncio.to_thread(
+            _event_latest_seq, sid)))
         shared_event = live_update_event.make_event(
             sid, seq, state, phase=phase_label or ended_label)
         content_state = live_update_event.apns_content_state(
@@ -5872,10 +5930,11 @@ async def push_notify(title: str, body: str, data: dict | None = None,
     if problem:
         # 不進逐台迴圈:每台都會因同一個原因失敗,只會多寫 N 行難懂的 httpx 錯誤。
         _log_event("push_dependency_missing", title=title[:48], problem=problem[:200])
-        return {"sent": 0, "total": len(_devices()), "skipped": 0,
+        n_dev = len(await asyncio.to_thread(_devices))
+        return {"sent": 0, "total": n_dev, "skipped": 0,
                 "failures": [{"code": "dependency", "detail": problem[:160], "token": "-"}],
                 "dependency_missing": True}
-    toks = _devices()
+    toks = await asyncio.to_thread(_devices)
     prefs = _push_prefs_load()
     sent = 0
     skipped = 0
@@ -5899,7 +5958,7 @@ async def push_notify(title: str, body: str, data: dict | None = None,
             elif (code == 410 or "BadDeviceToken" in text or "Unregistered" in text
                   or "DeviceTokenNotForTopic" in text):
                 # DeviceTokenNotForTopic = 舊 SUN(.ios)遺留 token,對 .kernel 永遠不合 → 清掉。
-                _device_remove(tok)
+                await asyncio.to_thread(_device_remove, tok)
                 failures.append({"code": code, "detail": "wrong-app/unregistered→pruned",
                                  "token": tok[:8]})
             else:
@@ -11625,11 +11684,12 @@ async def line_helper_token(request: Request):
     # HOME_ROOT 是 main 人格的家(機主實測:指過去就會用袁方的人設回話)。
     # 第一次建家時種最小 SOUL(繁中精簡助理 + handoff 契約)與 bin/handoff。
     if "pocket" not in PERSONAS:
-        row = _persona_row_get("pocket")
+        row = await asyncio.to_thread(_persona_row_get, "pocket")
         if row is None or row[4]:          # 不存在,或先前被刪 → 復活
             pocket_home = os.path.join(HOME_ROOT, "profiles", "pocket")
             _line_seed_pocket_home(pocket_home)
-            _persona_row_upsert("pocket", "Pocket 小幫手", pocket_home, 1, 0)
+            await asyncio.to_thread(_persona_row_upsert, "pocket",
+                                    "Pocket 小幫手", pocket_home, 1, 0)
             _personas_reload()
             _log_event("persona_created", id="pocket", home=pocket_home,
                        provisioned=False, via="line_bind_default")
@@ -11686,7 +11746,7 @@ async def _line_approve_permission(sid, token, store, started, card, tracker, cu
             current = store.cards.get(card.get("id")) or {}
             if not tracker.owns_permission(current):
                 return
-            row = _approval_get_row(aid)
+            row = await asyncio.to_thread(_approval_get_row, aid)
             if (not row or row.get("session_id") != sid
                     or float(row.get("created_at") or 0) < int(started)
                     or float(row.get("expires_at") or 0) <= time.time()):
@@ -11907,6 +11967,16 @@ async def pair_revoke(request: Request):
         body = {}
     dev_id = (body.get("id") or "").strip()
     removed = 0
+    # ⚠️ 這一處**刻意不下放 to_thread**(技術債 4-1 的例外,2026-12-06)。
+    # `_PAIR_LOCK` 是 `threading.Lock`,不是 `asyncio.Lock`:在持有它的
+    # 期間 `await` 等於把一顆同步鎖留在事件圈手上讓出控制權 —— 另一個
+    # coroutine(例如同時進來的 /pair/issue)一旦跑到 `with _PAIR_LOCK`
+    # 就會「同步地」阻塞整個事件圈,等的又是只有自己讓回去才放的鎖,
+    # 直接死鎖,比它要修的 30 秒卡頓嚴重得多。
+    # 這裡被包在鎖內的只有單列 UPDATE(`_account_device_revoke`),而且
+    # 迴圈長度是「同一短 id 的 token 數」= 實際上 1 筆,風險可接受。
+    # 真要還這條債得先把 `_PAIR_LOCK` 換成 asyncio 鎖(它同時被同步與
+    # async 兩邊用),那是獨立一條債,不在機械遷移的範圍。
     with _PAIR_LOCK:
         for t in [t for t in _DEVICE_TOKENS if _short_hash(t) == dev_id]:
             dev = _DEVICE_TOKENS.pop(t, None)
@@ -12518,7 +12588,7 @@ async def _hosts_watch_loop() -> None:
                 _hosts_push_save(hosts)       # 第一次:只建立基準
                 _log_event("hosts_watch_seeded", hosts=len(hosts))
                 continue
-            if not _devices():
+            if not (await asyncio.to_thread(_devices)):
                 _hosts_push_save(hosts)       # 沒裝置可推,但基準要跟上
                 continue
             # **一定要帶 host_id。** 這條推播會扇出給**所有**註冊過的裝置
@@ -17076,7 +17146,19 @@ async def _stream_agent(sid: str, argv: list, cwd: str, fail_label: str,
         # Isolated dispatch: reclaim the worktree if the agent left it clean.
         if sub.get("worktree"):
             await _cleanup_worktree(sid, sub)
-        _subsession_persist(sid)   # issue #5: flush transcript + resume target
+        # issue #5: flush transcript + resume target
+        #
+        # 2026-12-06:這句原本是同步的,「一定寫到」是結構性保證 —— 它是
+        # resume target(`cc_session`)唯一的落盤點,寫不到就恢復不了。改成
+        # await 之後,關機/取消時 await 會被打斷 → 整段跳過。所以保留
+        # to_thread(熱路徑不凍事件圈),但把取消那條路補上同步 fallback。
+        # 註:上面的 `_cleanup_worktree` 本來就是 await,所以帶 worktree 的
+        # dispatch 在 main 上就已經不保證了;這裡只把保證補回來,不減少。
+        try:
+            await asyncio.to_thread(_subsession_persist, sid)
+        except asyncio.CancelledError:
+            _subsession_persist(sid)    # 取消路徑:寧可凍一瞬也不准掉 resume
+            raise
         # M23: push when a dispatched CC/Codex task finishes, so the app surfaces
         # it even when backgrounded (Telegram is the fallback now, not the primary
         # signal). Fire-and-forget; failures are swallowed inside push_notify.
@@ -17701,7 +17783,8 @@ async def persona_messages(persona: str, request: Request, limit: int = 100):
     if persona not in PERSONAS:
         raise HTTPException(status_code=404, detail="unknown persona")
     _, home = PERSONAS[persona]
-    return {"messages": _persona_history(home, max(1, min(limit, 500)))}
+    return {"messages": (await asyncio.to_thread(
+        _persona_history, home, max(1, min(limit, 500))))}
 
 
 # ───────────────────────── ccsess remote Claude Code sessions ──────────────
@@ -22052,8 +22135,9 @@ async def tg_mirror_event(request: Request):
     basis = "|".join((session, str(body.get("chat_id") or ""),
                       str(body.get("thread_id") or ""), anchor, role, chash))
     mid = "tgm-" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:24]
-    _, ok = _canon_add(session, role, content, attachments, mid=mid,
-                       created_at=ts, push=False)
+    _, ok = await asyncio.to_thread(
+        _canon_add, session, role, content, attachments, mid=mid,
+        created_at=ts, push=False)
     _log_event("tg_mirror_event", session=session, role=role, stored=ok,
                mid=mid, event_type=str(body.get("event_type") or ""),
                content_chars=len(content), attachment_count=len(attachments))
@@ -23264,7 +23348,7 @@ async def _hp_choices_watcher():
     while True:
         await asyncio.sleep(_HP_CHOICES_POLL_SECS)
         try:
-            _hp_choices_scan()
+            await asyncio.to_thread(_hp_choices_scan)
         except Exception as e:  # noqa: BLE001
             _log_event("hp_choices_watcher_error", error=str(e)[:160])
 
@@ -23296,12 +23380,15 @@ async def _cc_approval_watcher():
                         continue                     # 同一個 prompt,已建過
                     ask_sig = _cc_ask_sig(prompt)
                     if (active and ask_sig and active.get("ask_sig") == ask_sig
-                            and _cc_approval_update(active["aid"], name, prompt)):
+                            and (await asyncio.to_thread(
+                                _cc_approval_update, active["aid"], name,
+                                prompt))):
                         # 同一個 ask 的下一題 → 就地換內容,不過期、不重建、不重推
                         active["sig"] = sig
                         try:
                             _cc_cards_feed_approval(
-                                name, _approval_get_row(active["aid"]) or {})
+                                name, (await asyncio.to_thread(
+                                    _approval_get_row, active["aid"])) or {})
                         except Exception as e:  # noqa: BLE001
                             _log_event("cc_cards_feed_error", error=str(e)[:160])
                         _log_event("cc_approval_question_advanced", session=name,
@@ -23310,24 +23397,28 @@ async def _cc_approval_watcher():
                                    q_total=prompt.get("q_total"))
                         continue
                     if active:
-                        _cc_approval_set_status(active["aid"], "expired")
+                        await asyncio.to_thread(
+                            _cc_approval_set_status, active["aid"], "expired")
                         try:
                             _cc_cards_feed_approval(
-                                name, _approval_get_row(active["aid"]) or {},
+                                name, (await asyncio.to_thread(
+                                    _approval_get_row, active["aid"])) or {},
                                 resolved="expired")
                         except Exception as e:  # noqa: BLE001
                             _log_event("cc_cards_feed_error", error=str(e)[:160])
                     # 記憶體沒有(常見於重啟後)→ 先認領 DB 既有的同一 prompt
                     # pending 列,別另建新 aid 讓 App 手上的舊 aid 變孤兒(按了
                     # 吃 409、TUI 收不到鍵)。認領到就沿用該 aid,不重推。
-                    adopted = _cc_find_pending_aid(name, sig)
+                    adopted = await asyncio.to_thread(
+                        _cc_find_pending_aid, name, sig)
                     if adopted:
                         _CC_APPROVAL_ACTIVE[name] = {"aid": adopted, "sig": sig,
                                                      "ask_sig": ask_sig}
                         _log_event("cc_approval_adopted", session=name,
                                    approval_id=adopted)
                         continue
-                    aid = _cc_approval_create(name, prompt)
+                    aid = await asyncio.to_thread(
+                        _cc_approval_create, name, prompt)
                     _CC_APPROVAL_ACTIVE[name] = {"aid": aid, "sig": sig,
                                                  "ask_sig": ask_sig}
                     opts = " / ".join(str(o.get("label") or "")[:20]
@@ -23338,15 +23429,18 @@ async def _cc_approval_watcher():
                     try:
                         # A3:CC 卡片流補齊 — pending → approval 卡(三 provider
                         # 同一組 wire shape,見 carddigest.ApprovalCardMixin)。
-                        _cc_cards_feed_approval(name, _approval_get_row(aid) or {})
+                        _cc_cards_feed_approval(name, (await asyncio.to_thread(
+                            _approval_get_row, aid)) or {})
                     except Exception as e:  # noqa: BLE001
                         _log_event("cc_cards_feed_error", error=str(e)[:160])
                     _log_event("cc_approval_created", session=name,
                                approval_id=aid)
                 elif active:
                     # prompt 消失(TUI 上被回掉/回合結束)→ 記錄過期,feed 不留殭屍
-                    rec = _approval_get_row(active["aid"]) or {}
-                    _cc_approval_set_status(active["aid"], "expired")
+                    rec = (await asyncio.to_thread(
+                        _approval_get_row, active["aid"])) or {}
+                    await asyncio.to_thread(
+                        _cc_approval_set_status, active["aid"], "expired")
                     try:
                         _cc_cards_feed_approval(name, rec, resolved="expired")
                     except Exception as e:  # noqa: BLE001
@@ -23723,7 +23817,8 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
             # A1:meta.approval 統一物件 — 由 watcher 建的 DB 列對回。watcher
             # 巡週期 1.5s,prompt 剛出現的窄縫可能還沒有列 → 只給 prompt。
             active = _CC_APPROVAL_ACTIVE.get(name)
-            d = _approval_get_row(str(active.get("aid"))) if active else None
+            d = (await asyncio.to_thread(
+                _approval_get_row, str(active.get("aid")))) if active else None
             if d and d.get("status") == "pending":
                 meta["approval"] = d
         out.append({"id": f"claude_code:{name}", "provider": "claude_code", "title": name,
@@ -23733,7 +23828,7 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
                     "capabilities": caps, "meta": meta})
     # A1(spec §7-5):hermes persona 有 pending 待審 → waiting_approval +
     # meta.approval 統一物件(之前恆 idle 是 spec 點名的缺口)。
-    hp_pending = _hermes_pending_by_session()
+    hp_pending = await asyncio.to_thread(_hermes_pending_by_session)
     for mid, (disp, _home) in PERSONAS.items():
         read_state = await asyncio.to_thread(_persona_read_state, mid)
         pend = hp_pending.get(f"hermes:{mid}")
@@ -23785,7 +23880,8 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
                 # A1:疊上統一欄位(session_id/provider/kind/status…)。options
                 # 相容期保留記憶體版 — 現行 app 以 style=="deny" 判拒絕鍵;
                 # method/thread_id 為 codex 專屬欄位,照舊(A4 收斂)。
-                drow = _approval_get_row(str(pub.get("id") or ""))
+                drow = await asyncio.to_thread(
+                    _approval_get_row, str(pub.get("id") or ""))
                 if drow:
                     pub = {**drow,
                            **{k: pub[k] for k in ("method", "thread_id", "q_index", "q_total") if k in pub},
@@ -23846,7 +23942,7 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
                                             timeout=10.0)
             # 待審中的 session 要看得出來(同 hermes/codex 線的 §7-5):
             # 沒有這個,exec 審批一來 app 只看到 idle,使用者完全不知道在等他。
-            oc_pending = _openclaw_pending_by_session()
+            oc_pending = await asyncio.to_thread(_openclaw_pending_by_session)
             for row in (res or {}).get("sessions", [])[:20]:
                 v2 = openclaw_provider.session_v2_row(row)
                 pend = oc_pending.get(v2["id"])
@@ -24120,7 +24216,7 @@ def _roster_summary_text(raw: str) -> str:
     return cjk_text.clip(t, _ROSTER_SUMMARY_CHARS)
 
 
-def _roster_enrich(ids: list) -> dict:
+def _roster_enrich(ids: list, defer: list | None = None) -> dict:
     """一口氣撈每條 session 的 (updated_ts, last_turn_summary)。
 
     單一 ro 連線 + 走 idx_event_session_seq,整包 roster 一次 build 只開一條
@@ -24134,6 +24230,15 @@ def _roster_enrich(ids: list) -> dict:
 
     讀路徑永遠不等 LLM —— roster 是 3 秒心跳的 SSE 來源,在這裡 await 網路
     會讓整條訂閱抖(而且 textgen 沒設定時每一輪都白等)。
+
+    `defer`(2026-12-06,to_thread 遷移的回歸修補):本函式從 `_roster_build`
+    下放到 `asyncio.to_thread` 之後,**不能再自己呼 `_turn_summary_schedule`**
+    —— 那支第一件事是 `asyncio.get_running_loop()`,池執行緒沒有 running
+    loop,`except RuntimeError: return` 會讓它在 `_TURN_SUMMARY_TRIED.add()`
+    與 `create_task()` 之前**每次都安靜 return**,結果是 S3 的 LLM 摘要一筆
+    都不生成、一行 log 都不留。呼叫端傳一個 list 進來(`defer`)就改成只
+    蒐集 `(rid, raw_material)`,排程由事件圈那端做。
+    `defer is None` = 同步呼叫端(測試/未來的同圈呼叫),照舊就地排程。
     """
     import sqlite3
     out = {i: (0.0, "") for i in ids}
@@ -24173,7 +24278,10 @@ def _roster_enrich(ids: list) -> dict:
                         better = _turn_summary_cached(rid, raw_material)
                         summary = better or text
                         if not better:
-                            _turn_summary_schedule(rid, raw_material)
+                            if defer is None:
+                                _turn_summary_schedule(rid, raw_material)
+                            else:
+                                defer.append((rid, raw_material))
                         break
                 out[rid] = (ts, summary)
         finally:
@@ -24219,7 +24327,13 @@ async def _roster_build(request: Request) -> dict:
     base = await v2_sessions(request)
     rows = base.get("sessions") or []
     remote = getattr(getattr(request, "state", None), "console_remote", False) is True
-    enrich = {} if remote else _roster_enrich([str(r.get("id") or "") for r in rows])
+    # `_roster_enrich` 跑在池執行緒(那裡沒有 running loop),所以摘要排程
+    # 一律帶回這裡做 —— 見 `_roster_enrich` 的 `defer` 說明。
+    defer: list = []
+    enrich = {} if remote else (await asyncio.to_thread(
+        _roster_enrich, [str(r.get("id") or "") for r in rows], defer))
+    for _rid, _raw in defer:
+        _turn_summary_schedule(_rid, _raw)
     out = []
     for r in rows:
         rid = str(r.get("id") or "")
@@ -24361,7 +24475,7 @@ async def v2_session_approve(session_id: str, request: Request):
             raise http_err(403, "SCOPE_FORBIDDEN", "只能處理本對話顯示的核准項目")
         if index is not None and (type(body["expected_q_index"]) is not int or body["expected_q_index"] != index):
             raise http_err(409, "STALE_QUESTION", "題目已更新，請重新確認")
-        current = _approval_get_row(uni_aid)
+        current = await asyncio.to_thread(_approval_get_row, uni_aid)
         if not current or (current.get("expires_at") and _expires_passed(current["expires_at"])):
             raise http_err(409, "APPROVAL_NOT_PENDING", "核准已失效")
         target = ("codex:" + _codex_thread_from_v2_session_id(session_id)
@@ -24634,7 +24748,8 @@ async def _v2_persona_input(session: str, session_id: str, body: dict,
     inflight_entry = None
     if client_id:
         # 冪等(與 v1 同款):已完成 → replayed;進行中 → in_flight,不重跑。
-        prior = _canon_reply_for_client(session, client_id)
+        prior = await asyncio.to_thread(
+            _canon_reply_for_client, session, client_id)
         if prior is not None:
             return {"ok": True, "session_id": session_id, "replayed": True}
         async with _APP_TURN_INFLIGHT_LOCK:
@@ -25495,7 +25610,8 @@ async def _cc_card_seed(store, name: str, workdir: str):
     active = _CC_APPROVAL_ACTIVE.get(name)
     if active:
         try:
-            rec = _approval_get_row(str(active.get("aid") or ""))
+            rec = await asyncio.to_thread(
+                _approval_get_row, str(active.get("aid") or ""))
             if rec and rec.get("status") == "pending":
                 _cc_cards_feed_approval(name, rec)
         except Exception as e:  # noqa: BLE001
@@ -26540,7 +26656,8 @@ async def _hp_card_digest(session: str):
             d.seed_messages(msgs)
             # A3 冷載:pending approval 從 DB 對回(與 cc/cx seed 同精神)——
             # 卡誕生時沒人訂閱這條的話,feed 是 no-op,全靠這裡補。
-            pend = _hermes_pending_by_session().get(f"hermes:{session}")
+            hp_rows = await asyncio.to_thread(_hermes_pending_by_session)
+            pend = hp_rows.get(f"hermes:{session}")
             if pend:
                 d.handle_approval(pend)
         except Exception as e:  # noqa: BLE001
@@ -27261,7 +27378,7 @@ async def _cc2_approval_reconcile_startup():
     """重啟對帳(照 _agent_call_reconcile_startup 的開機收尾模式)。刻意
     **不看** CC_SDK_PROVIDER 旗標:旗標事後關掉,殘留的 pending 列一樣
     答不了,一樣要收。"""
-    _cc2_reconcile_orphan_approvals()
+    await asyncio.to_thread(_cc2_reconcile_orphan_approvals)
 
 
 # ═══ v2 統一 session 操作表(rename / archive / history)═══════════════════
@@ -28109,7 +28226,8 @@ async def guest_suggest(token: str, request: Request):
         finally:
             con.close()
     await asyncio.to_thread(_write)
-    _guest_cards_feed(sid, _approval_get_row(aid) or {})
+    _guest_cards_feed(sid, (await asyncio.to_thread(
+        _approval_get_row, aid)) or {})
     try:
         _approval_push(aid, "訪客擬稿", text[:120], sid)
     except Exception as e:  # noqa: BLE001
@@ -28613,7 +28731,7 @@ async def v2_app_thread_rebind(thread_id: str, request: Request):
     if result.get("changed"):
         binding = result["binding"]
         previous = result.get("previous") or None
-        _event_append(thread_id, "thread.rebound", {
+        await asyncio.to_thread(_event_append, thread_id, "thread.rebound", {
             "app_thread_id": thread_id,
             "from": ({"provider": previous["provider"],
                       "provider_thread_id": previous["provider_thread_id"],
@@ -28746,9 +28864,11 @@ async def v2_app_thread_transfer(thread_id: str, request: Request):
         "prompt_chars": handoff["prompt_chars"],
     }
     if result.get("changed"):
-        _event_append(thread_id, "thread.transferred", {
-            "app_thread_id": thread_id, "reason": "transfer", **transfer_meta,
-        }, external_id=f"thread.transferred:{new_binding['id']}")
+        await asyncio.to_thread(
+            _event_append, thread_id, "thread.transferred", {
+                "app_thread_id": thread_id, "reason": "transfer",
+                **transfer_meta,
+            }, external_id=f"thread.transferred:{new_binding['id']}")
     _log_event("thread_transferred", session=thread_id,
                from_session=source_session, to_session=new_session_id,
                turns=handoff["turns"], truncated=handoff["truncated"])
@@ -29209,7 +29329,7 @@ async def t3_orchestrator_create(request: Request):
 @app.get("/app/v3/orchestrator/delegations/{delegation_id}")
 async def t3_orchestrator_get(delegation_id: str, request: Request):
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise http_err(404, "DELEGATION_NOT_FOUND", "unknown delegation")
     return {"ok": True, "delegation": _delegation_public(
@@ -29228,7 +29348,7 @@ async def t3_orchestrator_await(delegation_id: str, request: Request):
     deadline = time.monotonic() + timeout
     terminal = {"idle", "done", "failed", "archived", "cancelled", "denied", "expired"}
     while True:
-        row = _delegation_get(delegation_id)
+        row = await asyncio.to_thread(_delegation_get, delegation_id)
         if not row:
             raise http_err(404, "DELEGATION_NOT_FOUND", "unknown delegation")
         runtime = await _delegation_runtime_status(row)
@@ -29515,7 +29635,7 @@ async def _orch_mcp_active_delegations() -> list:
     用 runtime 狀態而不是 registry 靜態 status —— 靜態欄位不保證回寫,
     拿它記帳會把「做完但沒改欄位」的舊單永久算成活的,配額就鎖死了。"""
     out = []
-    for row in _delegation_rows(limit=200):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=200)):
         d = dict(row)
         if (d.get("created_via") or "") != ORCH_MCP_CREATED_VIA:
             continue
@@ -29558,13 +29678,14 @@ async def _orch_tool_open_thread(request: Request, args: dict) -> dict:
         request.headers.get("authorization", ""), body))
     d = (res or {}).get("delegation") or {}
     session_id = _orch_mcp_session_id(provider, d)
-    seq = _event_append(session_id, "thread.delegated",
-                        {"delegation_id": d.get("id"),
-                         "work_order": d.get("work_order"),
-                         "provider": provider,
-                         "parent_persona": ORCH_MCP_PARENT,
-                         "created_via": ORCH_MCP_CREATED_VIA},
-                        external_id=f"orchmcp:{d.get('id')}")
+    seq = await asyncio.to_thread(
+        _event_append, session_id, "thread.delegated",
+        {"delegation_id": d.get("id"),
+         "work_order": d.get("work_order"),
+         "provider": provider,
+         "parent_persona": ORCH_MCP_PARENT,
+         "created_via": ORCH_MCP_CREATED_VIA},
+        external_id=f"orchmcp:{d.get('id')}")
     _log_event("orch_mcp_open_thread", provider=provider,
                delegation=str(d.get("id") or ""),
                work_order=str(d.get("work_order") or ""))
@@ -29638,7 +29759,8 @@ async def _orch_tool_status(args: dict) -> dict:
     if not session_id:
         raise http_err(400, "ORCH_MCP_BAD_REQUEST", "session_id required")
     _v2_card_source(session_id)   # 驗 id 形狀/存在(壞 provider 400、未知 404)
-    return {"ok": True, **_orch_event_status(session_id)}
+    return {"ok": True, **(await asyncio.to_thread(
+        _orch_event_status, session_id))}
 
 
 async def _orch_tool_wait_idle(args: dict) -> dict:
@@ -29653,7 +29775,7 @@ async def _orch_tool_wait_idle(args: dict) -> dict:
     timeout = max(1.0, min(600.0, timeout))
     deadline = time.monotonic() + timeout
     while True:
-        st = _orch_event_status(session_id)
+        st = await asyncio.to_thread(_orch_event_status, session_id)
         # idle = 回合結束;blocked = 對方在等輸入/核准 —— 不會自己前進,
         # 繼續等只會等到逾時,直接把球交回編排方(phase 會說明原因)。
         if st.get("phase") in ("idle", "blocked"):
@@ -30980,7 +31102,7 @@ async def _gm_on_request(req: dict):
         # 正規化成契約形狀 —— 直接塞 ACP 原形會讓 app 畫出空白按鈕(見該函式)。
         "options": _gm_normalize_options(options),
     }
-    if not _gm_approval_insert(record):
+    if not (await asyncio.to_thread(_gm_approval_insert, record)):
         return {"outcome": {"outcome": "cancelled"}}
 
     loop = asyncio.get_running_loop()
@@ -31002,7 +31124,7 @@ async def _gm_on_request(req: dict):
     try:
         approve = await asyncio.wait_for(fut, timeout=_GM_PERM_TIMEOUT)
     except asyncio.TimeoutError:
-        _gm_approval_set_status(aid, "expired")
+        await asyncio.to_thread(_gm_approval_set_status, aid, "expired")
         # 卡片流那張也要收尾 —— 不收的話對話頁會留一張還能按的 pending 卡,
         # 按了才吃 409(同 `_approvals_expire` 的 A3 教訓)。
         _gm_resolve_approval_card(key, record, "expired")
@@ -31013,8 +31135,14 @@ async def _gm_on_request(req: dict):
     except asyncio.CancelledError:
         # B2 waiter RAII:ACP 流死亡/回合被取消 → waiter 消亡也不准留懸空卡。
         # mark expired 會連動 approval.resolved 廣播(所有端收卡)。
-        _gm_approval_set_status(aid, "expired")
+        #
+        # 順序刻意是「先收卡片、再寫 DB」(2026-12-06 改):DB 那句已經是
+        # `await`,而在 CancelledError 處理器裡 await 是會被再次打斷的
+        # (關機/重複 cancel)。被打斷就 raise 出去 → 後面的卡片收尾整段
+        # 跳過 → 對話頁留一張還能按的 pending 卡。卡片收尾是純記憶體、
+        # 冪等、不會被打斷,放前面沒有任何代價。
         _gm_resolve_approval_card(key, record, "expired")
+        await asyncio.to_thread(_gm_approval_set_status, aid, "expired")
         _log_event("gemini_permission_waiter_died", approval_id=aid, tool=tool)
         raise
     finally:
@@ -31024,13 +31152,13 @@ async def _gm_on_request(req: dict):
         # allow 選項一定存在(上面已經擋過沒有的情況)。
         opt = (approve["optionId"] if isinstance(approve, dict)
                else _gm_pick_option(options, True)) or ""
-        _gm_approval_set_status(aid, "approved")
+        await asyncio.to_thread(_gm_approval_set_status, aid, "approved")
         _gm_resolve_approval_card(key, record, "approved")
         _gm_perm_card(key, f"✅ 已放行「{tool}」。")
         _log_event("gemini_permission_approved", approval_id=aid, tool=tool,
                    option=opt)
         return {"outcome": {"outcome": "selected", "optionId": opt}}
-    _gm_approval_set_status(aid, "denied")
+    await asyncio.to_thread(_gm_approval_set_status, aid, "denied")
     _gm_resolve_approval_card(key, record, "denied")
     _gm_perm_card(key, f"⛔ 已駁回「{tool}」。")
     # 有 reject 選項就明確選它;沒有就回 cancelled —— ACP 的 cancelled 本身
@@ -31728,7 +31856,7 @@ async def _gk_on_request(req: dict):
         # _gm_normalize_options 是純函式,ACP options 兩家同形,直接共用)。
         "options": _gm_normalize_options(options),
     }
-    if not _gk_approval_insert(record):
+    if not (await asyncio.to_thread(_gk_approval_insert, record)):
         return {"outcome": {"outcome": "cancelled"}}
 
     loop = asyncio.get_running_loop()
@@ -32370,7 +32498,7 @@ async def _oce_on_request(req: dict):
         # _gm_normalize_options 是純函式,ACP options 三家同形,共用一份)。
         "options": _gm_normalize_options(options),
     }
-    if not _oce_approval_insert(record):
+    if not (await asyncio.to_thread(_oce_approval_insert, record)):
         return {"outcome": {"outcome": "cancelled"}}
 
     loop = asyncio.get_running_loop()
@@ -33878,7 +34006,8 @@ async def cron_toggle(job_id: str, action: str, request: Request):
 @app.get("/reports")
 async def reports(request: Request, limit: int = 20):
     _check_auth(request)
-    return {"reports": _reports(max(1, min(limit, 50)))}
+    return {"reports": (await asyncio.to_thread(
+        _reports, max(1, min(limit, 50))))}
 
 
 # ───────────────────────── versioned app API (M20) ─────────────────────────
@@ -34234,7 +34363,9 @@ async def app_auth_apple(request: Request):
         ).strip()
     display_name = str(display_name or "").strip() or None
     email = str(body.get("email") or claims.get("email") or "").strip() or None
-    user = _account_upsert_user(apple_user_id, email=email, display_name=display_name)
+    user = await asyncio.to_thread(
+        _account_upsert_user, apple_user_id, email=email,
+        display_name=display_name)
     session_token, expires_at = _account_session_create(apple_user_id)
     _log_event("apple_auth_success",
                apple_user_hash=_short_hash(apple_user_id),
@@ -34957,7 +35088,9 @@ async def app_usage(request: Request):
 @app.get("/app/v1/account")
 async def app_account(request: Request, include_revoked: bool = False):
     user = _account_user_from_request(request)
-    devices = _account_devices_for_user(user["apple_user_id"], include_revoked=include_revoked)
+    devices = await asyncio.to_thread(
+        _account_devices_for_user, user["apple_user_id"],
+        include_revoked=include_revoked)
     return {
         "user": _account_public_user(user),
         "devices": [_account_public_device(d) for d in devices],
@@ -34968,10 +35101,12 @@ async def app_account(request: Request, include_revoked: bool = False):
 @app.post("/app/v1/devices/{device_id}/revoke")
 async def app_revoke_account_device(device_id: str, request: Request):
     user = _account_user_from_request(request)
-    device = _account_device_by_id(user["apple_user_id"], device_id)
+    device = await asyncio.to_thread(
+        _account_device_by_id, user["apple_user_id"], device_id)
     if not device:
         raise HTTPException(status_code=404, detail="unknown device")
-    revoked = _account_device_revoke(user["apple_user_id"], device_id)
+    revoked = await asyncio.to_thread(
+        _account_device_revoke, user["apple_user_id"], device_id)
     token = device.get("device_token")
     if revoked and token:
         with _PAIR_LOCK:
@@ -34994,8 +35129,9 @@ async def app_sessions(request: Request):
 async def app_delegations(request: Request, parent_persona: str = "",
                           status: str = "", task_code: str = "", limit: int = 50):
     _check_auth(request)
-    rows = _delegation_rows(limit=limit, parent_persona=parent_persona,
-                             status=status, task_code=task_code)
+    rows = await asyncio.to_thread(
+        _delegation_rows, limit=limit, parent_persona=parent_persona,
+        status=status, task_code=task_code)
     out = []
     for row in rows:
         out.append(_delegation_public(row, await _delegation_runtime_status(row)))
@@ -35005,7 +35141,7 @@ async def app_delegations(request: Request, parent_persona: str = "",
 @app.get("/app/v1/delegations/{delegation_id}")
 async def app_delegation_get(delegation_id: str, request: Request):
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise HTTPException(status_code=404, detail="unknown delegation")
     return {"delegation": _delegation_public(row, await _delegation_runtime_status(row))}
@@ -35014,7 +35150,7 @@ async def app_delegation_get(delegation_id: str, request: Request):
 @app.post("/app/v1/delegations/{delegation_id}/input")
 async def app_delegation_input(delegation_id: str, request: Request):
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise HTTPException(status_code=404, detail="unknown delegation")
     d = dict(row)
@@ -35034,7 +35170,9 @@ async def app_delegation_input(delegation_id: str, request: Request):
                                              cwd=d.get("cwd"))
         except Exception as e:  # noqa: BLE001
             _codex_http_error(e)
-        _delegation_update(d["id"], status="running", updated_at=time.time(), last_error="")
+        await asyncio.to_thread(
+            _delegation_update, d["id"], status="running",
+            updated_at=time.time(), last_error="")
         return {"ok": True, "delegation_id": d["id"], "work_order": d.get("work_order"),
                 "provider": "codex", "thread_id": thread_id,
                 "turn": (res or {}).get("turn")}
@@ -35059,7 +35197,9 @@ async def app_delegation_input(delegation_id: str, request: Request):
         if saved:
             text += "\n\n[附件已存到本機,請用 Read 讀取/檢視]\n" + "\n".join(saved)
         await _cc_paste_text(name, text)
-        _delegation_update(d["id"], status="running", updated_at=time.time(), last_error="")
+        await asyncio.to_thread(
+            _delegation_update, d["id"], status="running",
+            updated_at=time.time(), last_error="")
         return {"ok": True, "delegation_id": d["id"], "work_order": d.get("work_order"),
                 "provider": "claude_code", "session_name": name}
     raise HTTPException(status_code=400, detail="unsupported delegation provider")
@@ -35071,7 +35211,7 @@ async def app_delegation_report(delegation_id: str, request: Request):
     不靠 watcher 猜。body {summary, files?, verification?, status?}。id 或工號皆可。
     status=done/idle → 標完成並回流「已完成」;failed → 失敗;其餘 → 進度回報。"""
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise HTTPException(status_code=404, detail="unknown delegation")
     d = dict(row)
@@ -35089,7 +35229,7 @@ async def app_delegation_report(delegation_id: str, request: Request):
         fields["status"] = "idle"
     elif status_in in ("failed", "running"):
         fields["status"] = status_in
-    _delegation_update(d["id"], **fields)
+    await asyncio.to_thread(_delegation_update, d["id"], **fields)
     d["meta"] = json.dumps(meta, ensure_ascii=False)
     if "status" in fields:
         d["status"] = fields["status"]
@@ -35143,7 +35283,7 @@ async def app_delegation_create(request: Request):
     parent_dlg_id = ""
     depth = 0
     if parent_delegation_ref:
-        prow = _delegation_get(parent_delegation_ref)
+        prow = await asyncio.to_thread(_delegation_get, parent_delegation_ref)
         if not prow:
             raise HTTPException(status_code=400, detail="unknown parent_delegation")
         pd = dict(prow)
@@ -35152,8 +35292,9 @@ async def app_delegation_create(request: Request):
         if depth > 2:
             raise HTTPException(status_code=400,
                                 detail="delegation chain too deep (max depth 2)")
+        sib_rows = await asyncio.to_thread(_delegation_rows, limit=200)
         running_children = sum(
-            1 for r in _delegation_rows(limit=200)
+            1 for r in sib_rows
             if _delegation_meta(dict(r)).get("parent_delegation") == parent_dlg_id
             and dict(r).get("status") == "running")
         if running_children >= 3:
@@ -35264,7 +35405,7 @@ async def app_delegation_create(request: Request):
         "subtask_code": subtask_code,
     }
     try:
-        _delegation_insert(row)
+        await asyncio.to_thread(_delegation_insert, row)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"delegation registry write failed: {e}")
     _registry_register(
@@ -35321,7 +35462,7 @@ async def app_post_persona_report(request: Request):
         # {label,url}(http/https 驗過才收),點了開連結(StudioLinkRouter)。
         "actions": _report_actions_normalize(body.get("actions")),
     }
-    rid = _report_upsert(session, report)
+    rid = await asyncio.to_thread(_report_upsert, session, report)
     return {"ok": True, "id": rid}
 
 
@@ -35379,8 +35520,9 @@ async def app_get_reports(session: str, request: Request, limit: int = 20,
         raise http_err(400, "SESSION_NOT_FOUND", "unknown persona session")
     limit = max(1, min(int(limit or 20), 100))
     _sync_persona_reports(session, max(limit, 50))
-    rows = _report_events(session, limit, newest_first=True,
-                          include_diagnostics=include_diagnostics)
+    rows = await asyncio.to_thread(
+        _report_events, session, limit, newest_first=True,
+        include_diagnostics=include_diagnostics)
     return {"reports": [{
         "id": r["id"], "session": session, "label": r["label"] or "",
         "name": r["name"] or "", "ts": r["ts"],
@@ -35402,7 +35544,8 @@ async def app_get_meetings(request: Request, limit: int = 50):
     limit = max(1, min(int(limit or 50), 200))
     items = []
     for pid in list(PERSONAS.keys()):
-        for r in _report_events(pid, max(limit, 50), newest_first=True):
+        for r in (await asyncio.to_thread(
+            _report_events, pid, max(limit, 50), newest_first=True)):
             if (r.get("external_source") or "") != "meeting-recorder":
                 continue
             items.append({
@@ -35421,7 +35564,7 @@ async def app_get_report(report_id: str, request: Request):
     report_events.id / external_id / `rep-<id>` / `card-hp-rep-<id>` 四形
     (app 從人格卡片流拿到的是卡片 id,直接原樣打過來即可)。"""
     _check_auth(request)
-    r = _report_lookup(report_id)
+    r = await asyncio.to_thread(_report_lookup, report_id)
     if not r:
         raise http_err(404, "REPORT_NOT_FOUND", "no such report")
     return {"report": r}
@@ -35464,7 +35607,7 @@ async def app_get_messages(session: str, request: Request, limit: int = 200):
         return await _openclaw_v1_messages(session, limit)
     if session not in PERSONAS:
         raise http_err(400, "SESSION_NOT_FOUND", "unknown session")
-    out = _canon_messages(session, limit)
+    out = await asyncio.to_thread(_canon_messages, session, limit)
     _, home = PERSONAS[session]
     # 同一則訊息會在兩個來源各留一份:
     # - assistant:app 回合寫 canonical(正文+〈🔧 執行步驟〉摺疊附錄、帶
@@ -35487,7 +35630,7 @@ async def app_get_messages(session: str, request: Request, limit: int = 200):
     _turn_started = _session_turn_started_at(session)
     def _tg_quarantined(m) -> bool:
         return _tg_assistant_in_quarantine(_turn_started, m["role"], m["ts"] or 0)
-    for m in _persona_history(home, limit):
+    for m in (await asyncio.to_thread(_persona_history, home, limit)):
         if _tg_dup(m) or _tg_quarantined(m):
             continue
         out.append({"id": f"tg-{m['ts']}", "role": m["role"], "content": m["content"],
@@ -36365,7 +36508,7 @@ async def app_v2_read_get(session: str, request: Request):
     _check_auth(request)
     if session not in PERSONAS:
         raise http_err(400, "SESSION_NOT_FOUND", "unknown session")
-    rows = _read_cursor_rows(session)
+    rows = await asyncio.to_thread(_read_cursor_rows, session)
     return {"session": session, "cursors": rows,
             "global": _read_cursor_global(rows)}
 
@@ -36379,7 +36522,7 @@ async def app_v2_read_post(request: Request):
     同步已讀狀態 — 未讀從此有伺服器真相,不再是各裝置本地計數器瞎猜。"""
     _check_auth(request)
     body = await _json_body(request)
-    return _read_cursor_write(body)
+    return await asyncio.to_thread(_read_cursor_write, body)
 
 
 @app.post("/app/v2/sessions/{session_id}/read")
@@ -36917,7 +37060,8 @@ async def personas_list(request: Request):
     # (auto 模式對兩個 provider 都回 True,會讓沒設 env 的 Hermes 主機被劫持)。
     if _dashboard_active_provider() == "openclaw":
         return {"personas": await _openclaw_v1_personas()}
-    rows = {r[0]: r for r in _personas_db_rows()}
+    db_rows = await asyncio.to_thread(_personas_db_rows)
+    rows = {r[0]: r for r in db_rows}
     out = []
     for pid, (disp, home) in _PERSONAS_BUILTIN.items():
         r = rows.pop(pid, None)
@@ -36960,7 +37104,7 @@ async def personas_create(request: Request):
     if not name:
         raise HTTPException(status_code=400, detail="name required")
 
-    existing = _persona_row_get(pid)
+    existing = await asyncio.to_thread(_persona_row_get, pid)
     if pid in PERSONAS or (existing and not existing[4]):
         raise http_err(409, "PERSONA_EXISTS", "persona id already in use")
     home = _persona_home_from_body(body)
@@ -36974,7 +37118,7 @@ async def personas_create(request: Request):
     if not os.path.isdir(home):
         raise HTTPException(status_code=400,
                             detail=f"persona home not found: {home}")
-    _persona_row_upsert(pid, name, home, 1, 0)
+    await asyncio.to_thread(_persona_row_upsert, pid, name, home, 1, 0)
     _personas_reload()
     _log_event("persona_created", id=pid, home=home,
                provisioned=bool(description))
@@ -36987,7 +37131,7 @@ async def personas_patch(pid: str, request: Request):
     enabled=true also un-deletes, so DELETE is reversible from the app."""
     _check_auth(request)
     body = await request.json()
-    row = _persona_row_get(pid)
+    row = await asyncio.to_thread(_persona_row_get, pid)
     builtin = _PERSONAS_BUILTIN.get(pid)
     if row is None and builtin is None:
         raise http_err(404, "PERSONA_NOT_FOUND", "unknown persona")
@@ -37014,7 +37158,9 @@ async def personas_patch(pid: str, request: Request):
         deleted = False if enabled else cur_deleted
     else:
         enabled, deleted = cur_enabled, cur_deleted
-    _persona_row_upsert(pid, name, home, 1 if enabled else 0, 1 if deleted else 0)
+    await asyncio.to_thread(
+        _persona_row_upsert, pid, name, home,
+        1 if enabled else 0, 1 if deleted else 0)
     _personas_reload()
     _log_event("persona_patched", id=pid, enabled=enabled, deleted=deleted)
     return _persona_public(pid, name, home, enabled and not deleted, deleted)
@@ -37025,13 +37171,13 @@ async def personas_delete(pid: str, request: Request):
     """Soft delete: the row is kept (deleted=1, enabled=0) and the persona
     drops out of routing; PATCH {"enabled": true} restores it."""
     _check_auth(request)
-    row = _persona_row_get(pid)
+    row = await asyncio.to_thread(_persona_row_get, pid)
     builtin = _PERSONAS_BUILTIN.get(pid)
     if row is None and builtin is None:
         raise http_err(404, "PERSONA_NOT_FOUND", "unknown persona")
     name = (row[1] if row else None) or (builtin[0] if builtin else pid)
     home = (row[2] if row else None) or (builtin[1] if builtin else HOME_ROOT)
-    _persona_row_upsert(pid, name, home, 0, 1)
+    await asyncio.to_thread(_persona_row_upsert, pid, name, home, 0, 1)
     _personas_reload()
     _log_event("persona_deleted", id=pid)
     return {"ok": True}
@@ -37290,7 +37436,8 @@ async def app_post_message(request: Request):
     # before it saw the reply), replay that reply — do NOT re-run the turn or
     # repeat its side effects (e.g. creating the calendar event twice).
     if not dry_run and client_id:
-        prior = _canon_reply_for_client(session, client_id)
+        prior = await asyncio.to_thread(
+            _canon_reply_for_client, session, client_id)
         if prior is not None:
             async def replay_agen():
                 done_sent = False
@@ -37841,6 +37988,24 @@ def _openclaw_pending_by_session() -> dict:
     return out
 
 
+def _approvals_expire_feed(aid: str, sid: str, rec: dict) -> None:
+    """過期卡的卡片流收尾。**只准在事件圈上跑** —— `SessionCardStore`
+    檔頭明寫「單事件圈,不需要鎖」,而 `_push` 做 `self.seq += 1`(非原子)
+    並對每個訂閱者呼 `asyncio.Event.set()`(非 thread-safe)。
+    由 `_approvals_expire` 經 `_MAIN_LOOP.call_soon_threadsafe` 排進來。"""
+    try:
+        if sid.startswith("hermes:"):
+            _hp_cards_feed_approval(sid, rec, resolved="expired")
+        elif sid.startswith("claude_code:"):
+            _cc_cards_feed_approval(sid.split(":", 1)[1], rec,
+                                    resolved="expired")
+        elif sid.startswith("openclaw:"):
+            _oc_cards_feed_approval(sid.split(":", 1)[1], rec,
+                                    resolved="expired")
+    except Exception as e:  # noqa: BLE001
+        _log_event("approval_expire_feed_error", id=aid, error=str(e)[:160])
+
+
 def _approvals_expire(con):
     now = time.time()
     # A3:過期不只翻 DB 狀態,存在中的卡片流也要同卡收尾(不然 pending 卡
@@ -37860,22 +38025,28 @@ def _approvals_expire(con):
         # 呼叫端(各 pending 掃描/清單端點)本來就在本函式返回後立刻 commit,
         # 提前無害。
         con.commit()
+    # 卡片流收尾一律排回主事件圈(2026-12-06):本函式的呼叫端有七處已經
+    # 走 `asyncio.to_thread`(`_hermes_pending_by_session`、`_approval_list_db`
+    # …,其中五處在 main 上就是如此),在池執行緒裡直接動 `SessionCardStore`
+    # 違反該檔「單事件圈,不需要鎖」的前提。同圈呼叫也安全:排到下一輪跑。
+    # 用的是 `_report_notice_create` 早就在用的同一個家法(_MAIN_LOOP +
+    # call_soon_threadsafe),不是為這裡新發明的機制。
+    loop = _MAIN_LOOP
     for aid, title, sid in stale:
         rec = {"id": aid, "title": title}
         sid = str(sid or "")
+        if sid.startswith("openclaw:"):
+            # 這筆記憶體簿記留在原地(dict.pop 在 GIL 下是原子的),只有
+            # 卡片庫那段才需要回單圈 —— 延後 pop 會讓已過期的 approval 多
+            # 活一個 tick,決議路由可能在那一瞬間還撈得到 method。
+            _OC_APPROVAL_METHODS.pop(aid, None)
         _approval_resolved_broadcast(aid, "expired")   # waiter RAII:過期即廣播
-        try:
-            if sid.startswith("hermes:"):
-                _hp_cards_feed_approval(sid, rec, resolved="expired")
-            elif sid.startswith("claude_code:"):
-                _cc_cards_feed_approval(sid.split(":", 1)[1], rec,
-                                        resolved="expired")
-            elif sid.startswith("openclaw:"):
-                _OC_APPROVAL_METHODS.pop(aid, None)
-                _oc_cards_feed_approval(sid.split(":", 1)[1], rec,
-                                        resolved="expired")
-        except Exception as e:  # noqa: BLE001
-            _log_event("approval_expire_feed_error", id=aid, error=str(e)[:160])
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(_approvals_expire_feed, aid, sid, rec)
+        else:
+            # 沒有事件圈(單元測試直呼、啟動前的同步路徑)→ 就地做,
+            # 這時本來就只有一條執行緒在跑。
+            _approvals_expire_feed(aid, sid, rec)
 
 
 # B4 (issue #9): an approval that never expires pends forever if the phone
@@ -37914,7 +38085,7 @@ async def _approval_persona_relay(aid: str, status: str, key: str):
     """決定 → persona 指令注入。expired/逾時不注入(沒人做決定就不該有動作)。"""
     if status == "expired" or not key:
         return
-    d = _approval_get_row(aid)
+    d = await asyncio.to_thread(_approval_get_row, aid)
     sid = str((d or {}).get("session_id") or "")
     if not sid.startswith("hermes:"):
         return
@@ -38056,14 +38227,14 @@ async def register_device(request: Request):
     token = (b.get("token") or "").strip()
     if not token:
         raise HTTPException(status_code=400, detail="missing token")
-    _device_add(token, b.get("platform") or "ios")
-    return {"ok": True, "devices": len(_devices())}
+    await asyncio.to_thread(_device_add, token, b.get("platform") or "ios")
+    return {"ok": True, "devices": len(await asyncio.to_thread(_devices))}
 
 
 @app.get("/app/v1/devices")
 async def list_devices(request: Request):
     _check_auth(request)
-    return {"count": len(_devices())}
+    return {"count": len(await asyncio.to_thread(_devices))}
 
 
 @app.post("/app/v1/push/register")
@@ -38088,11 +38259,12 @@ async def push_register(request: Request):
     personas = b.get("personas")
     if personas is not None and not isinstance(personas, list):
         raise HTTPException(status_code=400, detail="personas must be a list or null")
-    _device_add(token, b.get("platform") or "ios")
+    await asyncio.to_thread(_device_add, token, b.get("platform") or "ios")
     prefs = _push_pref_set(token,
                            preview=b.get("preview") is not False,
                            personas=personas)
-    return {"ok": True, "devices": len(_devices()), "prefs": prefs,
+    n_dev = len(await asyncio.to_thread(_devices))
+    return {"ok": True, "devices": n_dev, "prefs": prefs,
             "apns_configured": apns_configured()}
 
 
@@ -38223,7 +38395,7 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
     if not key and "approve" not in b and str(
             b.get("decision") or b.get("status") or b.get("action") or "").strip():
         b = {**b, "approve": _approval_bool_from_body(b)}
-    d = _approval_get_row(aid)
+    d = await asyncio.to_thread(_approval_get_row, aid)
     # 冪等收據(2026-11-04,抄 t3code「重送只回收據」):已決的審批再被
     # POST 一次 —— 推播點一次、app 裡又點一次、兩台裝置同時按 —— 第二下
     # 原本會掉進各 provider 分支換來 409「already decided」,使用者看到的
@@ -38253,14 +38425,15 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
         st = await _cc_status_core(name)
         prompt = st.get("prompt")
         if not prompt or not active or active.get("aid") != aid:
-            _cc_approval_set_status(aid, "expired")
+            await asyncio.to_thread(_cc_approval_set_status, aid, "expired")
             raise HTTPException(status_code=409, detail="already decided or expired")
         if d.get("kind") == "notice" or prompt.get("semantic") == "notice":
             # Onboarding cancel-only notice(本分支):先於 explicit_choice 攔,
             # 兩者互斥——notice 沒有可選項,只有一顆 cancel。
             if (d.get("kind") != "notice" or prompt.get("semantic") != "notice"
                     or _cc_prompt_sig(d) != _cc_prompt_sig(prompt)):
-                _cc_approval_set_status(aid, "expired")
+                await asyncio.to_thread(
+                    _cc_approval_set_status, aid, "expired")
                 raise http_err(409, "PROMPT_STALE", "onboarding is no longer open")
             # Shipped CC card clients send only an approve bool. For this
             # single-action notice either value means cancel, never Continue.
@@ -38275,7 +38448,8 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
                                    or (d.get("meta") or {}).get("requires_explicit_choice"))
             if explicit_choice:
                 if _cc_prompt_sig(prompt) != _cc_prompt_sig(d):
-                    _cc_approval_set_status(aid, "expired")
+                    await asyncio.to_thread(
+                        _cc_approval_set_status, aid, "expired")
                     raise http_err(409, "PROMPT_STALE", "the permission request has changed")
                 if not key:
                     raise http_err(400, "EXPLICIT_CHOICE_REQUIRED",
@@ -38296,7 +38470,7 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
                 await _cc_key_core(name, key, expected_prompt_sig=_cc_prompt_sig(d))
             else:
                 await _cc_key_core(name, key)
-        _cc_approval_set_status(aid, decision)
+        await asyncio.to_thread(_cc_approval_set_status, aid, decision)
         _CC_APPROVAL_ACTIVE.pop(name, None)
         try:
             # A3:決定發生時也要收尾卡片流(同一決定路徑,三 provider 一致)。
@@ -38470,7 +38644,8 @@ async def dispatch(request: Request):
     # 完整 config(含 api_key)只放記憶體,供追問 resume 重建 env;絕不持久化。
     if spawn_cfg:
         _spawn_secret_put(sid, spawn_cfg)
-    _subsession_persist(sid)   # issue #5: registered rows survive a restart
+    # issue #5: registered rows survive a restart
+    await asyncio.to_thread(_subsession_persist, sid)
     _registry_register(sid, provider="dispatch", name=task[:40],
                        purpose=(body.get("purpose") or "").strip() or task[:200],
                        cls=reg_cls, parent=reg_parent)
@@ -38933,7 +39108,7 @@ async def _dashboard_sessions():
     except Exception as e:  # noqa: BLE001
         _log_event("dashboard_cc_failed", error=str(e)[:160])
         degraded.append("claude_code")
-    hp = _hermes_pending_by_session()
+    hp = await asyncio.to_thread(_hermes_pending_by_session)
     p_w = sum(1 for mid in PERSONAS if f"hermes:{mid}" in hp)
     p_i = len(PERSONAS) - p_w
     cx_w = cx_i = 0
@@ -39055,12 +39230,12 @@ async def app_dashboard(request: Request):
     return {"generated_at": datetime.now(timezone.utc).isoformat(),
             "weather": weather,
             "oracle": _dashboard_oracle(),
-            "approvals": _dashboard_approvals(),
+            "approvals": (await asyncio.to_thread(_dashboard_approvals)),
             "sessions": sessions,
             "agents": agents,
             "health": {"gateways": gateways,
                        "apns_configured": apns_configured(),
-                       "devices": len(_devices())}}
+                       "devices": len((await asyncio.to_thread(_devices)))}}
 
 
 @app.get("/app/v1/agents/auth")
@@ -43813,7 +43988,7 @@ async def _reseed_cc_resume_pins():
     _log_event("cc_resume_pins_reseeded", count=n)
     # 同源盲窗:`_CC_APPROVAL_ACTIVE` 也是行程內狀態,重啟即清空 → watcher
     # 首巡前的空窗會把 App 手上舊 aid 的 CC 審核決議打成 409。先從 DB 灌回。
-    _cc_reseed_approvals_from_db()
+    await asyncio.to_thread(_cc_reseed_approvals_from_db)
 
 
 @app.on_event("startup")

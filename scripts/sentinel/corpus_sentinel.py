@@ -189,8 +189,11 @@ def report() -> int:
 
     measured = {
         "private_leak.tracked_files": len(_git_tracked(root)),
+        # `[(,]`:直接呼叫與 `asyncio.to_thread(_event_append, …)` 兩種形狀
+        # 都要配到(2026-12-06 技術債 4-1 把事件圈上的 sqlite 全下放執行緒)。
+        # 這一行要跟 tests/test_event_taxonomy_b1.py 的同名掃描保持一致。
         "event_taxonomy.event_append_literals": len(set(re.findall(
-            r"_event_append\(\s*[^,]+,\s*\"([a-z_.]+)\"", bridge_src))),
+            r"_event_append[(,]\s*[^,]+,\s*\"([a-z_.]+)\"", bridge_src))),
         "event_taxonomy.milestone_sink_literals": len(set(re.findall(
             r"sink\(\s*sid,\s*\"([a-z_.]+)\"", card_src))),
         "event_taxonomy.ring_push_literals": len(set(re.findall(

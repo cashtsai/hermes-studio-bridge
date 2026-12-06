@@ -46,9 +46,14 @@ class TestRegistryCompleteness(unittest.TestCase):
     """
 
     def test_event_append_literals_registered(self):
-        # _event_append(session, "literal", …) 的字面型別
+        # _event_append(session, "literal", …) 的字面型別。
+        # `[(,]` 兩種呼叫形狀都要配到:直接呼叫 `_event_append(session, "x"`,
+        # 以及下放執行緒的 `asyncio.to_thread(_event_append, session, "x"`
+        # (2026-12-06 技術債 4-1 把事件圈上的 sqlite 全改成後者 —— 只認
+        # `_event_append(` 的話,這個哨兵會從 7 個型別掉到 4 個,正是它
+        # 檔頭警告的「regex 腐化」)。
         types = set(re.findall(
-            r"_event_append\(\s*[^,]+,\s*\"([a-z_.]+)\"", _src("bridge.py")))
+            r"_event_append[(,]\s*[^,]+,\s*\"([a-z_.]+)\"", _src("bridge.py")))
         corpus_sentinel.require("event_taxonomy.event_append_literals", len(types),
                                 detail="(regex 還配得到 _event_append 的字面型別嗎?)")
         allowed = set(bridge.EVENT_PERSISTED) | set(bridge.EVENT_PERSIST_ONLY)

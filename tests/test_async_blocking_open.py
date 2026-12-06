@@ -1,4 +1,4 @@
-"""`async def` 裡的同步 `open()` 只准變少,不准變多。
+"""`async def` 裡的同步阻塞 I/O 只准變少,不准變多 —— `open()` 與 sqlite 各一條棘輪。
 
 ## 為什麼要這條守門(2026-11-20 事故)
 
@@ -27,6 +27,38 @@ bridge 卡死 17.5 小時。`sample` 顯示 **20 條 uvloop 檔案 I/O 執行緒
 先問自己:這個路徑有沒有可能落在網路磁碟、使用者空間檔案系統、或是
 agent 餵進來的任意位置?會的話**不要用同步 open**。真的只是固定的本機
 小檔(console 資產、設定檔),把數字 +1 並在這裡寫一行理由。
+
+## 第二條棘輪:`async def` 裡的同步 sqlite(2026-12-06 加)
+
+同一種病的另一半,病徵不同。sqlite 的連線都開 `timeout=30`,所以**一個
+慢 writer 就是把事件圈凍 30 秒** —— 不是池子耗盡,是整條迴圈停住:
+所有端點、所有 SSE、看門狗探活,一起停。64 條執行緒池救不了,因為
+同步呼叫根本沒進池。
+
+為什麼要**另外**一條規則、不能靠上面那條:PR #167 當時只掃「`async def`
+體內直接 `sqlite3.connect`」,掃完歸零就以為收完了。但真正的大宗是
+**間接**的 —— helper 自己開連線(`_approval_get_row`、`_delegation_rows`、
+`_devices`…),從 async 體裡直接呼叫它一樣凍 30 秒。重掃出 104 處,
+2026-12-06 全數下放 `asyncio.to_thread`,只留 1 處刻意的例外。
+
+所以這一條認的是「async 體內直接呼叫一個自己開 sqlite 連線的同步函式」,
+而不只是裸 `sqlite3.connect`。`await asyncio.to_thread(helper, …)` 不算
+(那正是我們要的寫法)。
+
+## sqlite 那條要加新的一處該怎麼辦
+
+**先別加。** 預設答案是 `await asyncio.to_thread(helper, …)` —— helper
+本來就自己開連線、自己在 `finally` 關,包起來不會拆掉任何交易。
+正當的例外只有兩類,都要把 SQLITE_BASELINE +1 並在**碼內**寫下理由:
+
+1. **包在同步鎖(`threading.Lock`)區塊內**:那裡 await 會把同步鎖留在
+   事件圈手上讓出控制權,換來死鎖,比它要修的卡頓更糟。
+2. **取消路徑上的收尾寫入 fallback**:`except asyncio.CancelledError:` /
+   `finally:` 裡的 await 會被再次打斷(關機、重複 cancel),一打斷就
+   `raise` 出去 → 那筆寫入整段跳過。原本是同步、「一定寫到」是結構性
+   保證的地方,正路照走 to_thread,只在取消那條分支留一句同步呼叫。
+   (2026-12-06 加:`_stream_agent` 的 `_subsession_persist` 就是這類 ——
+   它是 resume target 唯一的落盤點。)
 """
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
 import ast
@@ -42,6 +74,18 @@ SRC = os.path.join(ROOT, "bridge.py")
 #: 2026-12-05 還掉一處:cc_session_stream 的 transcript 整檔同步讀改走
 #: to_thread 讀尾(技術債 4-2)→ 23 降 22。
 BASELINE = 22
+
+#: 2026-12-06 凍結。**只准往下調。** 現在的兩處(兩類例外各一):
+#: 1. `pair_revoke` 的 `_account_device_revoke`,被包在 `with _PAIR_LOCK:`
+#:    (`threading.Lock`)內 —— 持有同步鎖時 await 會讓出事件圈卻不放鎖,
+#:    另一個 coroutine 跑到同一個 `with` 就同步阻塞整圈等一把不會放的鎖,
+#:    直接死鎖。
+#: 2. `_stream_agent` 的 `_subsession_persist`,只在
+#:    `except asyncio.CancelledError:` 分支裡同步呼叫(正路照走 to_thread)
+#:    —— 取消時 await 會被再次打斷,而這是 resume target 唯一的落盤點,
+#:    「一定寫到」本來是結構性保證,不能因為下放而降級成「可能不寫」。
+#: 兩處的理由都同時寫在 bridge.py 該處的碼內註解。
+SQLITE_BASELINE = 2
 
 
 def _blocking_opens(path: str) -> list[tuple[int, str]]:
@@ -79,6 +123,88 @@ def _blocking_opens(path: str) -> list[tuple[int, str]]:
     return found
 
 
+def _own_body_calls(node: ast.AST) -> list[tuple[str, ast.Call]]:
+    """這個函式**自己**體內呼叫的名字(不下鑽巢狀 def / lambda)。
+
+    巢狀的 def/lambda 不算,因為那些是「之後才跑」的碼 —— 典型就是
+    `await asyncio.to_thread(lambda: _foo())`,那正是我們要的寫法。
+    comprehension 與 f-string **算**:它們就地求值,躲在裡面一樣會凍。
+    """
+    out: list[tuple[str, ast.Call]] = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_FunctionDef(self, node):
+            pass
+
+        def visit_AsyncFunctionDef(self, node):
+            pass
+
+        def visit_Lambda(self, node):
+            pass
+
+        def visit_Call(self, node):
+            name = getattr(node.func, "id", None)
+            if name is None:
+                attr = getattr(node.func, "attr", None)
+                val = getattr(getattr(node.func, "value", None), "id", None)
+                name = f"{val}.{attr}" if (attr and val) else None
+            if name:
+                out.append((name, node))
+            self.generic_visit(node)
+
+    for stmt in node.body:
+        Visitor().visit(stmt)
+    return out
+
+
+#: 開連線的原語。`_conn()` 是本檔自家的 helper,`sqlite3.connect` 是裸用。
+_DB_PRIMITIVES = frozenset({"_conn", "sqlite3.connect"})
+
+
+def _blocking_sqlite(path: str) -> list[tuple[int, str, str]]:
+    """`async def` 體內直接碰 sqlite 的位置 → (行號, async 函式, 被叫的名字)。
+
+    認兩種:直接開連線,以及**呼叫一個自己開連線的同步函式**。後者才是
+    2026-12-06 掃出 104 處的那一大宗 —— #167 只掃前者,所以掃完歸零卻
+    什麼都沒修完。`await asyncio.to_thread(helper, …)` 不算(helper 在那裡
+    是當引數傳的 Name,不是 Call)。
+    """
+    with open(path, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+
+    sync_defs: dict[str, list[ast.FunctionDef]] = {}
+
+    class Collect(ast.NodeVisitor):
+        def visit_FunctionDef(self, node):
+            sync_defs.setdefault(node.name, []).append(node)
+            self.generic_visit(node)
+
+    Collect().visit(tree)
+
+    # 只看一層:函式**自己**的體內開連線。刻意不做遞移閉包 —— 閉包會把
+    # `_check_auth` 這種「深處某條分支才碰 DB」的東西全部拉進來(實測 424
+    # 處),噪音大到棘輪沒人看得懂,反而會被整條停用。
+    db_helpers = {
+        name for name, nodes in sync_defs.items()
+        if any(call_name in _DB_PRIMITIVES
+               for node in nodes
+               for call_name, _ in _own_body_calls(node))
+    }
+
+    found: list[tuple[int, str, str]] = []
+
+    class Visitor(ast.NodeVisitor):
+        def visit_AsyncFunctionDef(self, node):
+            for name, call in _own_body_calls(node):
+                if name in db_helpers or name in _DB_PRIMITIVES:
+                    found.append((call.lineno, node.name, name))
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    found.sort()
+    return found
+
+
 class AsyncBlockingOpenRatchetTests(unittest.TestCase):
 
     def test_count_never_grows(self):
@@ -105,6 +231,69 @@ class AsyncBlockingOpenRatchetTests(unittest.TestCase):
             len(hits), BASELINE,
             f"實際只剩 {len(hits)} 處,低於 BASELINE={BASELINE} —— "
             f"請把 BASELINE 調成 {len(hits)}(棘輪只准往前轉)")
+
+    def test_sqlite_count_never_grows(self):
+        """`async def` 體內直接碰 sqlite:只准變少。
+
+        連線一律 `timeout=30` → 一個慢 writer 把整條事件圈凍 30 秒,
+        所有端點 + 所有 SSE + 看門狗探活一起停(「bridge 塞住不是掛掉」
+        整個家族的根)。正解固定是 `await asyncio.to_thread(helper, …)`。
+        """
+        hits = _blocking_sqlite(SRC)
+        self.assertLessEqual(
+            len(hits), SQLITE_BASELINE,
+            "async def 裡直接碰 sqlite 的地方變多了。\n"
+            "新增的位置:\n  "
+            + "\n  ".join(f"bridge.py:{ln} 在 {fn}() 呼叫 {helper}()"
+                          for ln, fn, helper in hits[SQLITE_BASELINE:])
+            + "\n改成 `await asyncio.to_thread(" + "helper, …)` ——"
+              " helper 本來就自己開連線、自己在 finally 關,包起來不會拆掉"
+              "任何交易。\n真的不能下放(唯一正當理由:包在 threading.Lock"
+              " 區塊內,await 會死鎖),把 SQLITE_BASELINE +1 並在碼內"
+              "寫下理由。")
+
+    def test_sqlite_baseline_is_not_stale(self):
+        """同 `test_baseline_is_not_stale`:債還完了就要把數字調下來。
+
+        留空額 = 棘輪鬆掉,下一處新債會安靜地溜進來。2026-12-06 把 104
+        處收到只剩 1 處,就是靠這條逼著把數字一起調。
+        """
+        hits = _blocking_sqlite(SRC)
+        self.assertGreaterEqual(
+            len(hits), SQLITE_BASELINE,
+            f"實際只剩 {len(hits)} 處,低於 SQLITE_BASELINE="
+            f"{SQLITE_BASELINE} —— 請把 SQLITE_BASELINE 調成 {len(hits)}"
+            "(棘輪只准往前轉)")
+
+    def test_sqlite_detector_actually_detects(self):
+        """偵測器自己的守門 —— 不然棘輪可能是「永遠 0 處」的假綠。
+
+        2026-12-06 的教訓:#167 的掃描只認裸 `sqlite3.connect`,全檔歸零
+        所以當時以為收完了,實際還有 104 處走 helper 的間接路徑。偵測器
+        若悄悄失效(例如 `_own_body_calls` 改壞),上面兩條會變成兩句
+        廢話。這裡用合成碼確認它抓得到間接呼叫、且不誤判 to_thread。
+        """
+        import tempfile
+        src = (
+            "import sqlite3\n"
+            "def _helper():\n"
+            "    con = sqlite3.connect('x')\n"
+            "    con.close()\n"
+            "async def bad():\n"
+            "    _helper()\n"
+            "async def good():\n"
+            "    await asyncio.to_thread(_helper)\n"
+            "async def bad_in_comprehension():\n"
+            "    return [r for r in _helper()]\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "synthetic.py")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(src)
+            hits = _blocking_sqlite(path)
+        self.assertEqual([fn for _ln, fn, _h in hits],
+                         ["bad", "bad_in_comprehension"],
+                         f"偵測器抓錯了:{hits}")
 
     def test_media_store_never_opens_virtual_mounts(self):
         """同一場事故的另一半防線,放在這裡一起看守。
