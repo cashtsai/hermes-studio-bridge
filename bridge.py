@@ -19505,17 +19505,28 @@ def _cc_spawn_flags(name: str, model_done: bool) -> list[str]:
     return argv
 
 
+_CC_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
+
+
 def _cc_cli_version() -> tuple | None:
     """這台 `claude` 的版本 tuple(例:(2, 1, 337));問不到回 None。
-    一個行程只問一次 —— CLI 不會在行程生命週期內換版。"""
+    一個行程只問一次 —— CLI 不會在行程生命週期內換版。
+
+    先走**零成本**那條:官方安裝器把 `claude` 做成指向
+    `~/.local/share/claude/versions/<version>` 的 symlink,版本就在路徑裡。
+    只有解不出來才 fork 一次 `claude --version` —— `_cc_native_hooks` 是同步
+    函式、跑在 event loop 上,能不 fork 就不 fork(實測 0.25s/次)。
+    """
     if _CC_CLI_VERSION_CACHE:
         return _CC_CLI_VERSION_CACHE[0]
     parsed = None
     try:
-        out = subprocess.run([CLAUDE_BIN, "--version"], capture_output=True,
-                             text=True, timeout=5).stdout
-        head = (out or "").strip().split()[0]          # "2.1.337 (Claude Code)"
-        parsed = tuple(int(x) for x in head.split(".")[:3])
+        m = _CC_VERSION_RE.match(os.path.basename(os.path.realpath(CLAUDE_BIN)))
+        if not m:
+            out = subprocess.run([CLAUDE_BIN, "--version"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            m = _CC_VERSION_RE.match((out or "").strip())  # "2.1.337 (Claude Code)"
+        parsed = tuple(int(g) for g in m.groups()) if m else None
     except Exception as _exc:  # noqa: BLE001
         _log_exc("_cc_cli_version", _exc, expected=True)
         parsed = None
