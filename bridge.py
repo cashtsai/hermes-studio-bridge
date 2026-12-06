@@ -37988,7 +37988,6 @@ def _approvals_expire_feed(aid: str, sid: str, rec: dict) -> None:
             _cc_cards_feed_approval(sid.split(":", 1)[1], rec,
                                     resolved="expired")
         elif sid.startswith("openclaw:"):
-            _OC_APPROVAL_METHODS.pop(aid, None)
             _oc_cards_feed_approval(sid.split(":", 1)[1], rec,
                                     resolved="expired")
     except Exception as e:  # noqa: BLE001
@@ -38024,6 +38023,11 @@ def _approvals_expire(con):
     for aid, title, sid in stale:
         rec = {"id": aid, "title": title}
         sid = str(sid or "")
+        if sid.startswith("openclaw:"):
+            # 這筆記憶體簿記留在原地(dict.pop 在 GIL 下是原子的),只有
+            # 卡片庫那段才需要回單圈 —— 延後 pop 會讓已過期的 approval 多
+            # 活一個 tick,決議路由可能在那一瞬間還撈得到 method。
+            _OC_APPROVAL_METHODS.pop(aid, None)
         _approval_resolved_broadcast(aid, "expired")   # waiter RAII:過期即廣播
         if loop is not None and loop.is_running():
             loop.call_soon_threadsafe(_approvals_expire_feed, aid, sid, rec)
