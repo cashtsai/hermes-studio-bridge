@@ -4640,7 +4640,8 @@ def _delegation_get(delegation_id: str):
 async def _t3_legacy_projection_startup():
     """Seed the additive v3 projection without making startup fragile."""
     try:
-        rows = [dict(row) for row in _delegation_rows(limit=1000)]
+        src_rows = await asyncio.to_thread(_delegation_rows, limit=1000)
+        rows = [dict(row) for row in src_rows]
         result = t3code_runtime.project_legacy_delegations(CANON_DB, rows)
         _log_event("t3code_legacy_projection", **result)
     except Exception as _exc:  # noqa: BLE001
@@ -4720,7 +4721,7 @@ async def _delegation_runtime_status(row) -> str:
 
 async def _delegation_app_sessions() -> list:
     out = []
-    for row in _delegation_rows(limit=50):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=50)):
         st = await _delegation_runtime_status(row)
         d = _delegation_public(row, st)
         out.append({
@@ -4742,7 +4743,7 @@ async def _delegation_app_sessions() -> list:
 
 async def _delegation_v2_sessions() -> list:
     out = []
-    for row in _delegation_rows(limit=50):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=50)):
         st = await _delegation_runtime_status(row)
         d = _delegation_public(row, st)
         caps = ["input", "attachments", "replay", "follow"]
@@ -4801,7 +4802,7 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
     if parent_dlg:
         # CC↔CX 互調:結果注回父 delegation 的 session(喚醒父代理繼續),
         # 不再往人格灌(避免雙份)。
-        prow = _delegation_get(parent_dlg)
+        prow = await asyncio.to_thread(_delegation_get, parent_dlg)
         if prow:
             p = dict(prow)
             note = f"[子任務 {wo} {status_txt}] " + (summary.strip()[:800] or title)
@@ -4827,7 +4828,7 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
         sid = (tk.get("pocket") or {}).get("session_id") or ""
         if sid:
             lines += ["", f"接手:{sid}"]
-        _report_upsert(parent, {
+        await asyncio.to_thread(_report_upsert, parent, {
             "label": "委派任務", "name": f"dlg-{str(d.get('id') or '')[:12]}",
             "content": "\n".join(lines), "ts": time.time(),
             "external_source": "delegation",
@@ -4847,7 +4848,7 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
 
 async def _delegation_codex_completed(tid: str, outcome: str, err_msg: str = "") -> None:
     """codex turn/completed → 對應委派 running→idle/failed 一次性回流。"""
-    for row in _delegation_rows(limit=200):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=200)):
         d = dict(row)
         if d.get("provider") != "codex":
             continue
@@ -4857,8 +4858,10 @@ async def _delegation_codex_completed(tid: str, outcome: str, err_msg: str = "")
             return                       # 只在 running→完成 的轉換回流一次
         failed = outcome == "failed"
         new_status = "failed" if failed else "idle"
-        _delegation_update(d["id"], status=new_status, updated_at=time.time(),
-                           last_error=(err_msg[:300] if failed else ""))
+        await asyncio.to_thread(
+            _delegation_update, d["id"], status=new_status,
+            updated_at=time.time(),
+            last_error=(err_msg[:300] if failed else ""))
         d["status"] = new_status
         await _delegation_notify(d, "done" if outcome == "completed" else outcome,
                                  summary=(err_msg if failed else ""))
@@ -4874,7 +4877,7 @@ async def _delegation_cc_watcher():
     while True:
         await asyncio.sleep(15.0)
         try:
-            for row in _delegation_rows(limit=100):
+            for row in (await asyncio.to_thread(_delegation_rows, limit=100)):
                 d = dict(row)
                 if d.get("provider") != "claude_code":
                     continue
@@ -4887,13 +4890,15 @@ async def _delegation_cc_watcher():
                 if st in ("running", "waiting_approval"):
                     _DLG_CC_IDLE.pop(d["id"], None)
                     if d.get("status") == "created":
-                        _delegation_update(d["id"], status="running",
-                                           updated_at=time.time())
+                        await asyncio.to_thread(
+                            _delegation_update, d["id"], status="running",
+                            updated_at=time.time())
                     continue
                 if st == "failed":
-                    _delegation_update(d["id"], status="failed",
-                                       updated_at=time.time(),
-                                       last_error="cc session not running")
+                    await asyncio.to_thread(
+                        _delegation_update, d["id"], status="failed",
+                        updated_at=time.time(),
+                        last_error="cc session not running")
                     d["status"] = "failed"
                     await _delegation_notify(d, "failed",
                                              summary="CC session 掛了(tmux 不在)")
@@ -4902,8 +4907,9 @@ async def _delegation_cc_watcher():
                 n = _DLG_CC_IDLE.get(d["id"], 0) + 1
                 _DLG_CC_IDLE[d["id"]] = n
                 if n >= 2 and d.get("status") == "running":
-                    _delegation_update(d["id"], status="idle",
-                                       updated_at=time.time())
+                    await asyncio.to_thread(
+                        _delegation_update, d["id"], status="idle",
+                        updated_at=time.time())
                     d["status"] = "idle"
                     await _delegation_notify(d, "done")
                     _DLG_CC_IDLE.pop(d["id"], None)
@@ -29212,7 +29218,7 @@ async def t3_orchestrator_create(request: Request):
 @app.get("/app/v3/orchestrator/delegations/{delegation_id}")
 async def t3_orchestrator_get(delegation_id: str, request: Request):
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise http_err(404, "DELEGATION_NOT_FOUND", "unknown delegation")
     return {"ok": True, "delegation": _delegation_public(
@@ -29231,7 +29237,7 @@ async def t3_orchestrator_await(delegation_id: str, request: Request):
     deadline = time.monotonic() + timeout
     terminal = {"idle", "done", "failed", "archived", "cancelled", "denied", "expired"}
     while True:
-        row = _delegation_get(delegation_id)
+        row = await asyncio.to_thread(_delegation_get, delegation_id)
         if not row:
             raise http_err(404, "DELEGATION_NOT_FOUND", "unknown delegation")
         runtime = await _delegation_runtime_status(row)
@@ -29518,7 +29524,7 @@ async def _orch_mcp_active_delegations() -> list:
     用 runtime 狀態而不是 registry 靜態 status —— 靜態欄位不保證回寫,
     拿它記帳會把「做完但沒改欄位」的舊單永久算成活的,配額就鎖死了。"""
     out = []
-    for row in _delegation_rows(limit=200):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=200)):
         d = dict(row)
         if (d.get("created_via") or "") != ORCH_MCP_CREATED_VIA:
             continue
@@ -29561,13 +29567,14 @@ async def _orch_tool_open_thread(request: Request, args: dict) -> dict:
         request.headers.get("authorization", ""), body))
     d = (res or {}).get("delegation") or {}
     session_id = _orch_mcp_session_id(provider, d)
-    seq = _event_append(session_id, "thread.delegated",
-                        {"delegation_id": d.get("id"),
-                         "work_order": d.get("work_order"),
-                         "provider": provider,
-                         "parent_persona": ORCH_MCP_PARENT,
-                         "created_via": ORCH_MCP_CREATED_VIA},
-                        external_id=f"orchmcp:{d.get('id')}")
+    seq = await asyncio.to_thread(
+        _event_append, session_id, "thread.delegated",
+        {"delegation_id": d.get("id"),
+         "work_order": d.get("work_order"),
+         "provider": provider,
+         "parent_persona": ORCH_MCP_PARENT,
+         "created_via": ORCH_MCP_CREATED_VIA},
+        external_id=f"orchmcp:{d.get('id')}")
     _log_event("orch_mcp_open_thread", provider=provider,
                delegation=str(d.get("id") or ""),
                work_order=str(d.get("work_order") or ""))
@@ -29641,7 +29648,8 @@ async def _orch_tool_status(args: dict) -> dict:
     if not session_id:
         raise http_err(400, "ORCH_MCP_BAD_REQUEST", "session_id required")
     _v2_card_source(session_id)   # 驗 id 形狀/存在(壞 provider 400、未知 404)
-    return {"ok": True, **_orch_event_status(session_id)}
+    return {"ok": True, **(await asyncio.to_thread(
+        _orch_event_status, session_id))}
 
 
 async def _orch_tool_wait_idle(args: dict) -> dict:
@@ -29656,7 +29664,7 @@ async def _orch_tool_wait_idle(args: dict) -> dict:
     timeout = max(1.0, min(600.0, timeout))
     deadline = time.monotonic() + timeout
     while True:
-        st = _orch_event_status(session_id)
+        st = await asyncio.to_thread(_orch_event_status, session_id)
         # idle = 回合結束;blocked = 對方在等輸入/核准 —— 不會自己前進,
         # 繼續等只會等到逾時,直接把球交回編排方(phase 會說明原因)。
         if st.get("phase") in ("idle", "blocked"):
@@ -34997,8 +35005,9 @@ async def app_sessions(request: Request):
 async def app_delegations(request: Request, parent_persona: str = "",
                           status: str = "", task_code: str = "", limit: int = 50):
     _check_auth(request)
-    rows = _delegation_rows(limit=limit, parent_persona=parent_persona,
-                             status=status, task_code=task_code)
+    rows = await asyncio.to_thread(
+        _delegation_rows, limit=limit, parent_persona=parent_persona,
+        status=status, task_code=task_code)
     out = []
     for row in rows:
         out.append(_delegation_public(row, await _delegation_runtime_status(row)))
@@ -35008,7 +35017,7 @@ async def app_delegations(request: Request, parent_persona: str = "",
 @app.get("/app/v1/delegations/{delegation_id}")
 async def app_delegation_get(delegation_id: str, request: Request):
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise HTTPException(status_code=404, detail="unknown delegation")
     return {"delegation": _delegation_public(row, await _delegation_runtime_status(row))}
@@ -35017,7 +35026,7 @@ async def app_delegation_get(delegation_id: str, request: Request):
 @app.post("/app/v1/delegations/{delegation_id}/input")
 async def app_delegation_input(delegation_id: str, request: Request):
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise HTTPException(status_code=404, detail="unknown delegation")
     d = dict(row)
@@ -35037,7 +35046,9 @@ async def app_delegation_input(delegation_id: str, request: Request):
                                              cwd=d.get("cwd"))
         except Exception as e:  # noqa: BLE001
             _codex_http_error(e)
-        _delegation_update(d["id"], status="running", updated_at=time.time(), last_error="")
+        await asyncio.to_thread(
+            _delegation_update, d["id"], status="running",
+            updated_at=time.time(), last_error="")
         return {"ok": True, "delegation_id": d["id"], "work_order": d.get("work_order"),
                 "provider": "codex", "thread_id": thread_id,
                 "turn": (res or {}).get("turn")}
@@ -35062,7 +35073,9 @@ async def app_delegation_input(delegation_id: str, request: Request):
         if saved:
             text += "\n\n[附件已存到本機,請用 Read 讀取/檢視]\n" + "\n".join(saved)
         await _cc_paste_text(name, text)
-        _delegation_update(d["id"], status="running", updated_at=time.time(), last_error="")
+        await asyncio.to_thread(
+            _delegation_update, d["id"], status="running",
+            updated_at=time.time(), last_error="")
         return {"ok": True, "delegation_id": d["id"], "work_order": d.get("work_order"),
                 "provider": "claude_code", "session_name": name}
     raise HTTPException(status_code=400, detail="unsupported delegation provider")
@@ -35074,7 +35087,7 @@ async def app_delegation_report(delegation_id: str, request: Request):
     不靠 watcher 猜。body {summary, files?, verification?, status?}。id 或工號皆可。
     status=done/idle → 標完成並回流「已完成」;failed → 失敗;其餘 → 進度回報。"""
     _check_auth(request)
-    row = _delegation_get(delegation_id)
+    row = await asyncio.to_thread(_delegation_get, delegation_id)
     if not row:
         raise HTTPException(status_code=404, detail="unknown delegation")
     d = dict(row)
@@ -35092,7 +35105,7 @@ async def app_delegation_report(delegation_id: str, request: Request):
         fields["status"] = "idle"
     elif status_in in ("failed", "running"):
         fields["status"] = status_in
-    _delegation_update(d["id"], **fields)
+    await asyncio.to_thread(_delegation_update, d["id"], **fields)
     d["meta"] = json.dumps(meta, ensure_ascii=False)
     if "status" in fields:
         d["status"] = fields["status"]
@@ -35146,7 +35159,7 @@ async def app_delegation_create(request: Request):
     parent_dlg_id = ""
     depth = 0
     if parent_delegation_ref:
-        prow = _delegation_get(parent_delegation_ref)
+        prow = await asyncio.to_thread(_delegation_get, parent_delegation_ref)
         if not prow:
             raise HTTPException(status_code=400, detail="unknown parent_delegation")
         pd = dict(prow)
@@ -35155,8 +35168,9 @@ async def app_delegation_create(request: Request):
         if depth > 2:
             raise HTTPException(status_code=400,
                                 detail="delegation chain too deep (max depth 2)")
+        sib_rows = await asyncio.to_thread(_delegation_rows, limit=200)
         running_children = sum(
-            1 for r in _delegation_rows(limit=200)
+            1 for r in sib_rows
             if _delegation_meta(dict(r)).get("parent_delegation") == parent_dlg_id
             and dict(r).get("status") == "running")
         if running_children >= 3:
@@ -35267,7 +35281,7 @@ async def app_delegation_create(request: Request):
         "subtask_code": subtask_code,
     }
     try:
-        _delegation_insert(row)
+        await asyncio.to_thread(_delegation_insert, row)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"delegation registry write failed: {e}")
     _registry_register(
