@@ -22238,6 +22238,7 @@ async def _cc_status_core(name: str) -> dict:
             # 重試成功、回合其實還活著,我們的推論會把它遮到 TTL 到期(方向
             # 相反的同一個病)。
             busy = True
+            _cc_log_busy_fixup(name, "cc_soft_idle_revoked", hook_state)
     else:
         busy = _cc_pane_busy(pane)
     low = pane.lower()
