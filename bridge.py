@@ -21554,6 +21554,9 @@ async def _cc_interrupt_core(name: str) -> dict:
          tmux 操作 —— 這同時涵蓋「使用者快速連按兩次停止鍵」:第一次已經真的
          中斷成功並同步了 busy=False(見前次 P0 修復),第二次點擊此時應該
          被判定為無事可做,而不是再送一個 Escape 去賭運氣。
+         **2026-12-06 補:這條捷徑只信 CLI 說的 busy=False**,bridge 自己推論
+         出來的(`_CC_SOFT_IDLE_SOURCES`)要先看一張現在的 pane —— 理由見下面
+         的行內註解(謊報「已停止」比假忙碌嚴重)。
       2) 重試迴圈中,每次送出 Escape 之前、以及送出後等待驗證之前,都比對
          _CC_TURN_GEN 的世代編號是否還等於呼叫開始時記下的 gen0。世代編號由
          UserPromptSubmit hook 遞增,代表「一個新 turn 開始了」。只要世代變了
@@ -21566,10 +21569,35 @@ async def _cc_interrupt_core(name: str) -> dict:
     fresh = _cc_fresh_hook_state(name)
     if fresh is not None and fresh.get("busy") is False:
         # hook 有新鮮資料且明確說「不忙碌」→ 沒有活躍 turn 可中斷,不送 Escape。
-        _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
-                   reason="already_idle_per_hook")
-        return {"ok": True, "interrupted": True, "attempts": 0,
-                "reason": "already_idle"}
+        #
+        # 但「不忙碌」有兩種成色,2026-12-06 驗收抓到的 blocker 就在這裡:
+        # `_cc_api_error_stop` 會把 bridge **自己推論**出來的
+        # `{busy: False, source: "api_error"}` 寫進 `_CC_HOOK_STATE`,而這條捷徑
+        # 原本照單全收 → 回合其實還活著時使用者按停止,我們回報
+        # `{interrupted: true}` 卻連一個 Escape 都沒送 =「使用者以為停了,其實
+        # 還在跑」。那是比假忙碌更嚴重的靜默失敗(假忙碌只是顯示錯,這個是
+        # 控制權失效)。頻率低不是理由:停止鈕是遠端遙控最後的安全閥。
+        #
+        # 所以推論來源(`_CC_SOFT_IDLE_SOURCES`)不足以放掉停止鍵 —— 回去看
+        # 一張**現在**的 pane(+ 原始 OSC 標題,兩者都不吃快取:5 秒前的畫面在
+        # 這裡會騙人)。門檻用 `_cc_pane_clearly_idle` 而不是「不忙」:卡在權限
+        # 框(blocked)的回合還活著、還在等人,空畫面則代表 capture 失敗 ——
+        # 這兩種都不足以放掉停止鍵,落下去照送 Escape(打不中有重試迴圈與
+        # `_CC_TURN_GEN` 世代比對擋著,比謊報成功安全得多)。
+        if fresh.get("source") not in _CC_SOFT_IDLE_SOURCES:
+            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
+                       reason="already_idle_per_hook")
+            return {"ok": True, "interrupted": True, "attempts": 0,
+                    "reason": "already_idle"}
+        pane_now = await _cc_capture_pane_fresh(name)
+        if _cc_pane_clearly_idle(pane_now, await _cc_pane_title_fresh(name)):
+            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
+                       reason="already_idle_soft_confirmed",
+                       hook_source=str(fresh.get("source") or ""))
+            return {"ok": True, "interrupted": True, "attempts": 0,
+                    "reason": "already_idle"}
+        _log_event("cc_interrupt_soft_idle_distrusted", session=name,
+                   hook_source=str(fresh.get("source") or ""))
     gen0 = _CC_TURN_GEN.get(name, 0)
     attempts = 0
     interrupted = False

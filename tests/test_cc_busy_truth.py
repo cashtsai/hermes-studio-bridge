@@ -566,6 +566,112 @@ class SharedVerdictTest(_StatusHarness):
         self.assertIn("_cc_busy_verdict(", src[i:j])
 
 
+class InterruptSoftIdleTest(unittest.TestCase):
+    """BLOCKER 1:停止鈕不准靠**推論**出來的 idle 謊報成功。
+
+    `_cc_interrupt_core` 的 P0 捷徑是「hook state 新鮮且 busy is False → 不送
+    Escape,直接回 {interrupted: True}」。第一刀把推論出來的
+    `{busy: False, source: "api_error"}` 寫進了 `_CC_HOOK_STATE`,於是回合其實
+    還活著時使用者按停止 → 我們回報成功、一個 Escape 都沒送 = **使用者以為停了,
+    其實還在跑**。那比假忙碌嚴重:假忙碌只是顯示錯,這個是控制權失效。
+    """
+
+    def setUp(self):
+        self.pane = IDLE_PANE
+        self.title = ""
+        self.sent = []
+        self._saved = {k: getattr(bridge, k) for k in
+                       ("_tmux_alive", "_tmux_run", "_cc_capture_pane_fresh",
+                        "_cc_pane_title_fresh")}
+
+        async def _alive_stub(name):
+            return True
+
+        async def _run_stub(*argv, **kw):
+            self.sent.append(argv)
+            if argv and argv[0] == "send-keys":
+                self.pane = IDLE_PANE         # Escape 真的打中了
+            return (0, "", "")
+
+        async def _fresh_stub(name):
+            return self.pane
+
+        async def _title_stub(name):
+            return self.title
+
+        bridge._tmux_alive = _alive_stub
+        bridge._tmux_run = _run_stub
+        bridge._cc_capture_pane_fresh = _fresh_stub
+        bridge._cc_pane_title_fresh = _title_stub
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            setattr(bridge, k, v)
+        bridge._CC_HOOK_STATE.pop(NAME, None)
+
+    def interrupt(self):
+        return asyncio.run(bridge._cc_interrupt_core(NAME))
+
+    def escapes(self):
+        return [a for a in self.sent if a and a[0] == "send-keys"]
+
+    def test_inferred_idle_with_a_spinning_pane_really_sends_escape(self):
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
+        self.pane = BUSY_PANE
+        res = self.interrupt()
+        self.assertTrue(self.escapes(),
+                        "推論說閒置、pane 還在轉 → 停止鍵必須真的送 Escape")
+        self.assertTrue(res["interrupted"])
+        self.assertNotEqual(res.get("reason"), "already_idle")
+
+    def test_inferred_idle_blocked_pane_also_sends_escape(self):
+        """卡在等人按的框也還活著(cc_detect 判 blocked,不是 idle)。
+        pane 不是「明確閒置」就不准走捷徑。"""
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
+        self.pane = BLOCKED_PANE
+        self.interrupt()
+        self.assertTrue(self.escapes())
+
+    def test_inferred_idle_with_a_spinner_only_in_the_title(self):
+        """OSC 標題是最穩的忙碌訊號 —— 這條捷徑也要看它(pane 剛被重繪成乾淨
+        畫面時,標題還留著 spinner)。"""
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
+        self.pane = IDLE_PANE
+        self.title = "⠂ Fermenting…"
+        self.interrupt()
+        self.assertTrue(self.escapes())
+
+    def test_inferred_idle_with_an_idle_pane_keeps_the_shortcut(self):
+        """推論 + pane 也確認閒置 → 維持捷徑(連按兩次停止鍵不該多送 Escape)。"""
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "api_error"}
+        self.pane = IDLE_PANE
+        res = self.interrupt()
+        self.assertFalse(self.escapes())
+        self.assertEqual(res["reason"], "already_idle")
+
+    def test_real_stop_hook_keeps_the_shortcut_without_touching_tmux(self):
+        """真 hook 的 Stop + idle → 完全不動 tmux(原本的 P0 行為,不准回歸:
+        盲送 Escape 會打進新 turn 的工具執行期,過去實測卡過 13.5 小時)。"""
+        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
+                                       "source": "hook"}
+        self.pane = BUSY_PANE                 # 就算 pane 還留著 spinner 也不翻案
+        res = self.interrupt()
+        self.assertEqual(res["reason"], "already_idle")
+        self.assertEqual(self.sent, [], "一個 tmux 呼叫都不該發生")
+
+    def test_busy_hook_still_sends_escape(self):
+        bridge._CC_HOOK_STATE[NAME] = {"busy": True, "updated_at": time.time(),
+                                       "source": "hook"}
+        self.pane = BUSY_PANE
+        self.interrupt()
+        self.assertTrue(self.escapes())
+
+
 class GraceConstantTest(unittest.TestCase):
     """K 的取法要有保證,不能是一個隨手寫的魔術數字。"""
 
@@ -614,6 +720,18 @@ class FollowerWiringTest(unittest.TestCase):
         verdict = self.src[self.src.find("def _cc_busy_verdict("):][:4000]
         self.assertIn("_CC_PANE_IDLE_GRACE", verdict)
         self.assertIn("_CC_BUSY_MIN_IDLE_SAMPLES", verdict)
+
+    def test_interrupt_does_not_trust_an_inferred_idle(self):
+        """BLOCKER 1 的接線自檢:停止鍵的 already_idle 捷徑必須先排除推論來源。
+        `_CC_SOFT_IDLE_SOURCES` 沒出現在 `_cc_interrupt_core` 裡,就代表那條
+        捷徑又在照單全收 bridge 自己寫進去的 busy=False。"""
+        i = self.src.find("async def _cc_interrupt_core(")
+        j = self.src.find("\n_CC_BUSY_RE", i)
+        body = self.src[i:j if j > i else i + 8000]
+        self.assertIn("_CC_SOFT_IDLE_SOURCES", body)
+        self.assertLess(body.find("_CC_SOFT_IDLE_SOURCES"),
+                        body.find('"reason": "already_idle"'),
+                        "判斷要在回報成功之前")
 
     def test_the_terminal_flags_are_actually_consumed(self):
         """這些欄位在修之前兩個 repo grep 命中 0。別再變成沒人消費的旗標。"""
