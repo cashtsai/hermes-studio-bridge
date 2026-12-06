@@ -138,11 +138,15 @@ def main() -> int:
             urllib.parse.quote(code))
         note = "一次性配對碼(10 分鐘有效),master token 不外流。"
     else:
-        # Fallback: bridge not running / older bridge → embed the token directly.
-        payload = "pocket://pair?scheme=%s&host=%s&hosts=%s&token=%s" % (
-            urllib.parse.quote(SCHEME), urllib.parse.quote(HOST), hosts_q,
-            urllib.parse.quote(token))
-        note = "⚠ bridge 未回應,改用直接 token(請確認 bridge 執行中以取得一次性碼)。"
+        # 原本這裡會「降級」把 master token 直接編進 QR —— 等於把 shell 級的
+        # 長效憑證寫進一張留在 /tmp 的 SVG,而且觸發條件是最常見的小毛病
+        # (bridge 沒跑)。降級路徑永遠是最可能被走到的那條,所以這裡**不給
+        # 降級**:拒絕出 QR,叫人先把 bridge 叫起來(技術債 1-3)。
+        raise SystemExit(
+            "✗ bridge 沒回應,拿不到一次性配對碼 —— 不出 QR。\n"
+            "  master token 不會被編進 QR(那是 shell 級憑證)。\n"
+            "  先確認服務活著:launchctl kickstart -k gui/$(id -u)/ai.studio.hermes-bridge\n"
+            "  再跑一次本指令。")
     url = payload
 
     ensure_qrcode()
@@ -161,7 +165,10 @@ def main() -> int:
     try:
         svg = qr.make_image(image_factory=SvgImage)
         path = os.path.join(tempfile.gettempdir(), "pocket-pair.svg")
-        svg.save(path)
+        # 0600:這張圖編著一顆(短效但真實的)配對憑證,預設 umask 會讓同機
+        # 其他使用者讀得到(技術債 1-3)。瀏覽器以同一使用者開啟,不受影響。
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fh:
+            svg.save(fh)
         subprocess.run(["open", path], check=False)
         print("\n  (也已在瀏覽器開啟大張 QR:%s)" % path)
     except Exception:

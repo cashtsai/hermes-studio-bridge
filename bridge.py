@@ -368,9 +368,21 @@ def _load_device_tokens() -> dict:
 
 
 def _save_device_tokens(d: dict) -> None:
+    """原子寫入裝置 token 表,**檔案權限 0600**(技術債 1-3)。
+
+    這張表裡每一列都是一顆可直接操作 bridge 的長效憑證(等同 shell 權限)。
+    原版用預設 umask 落地 = 0644:同機任何使用者/程序讀得到。改用 os.open
+    帶 0o600 建立暫存檔,再 os.replace 原子換上(replace 保留來源 inode 的
+    權限,所以不必事後 chmod);舊檔若還是寬鬆權限,一併收緊。
+    """
     os.makedirs(_POCKET_DIR, exist_ok=True)
+    try:
+        os.chmod(_POCKET_DIR, 0o700)
+    except OSError:
+        pass   # 目錄權限收不緊不該讓配對失敗,檔案本身仍是 0600
     tmp = _DEVICE_TOKENS_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)
     os.replace(tmp, _DEVICE_TOKENS_PATH)
 
