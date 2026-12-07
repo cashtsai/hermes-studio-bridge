@@ -308,6 +308,27 @@ class NotificationTests(unittest.TestCase):
         asyncio.run(app._reader_cleanup())
         self.assertEqual(app.runtime_status(TID, ""), "idle")
 
+    def test_cleanup_detaches_even_when_notification_io_fails(self):
+        """清理的通知段炸掉(碟滿 ENOSPC),斷開仍必須完成。
+
+        2026-12-07 事故:_append 在 ENOSPC 下丟例外,當時 self.ws = None
+        排在它後面 → ws 留著殭屍值 → _ensure_started_locked 永遠早退,
+        CX 全面躺到手動重啟為止。這條釘的不是「_append 要成功」,而是
+        「_append 怎麼炸都不准擋住斷開與重連」。"""
+        app = _fresh_client()
+        _reset(app)
+        app.ws = object()          # 假裝有一條活連線
+        app.active_turns[TID] = "turn-1"
+        fut = asyncio.new_event_loop().create_future()
+        app._pending[7] = fut
+        with patch.object(app, "_append",
+                          side_effect=OSError(28, "No space left on device")):
+            asyncio.run(app._reader_cleanup(ws=app.ws))
+        self.assertIsNone(app.ws)                      # 殭屍值不准留
+        self.assertEqual(app._pending, {})             # 等待中的 RPC 要被放掉
+        self.assertIsInstance(fut.exception(), bridge.CodexAppServerError)
+        self.assertEqual(app.runtime_status(TID, ""), "failed")
+
 
 class AlignOnStartTests(unittest.TestCase):
     """開機 / 每次重連要用 thread/loaded/list + thread/list 對齊一次。"""

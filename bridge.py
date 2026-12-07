@@ -7929,18 +7929,43 @@ class CodexAppServerClient:
             await self._reader_cleanup(ws=ws)
 
     async def _reader_cleanup(self, proc=None, ws=None):
+        # 先斷開,再通知。後半的通知會碰磁碟(feed append / _log_event),
+        # 碟滿時在半路丟 ENOSPC;2026-12-07 就是這樣:self.ws 留著殭屍值,
+        # _ensure_started_locked 的早退條件從此永遠成立,再也不重連,
+        # CX 整面躺到有人手動重啟 bridge 為止。所以純記憶體的斷開一律
+        # 先做完(做完之後不管後面怎麼炸,下一次 call() 都能重連),
+        # 會碰 I/O 的通知逐項包起來。
         stopped_at = time.time()
         active = list(self.active_turns)
         self.app_server_error = "codex app-server stopped"
+        if proc is not None and self.proc is proc:
+            self.proc = None
+        if ws is not None and self.ws is ws:
+            self.ws = None
+        pending = list(self._pending.values())
+        self._pending.clear()
+        self.loaded_threads.clear()
+        # provider 狀態是「那顆 app-server 當下的說法」,連線斷了就不再有效。
+        # 留著會害死人:thread 在 active 時 daemon 掛掉,重連後那條其實是
+        # notLoaded,舊記錄卻讓它永遠顯示 running。清掉,交給 align 重建。
+        self.provider_status.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(CodexAppServerError("codex app-server stopped"))
         for tid in active:
             self.thread_errors[tid] = self.app_server_error
             self.active_turns.pop(tid, None)
             self.turn_terminal_at[tid] = stopped_at
             self.last_event_at[tid] = stopped_at
-            self._append(tid, ("text", "\n⚠️ Codex app-server 已掉線，這回合已中止。\n"))
             task = self.turn_watchdogs.pop(tid, None)
             if task and task is not asyncio.current_task():
                 task.cancel()
+            try:
+                self._append(tid, ("text", "\n⚠️ Codex app-server 已掉線，這回合已中止。\n"))
+            except Exception as exc:  # noqa: BLE001
+                with contextlib.suppress(Exception):
+                    _log_exc("CodexAppServerClient._reader_cleanup.append",
+                             exc, expected=True)
             try:
                 t = asyncio.create_task(_delegation_codex_completed(
                     tid, "failed", self.app_server_error))
@@ -7948,19 +7973,6 @@ class CodexAppServerClient:
                 t.add_done_callback(_BG_TASKS.discard)
             except RuntimeError:
                 pass
-        self.loaded_threads.clear()
-        # provider 狀態是「那顆 app-server 當下的說法」,連線斷了就不再有效。
-        # 留著會害死人:thread 在 active 時 daemon 掛掉,重連後那條其實是
-        # notLoaded,舊記錄卻讓它永遠顯示 running。清掉,交給 align 重建。
-        self.provider_status.clear()
-        if proc is not None and self.proc is proc:
-            self.proc = None
-        if ws is not None and self.ws is ws:
-            self.ws = None
-        for fut in list(self._pending.values()):
-            if not fut.done():
-                fut.set_exception(CodexAppServerError("codex app-server stopped"))
-        self._pending.clear()
 
     async def _read_stderr(self):
         try:
