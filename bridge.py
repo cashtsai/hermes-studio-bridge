@@ -64,6 +64,7 @@ from harness import distill as harness_distill
 from harness import model as harness_model
 from harness import store as harness_store
 from harness import trajectory as harness_traj
+import io_guard          # 技術債 4-4:檔案 I/O 的期限 + 路徑前綴斷路器 + 獨立池
 import media_artifacts
 import session_reports
 import hermes_media
@@ -601,6 +602,9 @@ def _log_exc(site: str, exc: BaseException, *, expected: bool = False,
 # A1/A3 的看門狗/巡檢事件(acp_turn_stalled / acp_proc_died_swept /
 # acp_crash_loop…)由這裡注入 _log_event 落到 bridge 事件流。
 acp_client.configure(log=_log_event)
+# 同款注入:斷路器跳閘/復原/拒絕要進得了 bridge 的事件流,否則「附件安靜地
+# 不存在」又會變成沒線索可查的那種病。
+io_guard.configure(log=_log_event)
 
 
 def _media_store() -> media_artifacts.MediaArtifactStore:
@@ -626,8 +630,13 @@ def _schedule_media_capture(session_id: str, payload) -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    task = loop.create_task(asyncio.to_thread(
-        _media_capture_sync, session_id, payload
+    # 技術債 4-4:payload 裡有幾十個 ref,沒有單一路徑可歸因 → 走
+    # `run_file_io`(批次期限 + 檔案 I/O 專用池)。斷路器由裡面的
+    # `capture_path` 逐 ref 自己查,所以死掛載上的 ref 是 0 成本跳過,
+    # 不會讓整個 payload 跟著一起死。
+    task = loop.create_task(io_guard.run_file_io(
+        _media_capture_sync, session_id, payload,
+        op="media.capture_payload",
     ))
     _BG_TASKS.add(task)
 
@@ -643,6 +652,27 @@ def _schedule_media_capture(session_id: str, payload) -> None:
             )
 
     task.add_done_callback(_done)
+
+
+async def _isfile_guarded(path: str) -> bool:
+    """`os.path.isfile(path)`,但走斷路器 + 期限 + 檔案 I/O 專用池。
+
+    為什麼連 `isfile` 都要包:`/file` 是 `async def`,而那個路徑**完全由
+    呼叫端給**。直接呼叫等於在事件圈上對任意路徑發 syscall —— 踩到死掛載
+    停的不是一條執行緒,是整條事件圈(所有端點 + 所有 SSE + 看門狗探活),
+    比 2026-11-20 的池子耗盡更嚴重一級。
+
+    碰不得時丟 **503**(`FILE_IO_UNAVAILABLE`)而不是 404:兩者要分得開。
+    404 的意思是「這個檔不存在」,客戶端會據此放棄;真相是「現在問不到」,
+    冷卻期滿就該再試。講成 404 就又是一次靜默失敗。
+    """
+    try:
+        return await io_guard.run_path_io(path, os.path.isfile, path,
+                                         op="file.isfile")
+    except io_guard.GuardedIOError as exc:
+        _log_event("file_io_unavailable", kind=type(exc).__name__)
+        raise http_err(503, "FILE_IO_UNAVAILABLE",
+                       "檔案系統目前沒有回應(已暫時停止嘗試這個路徑)") from exc
 
 
 def _media_wire_item(item: dict) -> dict:
@@ -873,8 +903,15 @@ async def _media_attach_cards(store, session_id: str) -> int:
         return 0
     try:
         async with _media_attach_lock(store):
-            wired = await asyncio.to_thread(
-                _media_capture_cards_sync, store, session_id)
+            # 技術債 4-4:這裡是 12-04 事故最粗的那條管 —— 一次 to_thread 裡
+            # 掃完整個卡片庫的每個 ref,沒有期限。更糟的是它**握著
+            # `_media_attach_lock`**:底下卡死的話這把 asyncio.Lock 永遠不放,
+            # 之後每一次附件掃描(每個 /cards、每條 SSE)都排在它後面一起死。
+            # 加了期限之後 `async with` 會隨著 TimeoutError 正常退棧、把鎖放掉,
+            # 所以這一行同時治掉「單次卡死」與「鎖永久被占」兩件事。
+            wired = await io_guard.run_file_io(
+                _media_capture_cards_sync, store, session_id,
+                op="media.capture_cards")
             if not wired:
                 return 0
             n = carddigest.attach_captured_media(store, wired, emit=True)
@@ -1541,6 +1578,13 @@ async def _widen_io_threadpool():
     loop.set_default_executor(pool)
     _log_event("io_threadpool_widened", max_workers=64,
                reason="sqlite busy_timeout parks threads; 20 default starved")
+    # 2026-12-07(技術債 4-4):這 64 格是**給 sqlite 的**。檔案 I/O 另開一個
+    # 小池,因為兩者的壞法不同 —— sqlite 會 park 最多 30 秒但一定回來;
+    # `open()` 踩到死掛載是**永遠回不來**,`wait_for` 也收不回那條執行緒。
+    # 同池共用的結果就是檔案 I/O 的永久洩漏一格一格把 sqlite 餓死,而
+    # sqlite 是每個端點的必經之路。分池把爆炸半徑封頂在小池的格數。
+    # 理由全文見 io_guard.py 檔頭。
+    io_guard.pool()
 
 
 @app.middleware("http")
@@ -11122,25 +11166,27 @@ async def serve_file(request: Request, path: str):
     if not any(p == r or p.startswith(r + os.sep) for r in roots):
         raise HTTPException(status_code=404, detail="not found")
     if getattr(request.state, "console_remote", False) is True:
-        if not os.path.isfile(p):
+        if not await _isfile_guarded(p):
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(p, filename=os.path.basename(p), headers={
             "Cache-Control": "no-store", "Content-Security-Policy": "sandbox; default-src 'none'",
             "X-Content-Type-Options": "nosniff"})
-    if os.path.isfile(p):
+    if await _isfile_guarded(p):
         # Compatibility traffic also protects the file from disappearing after
         # this response. Session-aware callers use the v2 media index instead.
         try:
-            await asyncio.to_thread(
-                _media_store().capture_path, "legacy:file", path
-            )
+            await io_guard.run_path_io(
+                p, _media_store().capture_path, "legacy:file", path,
+                op="media.capture_path")
         except Exception as exc:  # noqa: BLE001
             _log_event("media_legacy_capture_error", error=type(exc).__name__)
         return FileResponse(p)
 
-    archived = await asyncio.to_thread(_media_store().resolve_original, path)
+    archived = await io_guard.run_sqlite_io(
+        _media_store().resolve_original, path, op="media.resolve_original")
     if archived is None and p != path:
-        archived = await asyncio.to_thread(_media_store().resolve_original, p)
+        archived = await io_guard.run_sqlite_io(
+            _media_store().resolve_original, p, op="media.resolve_original")
     if archived is None:
         raise HTTPException(status_code=404, detail="not found")
     archived_path, archived_mime, _ = archived
@@ -17491,7 +17537,14 @@ def _tg_extract_attachments(content: str):
         從封存供檔,app 端照常渲染。兩者皆無才退占位。"""
         if not path:
             return False
-        if os.path.isfile(path):
+        # 技術債 4-4:這支是**同步**的,而 `tg_mirror_event` 是 `async def`
+        # —— 也就是說這個 `isfile` 跑在事件圈上,路徑由 TG/gateway 事件決定。
+        # 踩到死掛載就是整條事件圈停住。這裡還沒辦法改成 await(呼叫端有兩處
+        # 是同步函式,見交辦回報的「剩下的洞」),但斷路器擋得住**重複**踩:
+        # 第一次踩到的那條會凍住,之後同前綴一律 0 成本跳過。
+        if io_guard.blocked(path):
+            return False
+        if io_guard.timed(path, os.path.isfile, path):
             return True
         try:
             return _media_store().resolve_original(path) is not None
@@ -33761,11 +33814,14 @@ async def v2_session_media(session_id: str, request: Request, limit: int = 100,
     # Reuse the canonical session router and seed path. Besides validating the
     # id, this captures references from cold history before returning the index.
     await _v2_card_store_with_media(session_id)
-    page = await asyncio.to_thread(
+    # 技術債 4-4:純查庫(sqlite + blob 存在性),不碰 agent 餵進來的路徑 →
+    # 只需要期限,留在預設 64 格池(理由見 io_guard.run_sqlite_io 的 docstring)。
+    page = await io_guard.run_sqlite_io(
         _media_store().list_session,
         session_id,
         limit=max(1, min(limit, 500)),
         before=cursor,
+        op="media.list_session",
     )
     page["items"] = [_media_wire_item(item) for item in page["items"]]
     return page
@@ -33781,13 +33837,17 @@ async def v2_session_reports(session_id: str, request: Request, media_id: str | 
     _check_auth(request)
     store = await _v2_card_store(session_id)
     refs = session_reports.delivered_refs(list(store.cards.values()))
-    items = await asyncio.to_thread(session_reports.report_manifest, _media_store(), session_id, refs)
+    # report_manifest 會讀報告檔本體(預覽前幾 KB)→ 走檔案 I/O 專用池 + 批次期限。
+    items = await io_guard.run_file_io(
+        session_reports.report_manifest, _media_store(), session_id, refs,
+        op="media.report_manifest")
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     if media_id is None:
         return JSONResponse({"items": items, "max_preview_bytes": session_reports.MAX_REPORT_BYTES}, headers=headers)
     if not any(item["media_id"] == media_id for item in items):
         raise http_err(404, "REPORT_UNAVAILABLE", "報告未交付到此對話或已不在保留歷史內")
-    opened = await asyncio.to_thread(_media_store().open_media, media_id)
+    opened = await io_guard.run_sqlite_io(
+        _media_store().open_media, media_id, op="media.open_media")
     if opened is None:
         raise http_err(404, "REPORT_UNAVAILABLE", "報告未封存或來源已失效")
     path, _mime, filename = opened
@@ -33799,7 +33859,8 @@ async def v2_artifact_download(media_id: str, request: Request):
     """Serve an archived artifact. External URLs stay external and are never
     fetched by the bridge, so they intentionally have no download endpoint."""
     _check_auth(request)
-    opened = await asyncio.to_thread(_media_store().open_media, media_id)
+    opened = await io_guard.run_sqlite_io(
+        _media_store().open_media, media_id, op="media.open_media")
     if opened is None:
         raise http_err(
             404, "ARTIFACT_UNAVAILABLE",
