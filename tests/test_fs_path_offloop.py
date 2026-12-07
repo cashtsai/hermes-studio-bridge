@@ -31,6 +31,8 @@ syscall 裡、照樣佔著執行緒池的格子。所以主防線是「根本不
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
 import asyncio
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -228,6 +230,91 @@ class FsPathGateTests(unittest.TestCase):
             bridge._fs_path_allowed(bridge._fs_lexical("/tmp-evil/a.png"),
                                     lex_roots),
             "`/tmp-evil` 不該被 `/tmp` 當成自己人(前綴比對要帶分隔符)")
+
+
+@unittest.skipUnless(shutil.which("git"), "這台機器沒有 git")
+class FileDiffBehaviourTests(unittest.TestCase):
+    """`/filediff` 四條分支的行為守門。
+
+    為什麼補這個:技術債 4-3 把這支的 `is_dir` 判斷收成一次、並把退回
+    「當前內容」那條的同步 `open()` 下放執行緒,同時把包著它的
+    `except Exception` 收窄成 `except OSError`(不然下放後的逾時 503 會被
+    吞成 500)。那幾條分支原本**沒有任何行為測試** —— 只有 console-remote
+    的權限閘測到它。改完沒人會發現壞掉,正是這個 repo 最怕的那種。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.repo = tempfile.mkdtemp(prefix="fs-offloop-repo-", dir=_TMP)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null",
+               "GIT_CONFIG_SYSTEM": "/dev/null"}
+
+        def git(*args):
+            subprocess.run(("git", "-C", cls.repo) + args, check=True,
+                           env=env, capture_output=True)
+
+        subprocess.run(("git", "init", "-q", cls.repo), check=True, env=env,
+                       capture_output=True)
+        git("config", "user.email", "t@example.com")
+        git("config", "user.name", "t")
+        # committed + 之後被改動 → 有 pending diff
+        cls.dirty = os.path.join(cls.repo, "dirty.txt")
+        with open(cls.dirty, "w") as handle:
+            handle.write("one\n")
+        # committed 且乾淨 → 沒有 diff,應退回「當前內容」
+        cls.clean = os.path.join(cls.repo, "clean.txt")
+        with open(cls.clean, "w") as handle:
+            handle.write("untouched\n")
+        cls.binary = os.path.join(cls.repo, "blob.bin")
+        with open(cls.binary, "wb") as handle:
+            handle.write(b"\x00\x01\x02binary")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+        with open(cls.dirty, "w") as handle:
+            handle.write("one\ntwo\n")
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        self.http = TestClient(bridge.app)
+
+    def _get(self, path):
+        return self.http.get("/filediff", params={"path": path},
+                             headers={"Authorization":
+                                      "Bearer " + bridge.BRIDGE_TOKEN})
+
+    def test_pending_diff_is_returned(self):
+        r = self._get(self.dirty)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["kind"], "diff")
+        self.assertIn("+two", body["text"])
+
+    def test_clean_file_falls_back_to_current_content(self):
+        """沒有待定變更 → 退回全文。這條走的就是下放後的那個 read。"""
+        r = self._get(self.clean)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["kind"], "content")
+        self.assertEqual(body["text"], "untouched\n")
+
+    def test_binary_is_rejected_by_nul_sniff(self):
+        r = self._get(self.binary)
+        self.assertEqual(r.status_code, 415, r.text)
+
+    def test_directory_mode_lists_changed_files(self):
+        r = self._get(self.repo)
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["kind"], "diff")
+        # `files[]` 的路徑是從 git 的 toplevel 接出來的,所以是**解析後**的
+        # 拼法(`/tmp` → `/private/tmp`)。比對前先 realpath,不然這條會在
+        # macOS 上假紅。
+        self.assertIn(os.path.realpath(self.dirty),
+                      [os.path.realpath(f["path"]) for f in body["files"]])
+
+    def test_missing_file_is_404(self):
+        r = self._get(os.path.join(self.repo, "nope.txt"))
+        self.assertEqual(r.status_code, 404, r.text)
 
 
 class DeadMountDoesNotFreezeLoopTests(unittest.TestCase):
