@@ -385,6 +385,8 @@ def rescue(args) -> int:
                   f"媒體庫不是主要佔用者,要去別處找空間")
     elif args.partials_only:
         print("第二刀:`--partials-only` 指定略過(不碰 cashbox、不碰 blob)")
+    else:
+        print(f"第二刀:不必動 —— 光殘渣就夠補 {human(need)}")
 
     if not args.apply:
         print("\n(dry-run。加 --apply 才會真的刪)")
@@ -397,9 +399,9 @@ def rescue(args) -> int:
         except OSError:
             continue           # 競態或權限;下一輪再說,不值得中止急救
         freed += size
-    print(f"殘渣清掉 {human(freed)},現在可用 {human(free_bytes())}")
-
     now_free = free_bytes()
+    print(f"殘渣清掉 {human(freed)},現在可用 {human(now_free)}")
+
     if not plan or now_free >= target:
         if now_free < target:
             # **還是低於門檻就要回非 0。** 這一刀做完了但病沒好(殘渣不夠多、
