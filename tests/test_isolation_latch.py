@@ -103,5 +103,43 @@ class TestGuardDoesNotOverbite(unittest.TestCase):
         self.assertTrue(os.path.exists(p))
 
 
+class TestCleanupLayer(unittest.TestCase):
+    """清潔層(2026-12-08):閂不只要咬,還要收攤 —— 12-07 碟滿事故的共犯
+    之一就是 3,599 個從不清理的 bridge-test-isolation-*。"""
+
+    def test_sweep_removes_stale_keeps_fresh_and_self(self):
+        import time as _t
+        root = tempfile.gettempdir()
+        stale = tempfile.mkdtemp(prefix="bridge-test-isolation-", dir=root)
+        fresh = tempfile.mkdtemp(prefix="bridge-test-isolation-", dir=root)
+        try:
+            old = _t.time() - _isolation._STALE_AFTER_SECS - 60
+            os.utime(stale, (old, old))
+            _isolation._sweep_stale_isolation_dirs()
+            self.assertFalse(os.path.exists(stale), "超齡殭屍目錄要被收走")
+            self.assertTrue(os.path.exists(fresh), "新鮮目錄(可能正在跑)不准動")
+            self.assertTrue(os.path.exists(_isolation._TMP), "自己的 _TMP 不准動")
+        finally:
+            for d in (stale, fresh):
+                if os.path.exists(d):
+                    __import__("shutil").rmtree(d, ignore_errors=True)
+
+    def test_own_tmp_removed_at_process_exit(self):
+        """端到端:子行程 import 閂 → 正常結束 → 它的 _TMP 要消失。"""
+        import subprocess
+        import sys as _sys
+        code = ("import _isolation, sys\n"
+                "sys.stdout.write(_isolation._TMP)\n")
+        out = subprocess.run(
+            [_sys.executable, "-c", code],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        child_tmp = out.stdout.strip()
+        self.assertTrue(child_tmp.startswith(tempfile.gettempdir()))
+        self.assertFalse(os.path.exists(child_tmp),
+                         "子行程結束後 _TMP 還在 —— atexit 沒收攤")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

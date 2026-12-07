@@ -247,3 +247,44 @@ def _audit(event, args):
 
 
 sys.addaudithook(_audit)
+
+
+# ── 清潔層(2026-12-08 補)────────────────────────────────────────────
+# 每個測試檔 import 本檔都 mkdtemp 一次、從來不清 —— 12-07 盤點時 /tmp 下
+# 累積 3,599 個 bridge-test-isolation-*(約 2.2G),是把碟塞滿的共犯之一
+# (碟滿連鎖:媒體歸檔 sqlite 開不了、CX websocket 被 ENOSPC 打死)。兩件事:
+#   1. atexit 收自己的 _TMP —— 測試行程正常結束就還地。
+#   2. import 時掃同前綴、mtime 超過 24h 的殭屍目錄 —— 收被 SIGKILL /
+#      crash 跳過 atexit 的前人。正在跑的測試不可能超過 24h,安全;
+#      兩個行程同時掃到同一個目錄,靠 ignore_errors 容錯。
+import atexit
+import shutil
+import time as _time
+
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
+
+_STALE_AFTER_SECS = 24 * 3600
+
+
+def _sweep_stale_isolation_dirs() -> None:
+    root = tempfile.gettempdir()
+    cutoff = _time.time() - _STALE_AFTER_SECS
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("bridge-test-isolation-"):
+            continue
+        p = os.path.join(root, name)
+        if p == _TMP:
+            continue
+        try:
+            stale = os.path.getmtime(p) < cutoff
+        except OSError:
+            continue             # 掃到一半被別的行程收走:不是錯
+        if stale:
+            shutil.rmtree(p, ignore_errors=True)
+
+
+_sweep_stale_isolation_dirs()
