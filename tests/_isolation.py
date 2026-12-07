@@ -23,12 +23,104 @@ pocket-id-enrollment.json(見 PR #91)。單靠「每個測試檔自己記得設 
 注意:audit hook 裝上就拆不掉(CPython 設計如此),所以本檔只該被測試
 import,絕不能被 bridge/production 程式 import。
 """
+import atexit
 import os
+import shutil
+import stat
 import sys
 import tempfile
+import time
+
+# ── 暫存目錄治理:自己收自己的屍體(2026-12-07 補)─────────────────────────
+#
+# 原本每個測試檔的行程 `mkdtemp` 一個目錄、**從不清理**。2026-12-07 在開發機
+# 清出 **3,599 個、約 2.2 GB** —— 同一天這台機器被逼到只剩 118 MiB 可用,
+# 媒體庫的清理因此整套死掉(碟滿 → sqlite 開不起來 → 清不了,見
+# `deploy/media-archive-to-cashbox.py` 檔頭)。測試的垃圾不該參與把機器搞死。
+#
+# 兩段,**關鍵是第二段不准刪到正在跑的測試的目錄** —— 全套測試是多個行程
+# (`scripts/run-tests.sh` 逐檔開一個 python,未來上 pytest-xdist 更是併發):
+#
+#   1. 本行程退場時收掉自己那一個(atexit)。
+#   2. 開場掃一次**別人留下的孤兒**:目錄名帶上 pid,pid 還活著就跳過;
+#      查不出來一律當活的(誤留一個空目錄 ≪ 刪掉正在跑的測試的家)。
+#
+# 想保留現場除錯:`BRIDGE_TEST_KEEP_TMP=1`(兩段都停)。
+_TMP_PREFIX = "bridge-test-isolation-"
+#: pid 已死的目錄仍加一道年齡護欄 —— 便宜的保險,防 pid 判讀錯誤。
+_ORPHAN_GRACE_SECS = 300
+#: 看不出 pid 的舊格式目錄(今天清掉那 3,599 個都是):只能靠年齡。
+_LEGACY_STALE_SECS = 6 * 3600
+
+
+def _pid_of(name: str):
+    """從目錄名取出 pid;舊格式(沒有 pid)回 None。"""
+    tail = name[len(_TMP_PREFIX):].split("-", 1)[0]
+    return int(tail) if tail.isdigit() else None
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True      # 不是自己的行程 → 活著,而且更不該去碰它的目錄
+    except OSError:
+        return True      # 查不出來就當活的(見上面:寧可誤留)
+    return True
+
+
+def _sweep_stale(base=None, keep=None, now=None) -> list[str]:
+    """清掉**別的行程**留下的隔離目錄;回傳實際刪掉的路徑。"""
+    base = base or tempfile.gettempdir()
+    now = time.time() if now is None else now
+    removed: list[str] = []
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return removed   # tmp 讀不到:掃地失敗不該讓整套測試開不起來
+    keep_abs = os.path.abspath(keep) if keep else None
+    for name in names:
+        if not name.startswith(_TMP_PREFIX):
+            continue
+        path = os.path.join(base, name)
+        if keep_abs and os.path.abspath(path) == keep_abs:
+            continue     # 自己的家
+        pid = _pid_of(name)
+        if pid is not None and _pid_alive(pid):
+            continue     # **正在跑的測試行程 —— 不准動**
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue     # 別的行程剛好也在掃,被它收走了
+        if not stat.S_ISDIR(st.st_mode):
+            continue     # 只收自己這款目錄;symlink 一律不跟
+        grace = _ORPHAN_GRACE_SECS if pid is not None else _LEGACY_STALE_SECS
+        if now - max(st.st_mtime, st.st_ctime) < grace:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        removed.append(path)
+    return removed
+
 
 # ── env 層:所有已知的 production 路徑把手,一次導到 tmp ────────────────
-_TMP = tempfile.mkdtemp(prefix="bridge-test-isolation-")
+# pid 進目錄名:掃地時才分得出「孤兒」與「正在跑」。
+_TMP = tempfile.mkdtemp(prefix=f"{_TMP_PREFIX}{os.getpid()}-")
+_OWNER_PID = os.getpid()
+
+
+def _cleanup_own():
+    # fork 出來的小孩退場時不准收爸爸的家(目前沒有測試會 fork,但這種
+    # 「順手就幫你刪了」的錯誤事後極難查,先堵住)。
+    if os.getpid() != _OWNER_PID:
+        return
+    shutil.rmtree(_TMP, ignore_errors=True)
+
+
+if os.environ.get("BRIDGE_TEST_KEEP_TMP") != "1":
+    atexit.register(_cleanup_own)
+    _sweep_stale(keep=_TMP)
 
 _ENV_TMP_DEFAULTS = {
     # bridge.py
