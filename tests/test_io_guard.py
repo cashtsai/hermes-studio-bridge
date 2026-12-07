@@ -97,6 +97,22 @@ class PrefixKeyTests(_GuardTestCase):
                     f"{key} 不准當跳閘單位,卻出現在 {path} 的 key 鏈裡")
             self.assertNotIn("/private", keys, path)
 
+    def test_climb_stops_at_an_untrippable_prefix(self):
+        """結構性的那一半:碰到豁免前綴就**停**,不是跳過它繼續往上爬。
+
+        這條不綁在 `/private` 上(把 `/private` 補進清單只治得了今天這一個
+        實例,打地鼠);它驗的是不變量:「不准跳閘」的理由永遠是「這個前綴
+        太廣」,祖先只會更廣,所以爬過去必定也不該跳。清單以後長怎樣都該
+        成立 —— 所以這裡自己造一個「豁免前綴的父層不在清單裡」的清單。
+        """
+        with patch.object(io_guard, "_UNTRIPPABLE",
+                          frozenset({"", "/", "/mnt/exempt"})):
+            keys = io_guard.prefix_keys("/mnt/exempt/deep/file.mov")
+        self.assertEqual(keys, ["/mnt/exempt/deep/file.mov",
+                                "/mnt/exempt/deep"])
+        self.assertNotIn("/mnt", keys,
+                         "爬過豁免前綴了 —— 豁免清單被它自己的上一層繞過")
+
     def test_two_bad_temp_paths_cannot_trip_all_of_private(self):
         """驗收實測的那條:壞掉的暫存檔路徑不准連坐整個 `/private`。"""
         for path in ("/private/tmp/a/one.mov", "/private/tmp/b/two.mov"):
