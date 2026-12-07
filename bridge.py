@@ -2485,7 +2485,8 @@ def _canon_init():
             last_error TEXT,
             meta TEXT,
             task_code TEXT,
-            subtask_code TEXT)""")
+            subtask_code TEXT,
+            parent_delegation TEXT)""")
         delegation_cols = [r[1] for r in con.execute("PRAGMA table_info(delegations)").fetchall()]
         for name, ddl in {
             "provider_session_id": "ALTER TABLE delegations ADD COLUMN provider_session_id TEXT",
@@ -2495,9 +2496,34 @@ def _canon_init():
             "meta": "ALTER TABLE delegations ADD COLUMN meta TEXT",
             "task_code": "ALTER TABLE delegations ADD COLUMN task_code TEXT",
             "subtask_code": "ALTER TABLE delegations ADD COLUMN subtask_code TEXT",
+            # parent_delegation:原本只住在 meta JSON 裡。拉成真欄位是為了讓
+            # 「同父併發 running 子單 ≤ 3」這道閘門能寫進 INSERT 自己的
+            # WHERE 子句(見 `_delegation_insert` 的 max_running_siblings)——
+            # json_extract 要 JSON1 擴充,而且索引不到,不能當熱路徑的守門。
+            "parent_delegation": "ALTER TABLE delegations ADD COLUMN parent_delegation TEXT",
         }.items():
             if name not in delegation_cols:
                 con.execute(ddl)
+        if "parent_delegation" not in delegation_cols:
+            # 回填:現場資料的 parent_delegation 只在 meta JSON 裡。一列一列
+            # 解,**壞 JSON 不準讓整個 migration 炸** —— 這張表從 2026-07 就
+            # 在跑,meta 的形狀換過好幾次(有 NULL、有空字串、有 legacy dict)。
+            # 解不開的留 NULL:那就是「沒有父委派」,與閘門的語意一致。
+            backfilled = 0
+            for _did, _meta in con.execute(
+                    "SELECT id, meta FROM delegations").fetchall():
+                try:
+                    _parent = (json.loads(_meta or "{}") or {}).get("parent_delegation")
+                except Exception:  # noqa: BLE001
+                    continue
+                if not _parent or not isinstance(_parent, str):
+                    continue
+                con.execute("UPDATE delegations SET parent_delegation=? WHERE id=?",
+                            (_parent, _did))
+                backfilled += 1
+            _log_event("delegation_parent_column_backfilled", rows=backfilled)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_sibling "
+                    "ON delegations(parent_delegation, status)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_parent ON delegations(parent_persona, updated_at)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_provider ON delegations(provider, provider_session_id)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_task ON delegations(task_code, subtask_code)")
@@ -4701,25 +4727,63 @@ async def _t3_legacy_projection_startup():
         _log_exc("t3code_legacy_projection", _exc, expected=True)
 
 
-def _delegation_insert(row: dict) -> None:
+#: 同一個父委派名下最多幾個併發 running 子單(防互派炸鏈)。
+DELEGATION_MAX_RUNNING_SIBLINGS = 3
+
+
+def _delegation_insert(row: dict, *, max_running_siblings: int = 0) -> bool:
+    """寫一列委派,回傳「真的寫進去了嗎」。
+
+    `max_running_siblings`(2026-12-07,還 15170d6 記下的 TOCTOU):把
+    「同父併發 running 子單 ≤ N」這道閘門做進 **INSERT 自己的 WHERE
+    子句**,誰的 rowcount=1 就是誰拿到額度。
+
+    為什麼非得做進 SQL:`app_delegation_create` 的記憶體前檢(數 sib_rows)
+    與這支 INSERT 之間隔著**整個 provider spawn** —— codex `thread/start`
+    + `start_turn`,或 `ccsess new` + `_cc_wait_ready` + 貼字,動輒數秒,
+    中間好幾個 await。兩張同父的派工單同時進來,會雙雙通過前檢、雙雙寫
+    進去,閘門等於不存在。程式碼層的檢查擋不住這種窗口,只有讓「數」與
+    「寫」落在同一個 SQL 語句裡才是原子的。
+
+    `max_running_siblings=0`(預設)= 不設閘門,行為與改動前完全相同;
+    `row` 沒有父委派時也一樣不設閘門(頂層派工不受子額限制)。
+    """
     import sqlite3
+    parent_delegation = str(row.get("parent_delegation")
+                            or (row.get("meta") or {}).get("parent_delegation")
+                            or "")
+    cols = ("id, work_order, parent_persona, parent_session, created_via, provider,"
+            " title, objective, cwd, status, provider_session_id, codex_thread_id,"
+            " cc_session_name, created_at, updated_at, last_error, meta,"
+            " task_code, subtask_code, parent_delegation")
+    args = [row.get("id"), row.get("work_order"), row.get("parent_persona"),
+            row.get("parent_session"), row.get("created_via"), row.get("provider"),
+            row.get("title"), row.get("objective"), row.get("cwd"), row.get("status"),
+            row.get("provider_session_id"), row.get("codex_thread_id"),
+            row.get("cc_session_name"), row.get("created_at"), row.get("updated_at"),
+            row.get("last_error"), json.dumps(row.get("meta") or {}, ensure_ascii=False),
+            row.get("task_code"), row.get("subtask_code"), parent_delegation or None]
     con = sqlite3.connect(CANON_DB, timeout=30)
     try:
-        con.execute("""INSERT INTO delegations
-            (id, work_order, parent_persona, parent_session, created_via, provider,
-             title, objective, cwd, status, provider_session_id, codex_thread_id,
-             cc_session_name, created_at, updated_at, last_error, meta,
-             task_code, subtask_code)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (row.get("id"), row.get("work_order"), row.get("parent_persona"),
-             row.get("parent_session"), row.get("created_via"), row.get("provider"),
-             row.get("title"), row.get("objective"), row.get("cwd"), row.get("status"),
-             row.get("provider_session_id"), row.get("codex_thread_id"),
-             row.get("cc_session_name"), row.get("created_at"), row.get("updated_at"),
-             row.get("last_error"), json.dumps(row.get("meta") or {}, ensure_ascii=False),
-             row.get("task_code"), row.get("subtask_code")))
+        if max_running_siblings > 0 and parent_delegation:
+            # INSERT … SELECT … WHERE (SELECT COUNT(…)) < ?:計數與寫入同一
+            # 語句、同一個隱式交易,所以沒有「數完到寫入」的窗口。
+            cur = con.execute(
+                f"INSERT INTO delegations ({cols})\n"
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n"
+                "WHERE (SELECT COUNT(*) FROM delegations\n"
+                "       WHERE parent_delegation = ? AND status = 'running') < ?",
+                (*args, parent_delegation, max_running_siblings))
+            inserted = cur.rowcount > 0
+        else:
+            con.execute(
+                f"INSERT INTO delegations ({cols})\n"
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                args)
+            inserted = True
         con.commit()
         con.close()
+        return inserted
     finally:
         con.close()
 
@@ -35741,6 +35805,7 @@ async def app_delegation_create(request: Request):
     parent_delegation_ref = str(body.get("parent_delegation") or "").strip()
     parent_dlg_id = ""
     depth = 0
+    running_children = 0
     if parent_delegation_ref:
         prow = await asyncio.to_thread(_delegation_get, parent_delegation_ref)
         if not prow:
@@ -35751,14 +35816,19 @@ async def app_delegation_create(request: Request):
         if depth > 2:
             raise HTTPException(status_code=400,
                                 detail="delegation chain too deep (max depth 2)")
+        # 前檢:在 spawn **之前**就拒,這樣超額的請求不會白開一條 provider
+        # session。它不是原子的(與下面的 INSERT 之間隔著整個 spawn),真正
+        # 的閘門在 `_delegation_insert(max_running_siblings=…)` 的 SQL 裡。
         sib_rows = await asyncio.to_thread(_delegation_rows, limit=200)
         running_children = sum(
             1 for r in sib_rows
             if _delegation_meta(dict(r)).get("parent_delegation") == parent_dlg_id
             and dict(r).get("status") == "running")
-        if running_children >= 3:
-            raise HTTPException(status_code=429,
-                                detail="parent already has 3 running children")
+        if running_children >= DELEGATION_MAX_RUNNING_SIBLINGS:
+            raise HTTPException(
+                status_code=429,
+                detail=f"parent already has {DELEGATION_MAX_RUNNING_SIBLINGS}"
+                       " running children")
     did = "dlg-" + uuid.uuid4().hex[:16]
     now = time.time()
     # 戶政(藍圖 §3.1):registry 配額前檢(depth/子額/全域 task 上限)。
@@ -35864,9 +35934,31 @@ async def app_delegation_create(request: Request):
         "subtask_code": subtask_code,
     }
     try:
-        await asyncio.to_thread(_delegation_insert, row)
+        inserted = await asyncio.to_thread(
+            _delegation_insert, row,
+            max_running_siblings=DELEGATION_MAX_RUNNING_SIBLINGS)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"delegation registry write failed: {e}")
+    if not inserted:
+        # SQL 閘門擋下來了 = 在我們 spawn 的這幾秒內,另一張同父派工單把最後
+        # 一個額度拿走了(前檢通過但實際已滿)。**provider session 已經開出去
+        # 了**,所以這裡絕不能只回個 429 就算了 —— 把座標整組 log 出來,才
+        # 不會變成一條沒人知道存在的孤兒 session(靜默失敗是這個系統最大的
+        # 病原)。殘留的清理走既有的 registry reap / 🧹收工,不在這裡動手:
+        # 這條路徑上硬拆 provider session 會長出一組新的失敗模式。
+        _log_event("delegation_create_sibling_cap_raced",
+                   work_order=work_order,
+                   parent_delegation=parent_dlg_id,
+                   provider=provider,
+                   cap=DELEGATION_MAX_RUNNING_SIBLINGS,
+                   precheck_running=running_children,
+                   orphan_provider_session=provider_session_id or None,
+                   orphan_codex_thread=codex_thread_id or None,
+                   orphan_cc_session=cc_session_name or None)
+        raise HTTPException(
+            status_code=429,
+            detail=f"parent already has {DELEGATION_MAX_RUNNING_SIBLINGS}"
+                   " running children (lost the race while starting this one)")
     _registry_register(
         f"delegation:{did}", provider=provider, name=title,
         purpose=(body.get("purpose") or "").strip() or objective[:200],
