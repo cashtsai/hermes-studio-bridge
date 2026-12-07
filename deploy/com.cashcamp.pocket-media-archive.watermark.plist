@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  看水位的媒體庫清理觸發器(2026-12-07 補)。
+  為什麼是 StartInterval + 腳本判斷、而不是某種「低水位事件」:
+  launchd 沒有那種觸發器,理由寫在 deploy/media-archive-watermark.sh 檔頭。
+
+  跟 com.cashcamp.pocket-media-archive.weekly 並存:那隻是日曆(禮拜一 04:10),
+  這隻是水位(每 30 分鐘問一次 df,健康就立刻走人)。兩隻叫的是同一個 wrapper,
+  wrapper 自己拿鎖,所以不會互踩。
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.cashcamp.pocket-media-archive.watermark</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/xcash/apps/hermes-openwebui-bridge/deploy/media-archive-watermark.sh</string>
+	</array>
+	<key>StandardErrorPath</key>
+	<string>/Users/xcash/Library/Logs/pocket-media-archive/watermark.error.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/xcash/Library/Logs/pocket-media-archive/watermark.out.log</string>
+	<!-- 30 分鐘。機器睡著時 launchd 會在醒來後補跑一次,不會整段漏掉。 -->
+	<key>StartInterval</key>
+	<integer>1800</integer>
+	<!-- 開機/載入時也跑一次:上次當掉時的低水位不該等到下一個整點。 -->
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- 清理是背景雜務,不准跟 bridge / build 搶 IO 與 CPU。 -->
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>LowPriorityIO</key>
+	<true/>
+	<key>Nice</key>
+	<integer>5</integer>
+	<key>WorkingDirectory</key>
+	<string>/Users/xcash</string>
+</dict>
+</plist>
