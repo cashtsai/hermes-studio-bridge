@@ -100,7 +100,7 @@ curl -s localhost:8081/health | python3 -m json.tool | sed -n '/file_io/,/^    }
 | `io_breaker_rejected` / `io_guard_rejected` | 0 成本拒絕(沒有回退可走時 HTTP 面回 503) |
 | `io_pool_saturated` | 專用池滿了 —— 看 `inflight`,通常代表有一批執行緒永久洩漏了 |
 | `file_original_unreadable_try_archive` | `/file` 的原檔問不到,正在走封存回退(**不是**錯誤) |
-| `tg_attachment_io_blocked` | TG 附件的原檔被擋,改查封存;時間節流,次數看斷路器的 `rejected` |
+| `tg_attachment_io_blocked` | TG 附件的原檔被擋,改查封存;按**跳閘前綴**時間節流(一場事故、一個冷卻期一筆),次數看斷路器的 `rejected` |
 
 ## 跳閘的語意:「這條路不通」,不是「拒絕」
 
@@ -116,6 +116,16 @@ curl -s localhost:8081/health | python3 -m json.tool | sed -n '/file_io/,/^    }
 時才** re-raise。目前這樣接的地方:
 
 - `GET /file`:接住 → `resolve_original` 封存回退 → 都沒有才 503。
+
+兩個要知道的邊角(2026-12-08):
+
+- **跳閘期間可能安靜拿到舊版本**:原檔其實健在、只是被同前綴的壞路徑連坐
+  時,`/file` 供的是**封存快照**而不是原檔。跳閘期間原檔讀不到,這是對的
+  選擇 —— 但排查「使用者看到舊圖」時要記得這條路。
+- **TG 附件的封存答案有 60 秒快取**(`_ARCHIVED_OK_TTL`):剛封存好的快照
+  最多慢一個 TTL 才被認出來;跳閘的冷快取第一輪會先給占位,背景查詢落地
+  後下一輪渲染收斂。這是把封存查詢移出事件圈的代價(round 2 的 90 倍
+  回歸就是在事件圈上逐列開 sqlite)。
   (遠端控制台那支**刻意沒有**回退:封存檔不在
   `POCKET_CONSOLE_REMOTE_FILE_ROOTS` 底下,供出去等於繞過唯讀目錄限制。)
 - `_tg_file_ok`:被擋 → 查封存 → 都沒有才退人話占位,而且**留痕**。
@@ -163,8 +173,10 @@ sqlite 的**。兩者的壞法不同:
 
 - `_tg_extract_attachments` → `_tg_file_ok` 是**同步**函式,卻被
   `async def tg_mirror_event` 直接呼叫,所以那個 `isfile` 跑在事件圈上
-  (另兩個呼叫端是同步函式,改成 await 要連帶動三處)。這輪只讓它問斷路器:
-  擋不住第一次踩,擋得住之後每一次。
+  (另兩個呼叫端是同步函式,改成 await 要連帶動三處)。斷路器擋住重複的
+  isfile;被擋後的封存查詢走 `_ARCHIVED_OK_CACHE` + 背景 worker(round 3),
+  事件圈上不再開 sqlite。**未跳閘的缺檔路徑**仍同步查一次(main 既有代價,
+  第一眼就要對),之後由快取攤掉。
 - 同一個形狀的盲點棘輪掃不到:`_blocking_sqlite` 不下鑽巢狀 `def`,而
   `_media_store().resolve_original(...)` 是屬性呼叫,名稱解析不到。
 - `_snapshot_file` 只量了 `open()`,後面的 `read()` 迴圈沒有單獨量

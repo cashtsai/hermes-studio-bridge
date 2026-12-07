@@ -440,6 +440,14 @@ def blocked(path: str, *, claim: bool = False) -> bool:
     return BREAKER.blocked(path, claim=claim)
 
 
+def blocked_key(path: str, *, claim: bool = False) -> str | None:
+    """同 `blocked`,但回**擋住它的那個前綴**(沒被擋回 None)。
+
+    給「留痕要按事故分組」的呼叫端用:同一個死掛載底下的幾百條路徑,
+    事故單位是跳閘的前綴,不是個別路徑。"""
+    return BREAKER.blocked_key(path, take_probe=claim)
+
+
 def record_failure(path: str, *, reason: str = "deadline") -> list[str]:
     return BREAKER.record_failure(path, reason=reason)
 

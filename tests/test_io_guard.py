@@ -718,13 +718,27 @@ class BreakerFallsBackRatherThanRefusingTests(_GuardTestCase):
         self.assertEqual(resp.json()["error"]["kind"], "IOCircuitOpen")
 
     # ── TG 附件 ─────────────────────────────────────────────────────────
+    @staticmethod
+    def _reset_archived_cache():
+        with bridge._ARCHIVED_OK_LOCK:
+            bridge._ARCHIVED_OK_CACHE.clear()
+            bridge._ARCHIVED_OK_PENDING.clear()
+
     def test_tg_attachment_keeps_the_archived_reference_when_tripped(self):
-        """被擋就退占位 = 已經封存好的附件在 TG 歷史裡安靜地變成一句廢話。"""
+        """被擋就退占位 = 已經封存好的附件在 TG 歷史裡安靜地變成一句廢話。
+
+        round 3 之後被擋分支的封存查詢走背景 worker(事件圈上不准開
+        sqlite),所以「收斂後」的渲染才是驗收點:第一輪可以占位,
+        worker 落地後**必須**回到一等附件 —— 回退仍然要走到,只是
+        不在呼叫執行緒上付錢。"""
+        self._reset_archived_cache()
         real = self._archived("doc.pdf", b"%PDF-1.4 archived")
         self._trip(real)
 
         with patch.object(bridge, "_log_event",
                           side_effect=bridge._log_event) as logged:
+            bridge._tg_extract_attachments(f"看這份 MEDIA:{real}")   # 排查詢
+            bridge._archived_ok_drain_for_testing()
             text, atts = bridge._tg_extract_attachments(f"看這份 MEDIA:{real}")
 
         self.assertEqual([a["path"] for a in atts], [real],
@@ -733,6 +747,62 @@ class BreakerFallsBackRatherThanRefusingTests(_GuardTestCase):
         events = [c.args[0] for c in logged.call_args_list if c.args]
         self.assertIn("tg_attachment_io_blocked", events,
                       "靜默跳過 —— 事故現場只會看到附件安靜地消失")
+
+    def test_tg_blocked_log_keys_by_tripped_prefix_not_path(self):
+        """死掛載的定義就是「底下每條路徑都被擋」—— 留痕單位是事故
+        (跳閘前綴),不是路徑。按路徑記的話,同一前綴下 600 條路徑一次
+        渲染留 600 筆、512 上限中途 clear,節流在它要防的場景裡形同虛設
+        (2026-12-07 round 2 驗收實測)。"""
+        self._reset_archived_cache()
+        base = os.path.realpath(
+            os.path.join(tempfile.gettempdir(), "io-guard-dead-mount"))
+        # 讓**目錄**跳閘:≥2 條不同路徑、各 BREAKER_FAILURES 次
+        self._trip(os.path.join(base, "seed-a.png"))
+        self._trip(os.path.join(base, "seed-b.png"))
+        self.assertTrue(io_guard.blocked(base), "目錄本身要跳閘")
+        bridge._TG_IO_BLOCKED_LOG_STATE.clear()
+        with patch.object(bridge, "_log_event") as logged:
+            for i in range(30):
+                bridge._tg_extract_attachments(
+                    f"MEDIA:{os.path.join(base, f'f{i:02d}.png')}")
+        bridge._archived_ok_drain_for_testing()   # 背景查詢落地才准收攤
+        events = [c.args[0] for c in logged.call_args_list if c.args]
+        self.assertEqual(
+            events.count("tg_attachment_io_blocked"), 1,
+            f"同一場事故留了 {events.count('tg_attachment_io_blocked')} 筆"
+            " —— 節流簿又按路徑記了")
+
+    def test_tg_blocked_fallback_stays_off_the_calling_thread(self):
+        """round 2 的 blocker 釘死:跳閘期間的封存查詢**不准**回到呼叫
+        執行緒(= 事件圈),而且代價是 O(不同路徑數),不是 O(列數)。
+
+        實測背景:每列同步 resolve_original = 0.55→49.3 ms/列(90 倍),
+        掃 100 列 = 事件圈停 1.4~4 秒 —— 把這個形狀直接變成紅燈。"""
+        import threading as _threading
+        self._reset_archived_cache()
+        real = self._archived("pin.pdf", b"%PDF-1.4 pinned")
+        self._trip(real)
+
+        probes: list[bool] = []
+        orig_probe = bridge._archived_ok_probe
+
+        def _counting(path):
+            probes.append(_threading.current_thread()
+                          is _threading.main_thread())
+            return orig_probe(path)
+
+        with patch.object(bridge, "_archived_ok_probe",
+                          side_effect=_counting):
+            for _ in range(50):          # 同一條路徑掃 50 列
+                bridge._tg_extract_attachments(f"MEDIA:{real}")
+            bridge._archived_ok_drain_for_testing()
+
+        self.assertLessEqual(len(probes), 2,
+                             f"被擋分支每列都在重新問封存({len(probes)} 次)"
+                             " —— 快取沒生效,90 倍回歸回來了")
+        self.assertNotIn(True, probes,
+                         "封存查詢跑回了呼叫執行緒(事件圈)—— "
+                         "blocking=False 被改掉了")
 
     def test_tg_attachment_without_an_archive_degrades_but_leaves_a_trace(self):
         """兩者皆無才退占位 —— 但退占位這件事本身也要留得下痕。"""

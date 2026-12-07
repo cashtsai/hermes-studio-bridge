@@ -17566,26 +17566,133 @@ _TG_SENT_MIRROR_PATH = re.compile(
     r"(?P<path>[^\]\n]+)\]$",
     re.M)   # 行錨定理由同上;路徑允許含空白(image_cache 檔名會有)
 
-#: 「TG 附件的原檔被斷路器擋掉」的留痕節流簿:前綴雜湊 → 上次留痕時戳。
+#: 「TG 附件的原檔被斷路器擋掉」的留痕節流簿:**跳閘前綴**雜湊 → 上次留痕
+#: 時戳(monotonic)。
 #
+# 鍵是跳閘的前綴,不是個別路徑(2026-12-07 驗收實測):死掛載的定義就是
+# 「底下每條路徑都被擋」,按路徑記的話同一個前綴底下 600 條路徑一次渲染
+# 就留 600 筆、512 上限還會在渲染中途 clear 把前面的忘掉 —— 節流在它要防
+# 的場景裡形同虛設。一個前綴 = 一場事故 = 一個冷卻期一筆。
 # 為什麼要節流而不是逐次留:歷史渲染每抓一次就把每一列重跑一遍
 # `_tg_file_ok`,跳閘期間逐次留會把事件流洗掉(`io_guard._Entry.rejected`
 # 改成計數就是為了同一件事)。
 # 為什麼不用「記過就永不再記」的集合:掛載修好又壞掉時第二次就變成靜默,
 # 而靜默失敗正是這條要修的病。時間節流兩邊都顧得到。
-# 形狀抄 `_HTTP_4XX_LOG_STATE`:有界,滿了整批丟掉。
+# 形狀對齊 `_HTTP_4XX_LOG_STATE`:monotonic + 鎖、有界,滿了整批丟掉。
 _TG_IO_BLOCKED_LOG_STATE: dict[str, float] = {}
+_TG_IO_BLOCKED_LOG_LOCK = threading.Lock()
 
 
-def _tg_io_blocked_should_log(path: str) -> bool:
-    now = time.time()
-    key = _short_hash(path)
-    if now - _TG_IO_BLOCKED_LOG_STATE.get(key, 0.0) < io_guard.BREAKER_COOLDOWN:
+def _tg_io_blocked_should_log(tripped_prefix: str) -> bool:
+    now = time.monotonic()
+    key = _short_hash(tripped_prefix)
+    with _TG_IO_BLOCKED_LOG_LOCK:
+        last = _TG_IO_BLOCKED_LOG_STATE.get(key)
+        if last is not None and now - last < io_guard.BREAKER_COOLDOWN:
+            return False
+        if len(_TG_IO_BLOCKED_LOG_STATE) > 512:   # 有界,不隨前綴數無限長
+            _TG_IO_BLOCKED_LOG_STATE.clear()
+        _TG_IO_BLOCKED_LOG_STATE[key] = now
+        return True
+
+
+# ── 「這條路徑有沒有封存快照」的答案快取 ────────────────────────────────
+#
+# 為什麼存在(2026-12-07 驗收實測,4-4 round 2 的 blocker):跳閘期間
+# `_tg_file_ok` 的封存回退對**每一列**同步跑一次 `resolve_original` ——
+# 那支每次呼叫都開一條新 sqlite 連線,0.55 ms/列 → 49.3 ms/列(90 倍),
+# 而整條呼叫鏈(`_tg_extract_attachments` ← `_persona_history` ←
+# `_hp_merged_messages` ← SSE)都在事件圈上:死掛載期間每次卡片流重掃
+# = 事件圈停 1.4~4 秒 —— 正是 4-4 要治的那場事故的形狀。
+#
+# 快取之後:代價 = O(不同路徑數),且 TTL 到期才重付。被擋分支(事件圈
+# 熱路徑)一律**不阻塞**:冷快取先回舊答案/占位並把查詢排去 worker,
+# 下一輪渲染自然收斂到真相 —— 歷史掃描本來就是每次狀態變動都重跑的。
+# 未跳閘的缺檔路徑維持同步查(main 既有行為:第一眼就要對),由快取
+# 把重複掃描的代價攤掉。
+_ARCHIVED_OK_CACHE: dict[str, tuple[float, bool]] = {}
+_ARCHIVED_OK_LOCK = threading.Lock()
+_ARCHIVED_OK_TTL = 60.0     # 封存快照幾乎只增不減;過期舊值仍比 False 誠實
+_ARCHIVED_OK_MAX = 1024
+_ARCHIVED_OK_PENDING: set[str] = set()
+_ARCHIVED_OK_POOL = None
+
+
+def _archived_ok_probe(path: str) -> bool:
+    """真的去問媒體庫(每次呼叫開一條 sqlite 連線)。事件圈上的呼叫端
+    不准直接跑這支 —— 走 `_archived_ok_cached(blocking=False)`。"""
+    try:
+        return _media_store().resolve_original(path) is not None
+    except Exception as exc:  # noqa: BLE001
+        _log_exc("_archived_ok_probe", exc, expected=True)
         return False
-    if len(_TG_IO_BLOCKED_LOG_STATE) > 512:   # 有界,不隨路徑數無限長
-        _TG_IO_BLOCKED_LOG_STATE.clear()
-    _TG_IO_BLOCKED_LOG_STATE[key] = now
-    return True
+
+
+def _archived_ok_store(path: str, ok: bool) -> None:
+    with _ARCHIVED_OK_LOCK:
+        if len(_ARCHIVED_OK_CACHE) >= _ARCHIVED_OK_MAX:
+            _ARCHIVED_OK_CACHE.clear()   # 有界;形狀同 _HTTP_4XX_LOG_STATE
+        _ARCHIVED_OK_CACHE[path] = (time.monotonic(), ok)
+
+
+def _archived_ok_executor():
+    # 不借 io_guard.pool():那座池的工作可能正卡在死掛載上等期限,封存
+    # 查詢(sqlite,跟壞掉的掛載不是同一個儲存)不能排在它們後面。
+    # 兩個 worker 夠用:單次查詢幾十 ms,積壓只發生在冷快取的第一輪。
+    global _ARCHIVED_OK_POOL
+    if _ARCHIVED_OK_POOL is None:
+        import concurrent.futures
+        with _ARCHIVED_OK_LOCK:
+            if _ARCHIVED_OK_POOL is None:
+                _ARCHIVED_OK_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="archived-ok")
+    return _ARCHIVED_OK_POOL
+
+
+def _archived_ok_schedule(path: str) -> None:
+    with _ARCHIVED_OK_LOCK:
+        if path in _ARCHIVED_OK_PENDING:
+            return
+        _ARCHIVED_OK_PENDING.add(path)
+
+    def _job():
+        try:
+            _archived_ok_store(path, _archived_ok_probe(path))
+        finally:
+            with _ARCHIVED_OK_LOCK:
+                _ARCHIVED_OK_PENDING.discard(path)
+
+    try:
+        _archived_ok_executor().submit(_job)
+    except RuntimeError:          # interpreter 收攤中:下輪再說
+        with _ARCHIVED_OK_LOCK:
+            _ARCHIVED_OK_PENDING.discard(path)
+
+
+def _archived_ok_cached(path: str, *, blocking: bool) -> bool:
+    now = time.monotonic()
+    with _ARCHIVED_OK_LOCK:
+        hit = _ARCHIVED_OK_CACHE.get(path)
+    if hit is not None and now - hit[0] < _ARCHIVED_OK_TTL:
+        return hit[1]
+    if blocking:
+        ok = _archived_ok_probe(path)
+        _archived_ok_store(path, ok)
+        return ok
+    _archived_ok_schedule(path)
+    # 過期舊值聊勝於占位(stale-while-revalidate);全新路徑先占位,
+    # worker 回來後下一輪渲染就是真相。
+    return hit[1] if hit is not None else False
+
+
+def _archived_ok_drain_for_testing(timeout: float = 5.0) -> None:
+    """等背景查詢全部落地 —— 只給測試用,production 沒有任何呼叫端。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _ARCHIVED_OK_LOCK:
+            if not _ARCHIVED_OK_PENDING:
+                return
+        time.sleep(0.01)
 
 
 def _tg_extract_attachments(content: str):
@@ -17615,7 +17722,9 @@ def _tg_extract_attachments(content: str):
         # —— 也就是說這個 `isfile` 跑在事件圈上,路徑由 TG/gateway 事件決定。
         # 踩到死掛載就是整條事件圈停住。這裡還沒辦法改成 await(呼叫端有兩處
         # 是同步函式,見交辦回報的「剩下的洞」),但斷路器擋得住**重複**踩:
-        # 第一次踩到的那條會凍住,之後同前綴一律 0 成本跳過。
+        # 第一次踩到的那條會凍住,之後同前綴的 isfile 不再發 syscall;
+        # 被擋後的封存回退走答案快取(_ARCHIVED_OK_CACHE),代價是
+        # O(不同路徑數) 的背景查詢,不是每列一次。
         #
         # 被擋 = 「原檔**問不到**」,不是「原檔不在」,更不是「這個引用無效」。
         # 上面 docstring 的三種情況裡,它屬於第二種(原檔拿不到但封存可能還
@@ -17623,25 +17732,25 @@ def _tg_extract_attachments(content: str):
         # sqlite、檔案在媒體庫目錄,跟壞掉的掛載不是同一個儲存。
         # 而且就算最後真的退占位也要**留痕**:這裡每次掃都會被擋,靜默跳過
         # 的話事故現場只看得到「附件安靜地消失」,那是本 repo 的頭號病原。
-        # (逐次留 log 會洗掉事件流 → 只在**第一次**被擋時留,之後的次數
+        # (留痕按**跳閘前綴**節流 —— 每場事故、每個冷卻期一筆;之後的次數
         # 由斷路器自己的 `rejected` 計數在 `/health` 上看得見。)
-        if io_guard.blocked(path, claim=True):
-            if _tg_io_blocked_should_log(path):
+        #
+        # 被擋分支的封存回退一律 blocking=False:這裡在事件圈熱路徑上
+        # (`_persona_history` ← `_hp_merged_messages` ← SSE),每列同步開
+        # sqlite 就是 round 2 被退件的 90 倍回歸。冷快取先占位、worker 落地
+        # 後下一輪渲染收斂 —— 歷史掃描本來就每次狀態變動都重跑。
+        tripped = io_guard.blocked_key(path, claim=True)
+        if tripped is not None:
+            if _tg_io_blocked_should_log(tripped):
                 _log_event("tg_attachment_io_blocked",
-                           path_hash=_short_hash(path),
+                           prefix_hash=_short_hash(tripped),
                            archive_fallback=True)
-            return _archived_ok(path)
+            return _archived_ok_cached(path, blocking=False)
         if io_guard.timed(path, os.path.isfile, path):
             return True
-        return _archived_ok(path)
-
-    def _archived_ok(path: str) -> bool:
-        """原檔拿不到 → 媒體庫有封存快照嗎?(`GET /file` 會從那裡供檔。)"""
-        try:
-            return _media_store().resolve_original(path) is not None
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_tg_extract_attachments._tg_file_ok", _exc, expected=True)
-            return False
+        # 未跳閘、單純缺檔(image_cache 修剪):維持同步查 —— 第一眼就要對
+        # (main 既有行為與代價),重複掃描由快取攤掉。
+        return _archived_ok_cached(path, blocking=True)
 
     def _img_att(path: str) -> str:
         """圖片路徑 → 附件(回空字串);檔案不在 → 人話占位帶檔名。"""
