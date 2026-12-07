@@ -42,8 +42,14 @@ HTTP 還回 200、真端點逾時,因為檔案 I/O 執行緒全卡在 `open()`�
 重複失敗只封鎖它自己,不會連坐同目錄的好檔。死掛載底下每個路徑都會失敗,
 所以第 2 個不同路徑一失敗就封整片 —— 代價封頂在「門檻 + 1」條執行緒。
 
-`/`、`/Users`、家目錄、`/tmp`、`/private/tmp`、`/var/folders` **永遠不准**
-當跳閘單位(跳了等於自己把附件功能關掉)。
+`/`、`/Users`、家目錄、`/tmp`、`/private`、`/private/tmp`、`/var/folders`
+**永遠不准**當跳閘單位(跳了等於自己把附件功能關掉)。
+
+爬 key 鏈時碰到這些前綴就**停**,不是跳過它繼續往上爬 —— 不然白名單會被
+它自己的上一層繞過。第一版就踩到:`/private/tmp` 在清單裡,父層 `/private`
+不在,macOS 的真實路徑一路爬到 `/private`,**整個 `/private` 變成可跳閘
+單位**。「不准跳閘」的理由永遠是「太廣」,祖先只會更廣,所以 break 才是
+對的,補清單只是打地鼠。
 
 ## 復原
 
@@ -91,13 +97,33 @@ curl -s localhost:8081/health | python3 -m json.tool | sed -n '/file_io/,/^    }
 | `io_slow_syscall` | syscall 慢到不健康,但還是回來了 |
 | `io_breaker_opened` | 某前綴跳閘(附件會少,但這不是壞了) |
 | `io_breaker_probe` / `io_breaker_closed` / `io_breaker_reopened` | 復原流程 |
-| `io_breaker_rejected` / `io_guard_rejected` | 0 成本拒絕(HTTP 面回 503) |
+| `io_breaker_rejected` / `io_guard_rejected` | 0 成本拒絕(沒有回退可走時 HTTP 面回 503) |
 | `io_pool_saturated` | 專用池滿了 —— 看 `inflight`,通常代表有一批執行緒永久洩漏了 |
+| `file_original_unreadable_try_archive` | `/file` 的原檔問不到,正在走封存回退(**不是**錯誤) |
+| `tg_attachment_io_blocked` | TG 附件的原檔被擋,改查封存;時間節流,次數看斷路器的 `rejected` |
+
+## 跳閘的語意:「這條路不通」,不是「拒絕」
+
+這是 2026-12-07 第一版寫錯、驗收擋下來的地方,也是最容易再寫錯一次的地方:
+守衛失敗的意思是「**這條路**不通」,不是「這個檔不存在」,更不是
+「請求失敗」。所以它該讓流程**走向回退,而不是取代回退**。
+
+具體地說,原檔問不到時媒體庫的**封存快照**通常還在 —— 索引在 sqlite、
+檔案在媒體庫自己的目錄,跟壞掉的那個掛載不是同一個儲存。直接回 503 /
+直接退占位,等於一個壞掉的暫存檔路徑把一條本來走得通的路一起關掉。
+
+有回退路的呼叫端要**自己接住** `GuardedIOError`、走回退、**連回退也空手
+時才** re-raise。目前這樣接的地方:
+
+- `GET /file`:接住 → `resolve_original` 封存回退 → 都沒有才 503。
+  (遠端控制台那支**刻意沒有**回退:封存檔不在
+  `POCKET_CONSOLE_REMOTE_FILE_ROOTS` 底下,供出去等於繞過唯讀目錄限制。)
+- `_tg_file_ok`:被擋 → 查封存 → 都沒有才退人話占位,而且**留痕**。
 
 ## HTTP 行為
 
-守衛主動讓請求失敗 → **503 `FILE_IO_UNAVAILABLE`** + `kind` + `Retry-After`
-(統一由 `_bridge_io_guard_handler` 翻譯)。
+守衛主動讓請求失敗、**而且沒有回退可走** → **503 `FILE_IO_UNAVAILABLE`**
++ `kind` + `Retry-After`(統一由 `_bridge_io_guard_handler` 翻譯)。
 
 **不是 404**:404 的意思是「這個檔不存在」,客戶端會據此放棄;真相是
 「現在問不到」,冷卻期滿該再試。**不是 500**:500 的意思是「我壞了」。
