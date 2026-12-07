@@ -1,0 +1,441 @@
+"""`io_guard`:期限會開槍、斷路器會跳、會復原、而且**不誤殺正常路徑**。
+
+為什麼這檔的重點是「不誤殺」而不只是「會跳」:斷路器是**會拒絕正常請求**的
+機制,寫壞了就是自己把附件功能關掉,而且症狀跟它要治的病一模一樣
+(檔案拿不到)。所以每一條跳閘的測試旁邊都釘一條「同目錄的好檔還拿得到」。
+
+對照的事故:2026-11-20 的 17.5 小時假死、2026-12-04 watchdog 連開四槍 ——
+檔案 I/O 執行緒全停在 `open()`。見 `io_guard.py` 檔頭與
+`tests/test_async_blocking_open.py`。
+"""
+import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
+import asyncio
+import os
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
+
+import bridge
+import io_guard
+from media_artifacts import MediaArtifactStore, vet_attachable_path
+
+
+class _GuardTestCase(unittest.TestCase):
+    """每個 case 都從乾淨的斷路器開始,而且把常數調到測試尺度。
+
+    常數是在**呼叫時**讀模組全域(不是 import 時綁死),所以直接改就生效 ——
+    io_guard 刻意這樣寫,就是為了讓這些測試不必靠 env 與子行程。
+    """
+
+    def setUp(self):
+        self._saved = {
+            name: getattr(io_guard, name) for name in (
+                "DEADLINE_SECONDS", "BATCH_DEADLINE_SECONDS",
+                "BREAKER_FAILURES", "BREAKER_WINDOW", "BREAKER_COOLDOWN",
+                "BREAKER_COOLDOWN_MAX", "SLOW_SYSCALL_SECONDS",
+                "POOL_WORKERS", "SQLITE_DEADLINE_SECONDS",
+            )
+        }
+        io_guard.DEADLINE_SECONDS = 0.3
+        io_guard.BATCH_DEADLINE_SECONDS = 0.3
+        io_guard.SQLITE_DEADLINE_SECONDS = 0.3
+        io_guard.BREAKER_FAILURES = 3
+        io_guard.BREAKER_WINDOW = 60.0
+        io_guard.BREAKER_COOLDOWN = 0.25
+        io_guard.BREAKER_COOLDOWN_MAX = 2.0
+        io_guard.SLOW_SYSCALL_SECONDS = 0.2
+        io_guard.reset_for_tests()
+
+    def tearDown(self):
+        for name, value in self._saved.items():
+            setattr(io_guard, name, value)
+        io_guard.reset_for_tests()
+
+
+# ── 跳閘單位 ─────────────────────────────────────────────────────────────
+class PrefixKeyTests(_GuardTestCase):
+
+    def test_keys_go_from_exact_path_up_to_bounded_depth(self):
+        keys = io_guard.prefix_keys(
+            "/Users/u/Library/Developer/CoreDevice/DeviceFS/dev/clip.mov")
+        self.assertEqual(
+            keys[0],
+            "/Users/u/Library/Developer/CoreDevice/DeviceFS/dev/clip.mov")
+        self.assertIn("/Users/u/Library/Developer/CoreDevice/DeviceFS", keys)
+        self.assertLessEqual(len(keys), io_guard.MAX_PREFIX_DEPTH)
+
+    def test_broad_prefixes_are_never_a_trip_unit(self):
+        """`/`、`/Users`、家目錄、`/tmp` 跳了等於把整台機器的檔案 I/O 關掉。"""
+        keys = io_guard.prefix_keys("/tmp/work/out.mp4")
+        for forbidden in ("/", "/tmp", os.path.realpath("/tmp"),
+                          os.path.realpath(os.path.expanduser("~")), "/Users"):
+            self.assertNotIn(forbidden, keys)
+
+    def test_relative_paths_have_no_keys(self):
+        self.assertEqual(io_guard.prefix_keys("relative/x.png"), [])
+        self.assertEqual(io_guard.prefix_keys(""), [])
+
+
+# ── 斷路器:跳、復原、不誤殺 ─────────────────────────────────────────────
+class BreakerTests(_GuardTestCase):
+
+    def test_exact_path_trips_after_threshold(self):
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES - 1):
+            io_guard.record_failure(path)
+            self.assertFalse(io_guard.blocked(path), "門檻沒到就跳 = 誤殺")
+        io_guard.record_failure(path)
+        self.assertTrue(io_guard.blocked(path))
+
+    def test_one_bad_file_never_takes_down_its_siblings(self):
+        """**最重要的那條**:一個壞檔只封鎖它自己。
+
+        壞檔(權限壞掉、正在被寫的大檔)重複失敗不代表目錄壞了。祖先前綴
+        要求「失敗來自至少 2 個不同路徑」正是為了這個 —— 否則一個爛檔就
+        能把整個工作目錄的附件關掉。
+        """
+        bad = "/mnt/live/bad.mov"
+        good = "/mnt/live/good.png"
+        for _ in range(io_guard.BREAKER_FAILURES * 3):
+            io_guard.record_failure(bad)
+        self.assertTrue(io_guard.blocked(bad))
+        self.assertFalse(io_guard.blocked(good),
+                         "同目錄的好檔被連坐了 —— 斷路器變成自殺開關")
+        self.assertFalse(io_guard.blocked("/mnt/live/sub/other.pdf"))
+
+    def test_dead_mount_trips_the_whole_prefix(self):
+        """死掛載底下**每個**路徑都會失敗 → 第 2 個不同路徑一失敗就封整片。
+
+        代價封頂在「門檻 + 1」條執行緒,這就是斷路器存在的理由:
+        逾時只會讓每一個新請求各自再吃掉一條執行緒。
+        """
+        mount = "/mnt/devicefs"
+        first = f"{mount}/a/clip.mov"
+        second = f"{mount}/b/photo.png"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(first)
+        self.assertFalse(io_guard.blocked(second), "還只有一個路徑失敗過")
+        io_guard.record_failure(second)
+        self.assertTrue(io_guard.blocked(f"{mount}/c/never-touched.pdf"),
+                        "整個掛載點應該已經封起來了")
+
+    def test_cooldown_expiry_lets_exactly_one_probe_through(self):
+        path = "/mnt/dead/one.mov"
+        sibling = "/mnt/dead/two.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        io_guard.record_failure(sibling)      # 把整個 /mnt/dead 也跳掉
+        self.assertTrue(io_guard.blocked(path))
+
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+        # 第一個進來的認領探針額度 → 放行
+        self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
+        # 同時間第二個還是被擋(別一群人一起衝死掛載)
+        self.assertIsNotNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
+
+    def test_probe_success_closes_and_probe_failure_backs_off(self):
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+        io_guard.BREAKER.blocked_key(path, take_probe=True)   # 認領探針
+        io_guard.record_failure(path)                          # 探針又失敗
+        self.assertTrue(io_guard.blocked(path), "探針失敗要重新跳閘")
+
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+        self.assertTrue(io_guard.blocked(path),
+                        "冷卻應該加倍了,這個時間點還不該放行")
+
+        # 退避上限把它收在 BREAKER_COOLDOWN_MAX 內 → 等到就放行、探針成功 → 關閉
+        time.sleep(io_guard.BREAKER_COOLDOWN * 2)
+        self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
+        io_guard.record_success(path)
+        self.assertFalse(io_guard.blocked(path), "掛載修好了就該自己復原")
+        snapshot = io_guard.BREAKER.snapshot()
+        self.assertEqual(snapshot["open"], [])
+
+    def test_stale_probe_does_not_block_recovery_for_ever(self):
+        """探針自己卡住(永遠不回來)不准把復原之路堵死。"""
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+        self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
+        # 探針發出就沒回來 → 超過 2×deadline 後額度作廢,下一個可以再探
+        time.sleep(2 * io_guard.DEADLINE_SECONDS + 0.05)
+        self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
+
+    def test_success_elsewhere_clears_the_directory_but_not_the_bad_file(self):
+        """同目錄下讀得出東西 = **那個目錄**不是死掛載 → 清掉目錄的失敗記錄。
+
+        壞檔自己的記錄**不清**(它確實還是壞的)—— 成功的是別人,不是它。
+        這條與 `test_one_bad_file_never_takes_down_its_siblings` 是同一件事
+        的兩面:封鎖的粒度要停在真的壞掉的那一層。
+        """
+        mount = "/mnt/flaky"
+        bad, good = f"{mount}/a.mov", f"{mount}/b.png"
+        io_guard.record_failure(bad)
+        io_guard.record_failure(bad)
+        io_guard.record_success(good)
+        io_guard.record_failure(bad)
+        self.assertTrue(io_guard.blocked(bad), "壞檔還是壞的")
+        self.assertFalse(io_guard.blocked(good),
+                         "目錄的失敗記錄被成功清掉了才對")
+        # 再踩一個不同路徑也不該立刻把目錄跳掉 —— 計數已經被成功歸零
+        io_guard.record_failure(f"{mount}/c.pdf")
+        self.assertFalse(io_guard.blocked(good))
+
+    def test_window_forgets_ancient_failures(self):
+        path = "/mnt/dead/one.mov"
+        io_guard.BREAKER_WINDOW = 0.15
+        io_guard.record_failure(path)
+        io_guard.record_failure(path)
+        time.sleep(0.2)
+        io_guard.record_failure(path)
+        self.assertFalse(io_guard.blocked(path),
+                         "視窗外的舊失敗不該累積成跳閘")
+
+    def test_tracked_keys_are_capped(self):
+        saved = io_guard.MAX_TRACKED_KEYS
+        io_guard.MAX_TRACKED_KEYS = 64
+        try:
+            for i in range(400):
+                io_guard.record_failure(f"/mnt/x/{i}/f.mov")
+            self.assertLessEqual(io_guard.BREAKER.snapshot()["tracked"], 400)
+        finally:
+            io_guard.MAX_TRACKED_KEYS = saved
+
+
+# ── 期限 + 專用池 ────────────────────────────────────────────────────────
+class DeadlineTests(_GuardTestCase):
+
+    def test_deadline_fires_and_records_a_breaker_failure(self):
+        """逾時的價值不在「這個請求快點死」,在**它是斷路器的眼睛**。"""
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        async def scenario():
+            path = "/mnt/dead/stuck.mov"
+            for _ in range(io_guard.BREAKER_FAILURES):
+                with self.assertRaises(io_guard.IODeadlineExceeded):
+                    await io_guard.run_path_io(
+                        path, release.wait, 30, op="test.stuck")
+            return path
+
+        path = asyncio.run(scenario())
+        self.assertTrue(io_guard.blocked(path),
+                        "連續逾時之後斷路器就該跳 —— 不然下一個請求再吃一條執行緒")
+
+    def test_open_breaker_rejects_without_touching_the_filesystem(self):
+        """跳閘後是 **0 成本拒絕**:連 syscall 都不發(所以不再吃執行緒)。"""
+        calls = []
+
+        def _never():
+            calls.append(1)
+            return True
+
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+
+        async def scenario():
+            with self.assertRaises(io_guard.IOCircuitOpen):
+                await io_guard.run_path_io(path, _never, op="test.rejected")
+
+        asyncio.run(scenario())
+        self.assertEqual(calls, [], "斷路器開著卻還是跑進去了")
+
+    def test_success_runs_on_the_dedicated_file_pool(self):
+        """檔案 I/O 不准跟 sqlite 共用池 —— 死掛載的洩漏會把 sqlite 餓死。"""
+        async def scenario():
+            name = await io_guard.run_path_io(
+                "/tmp/whatever.png", threading.current_thread,
+                op="test.thread")
+            sqlite_name = await io_guard.run_sqlite_io(
+                threading.current_thread, op="test.sqlite_thread")
+            return name.name, sqlite_name.name
+
+        file_thread, sqlite_thread = asyncio.run(scenario())
+        self.assertTrue(file_thread.startswith("bridge-fileio"), file_thread)
+        self.assertFalse(sqlite_thread.startswith("bridge-fileio"),
+                         "sqlite 被塞進檔案 I/O 小池了 —— 兩種壞法混在一起")
+
+    def test_saturated_pool_rejects_without_blaming_the_path(self):
+        """池滿**不是那條路徑的錯**:記在它頭上就是一次塞車誤殺一堆前綴。"""
+        io_guard.POOL_WORKERS = 2
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        async def scenario():
+            stuck = [
+                asyncio.create_task(io_guard.run_file_io(
+                    release.wait, 30, timeout=5, op="test.hold"))
+                for _ in range(2)
+            ]
+            await asyncio.sleep(0.05)
+            with self.assertRaises(io_guard.IOPoolSaturated):
+                await io_guard.run_path_io(
+                    "/mnt/healthy/x.png", lambda: True, op="test.saturated")
+            release.set()
+            await asyncio.gather(*stuck, return_exceptions=True)
+
+        asyncio.run(scenario())
+        self.assertFalse(io_guard.blocked("/mnt/healthy/x.png"),
+                         "池滿被誤記成這條路徑的失敗了")
+
+    def test_inflight_accounting_returns_to_zero(self):
+        async def scenario():
+            await io_guard.run_file_io(lambda: True, op="test.ok")
+
+        asyncio.run(scenario())
+        deadline = time.monotonic() + 2
+        while io_guard.inflight() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(io_guard.inflight(), 0)
+
+    def test_guarded_errors_are_oserrors(self):
+        """既有的 `except OSError:` 分支要能自動把守衛失敗降級成「讀不到」。"""
+        for exc in (io_guard.IOCircuitOpen, io_guard.IODeadlineExceeded,
+                    io_guard.IOPoolSaturated):
+            self.assertTrue(issubclass(exc, OSError), exc)
+            self.assertTrue(issubclass(exc, TimeoutError), exc)
+
+
+# ── 同步側:慢 syscall 也要餵給斷路器 ────────────────────────────────────
+class TimedSyscallTests(_GuardTestCase):
+
+    def test_slow_syscall_counts_as_a_failure(self):
+        """「慢到不健康但還是回來了」只有在這裡量得到(卡死那種由期限認列)。"""
+        path = "/mnt/slow/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.timed(path, time.sleep, io_guard.SLOW_SYSCALL_SECONDS + 0.05)
+        self.assertTrue(io_guard.blocked(path))
+
+    def test_fast_syscall_counts_as_a_success(self):
+        path = "/mnt/slow/one.mov"
+        io_guard.record_failure(path)
+        io_guard.record_failure(path)
+        io_guard.timed(path, lambda: True)
+        io_guard.record_failure(path)
+        self.assertFalse(io_guard.blocked(path))
+
+    def test_real_oserror_is_not_a_breaker_failure(self):
+        """ENOENT / EACCES 不是「卡住」—— 一個不存在的檔不准把目錄封掉。"""
+        path = "/mnt/slow/missing.mov"
+        for _ in range(io_guard.BREAKER_FAILURES * 2):
+            with self.assertRaises(OSError):
+                io_guard.timed(path, open, path, "rb")
+        self.assertFalse(io_guard.blocked(path))
+        self.assertFalse(io_guard.blocked("/mnt/slow/other.mov"))
+
+
+# ── 媒體庫整合 ───────────────────────────────────────────────────────────
+class MediaStoreBreakerTests(_GuardTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.source = self.base / "source"
+        self.source.mkdir()
+        self.store = MediaArtifactStore(
+            self.base / "store", safe_roots=[str(self.source)],
+            max_bytes=1024 * 1024)
+
+    def _trip(self, path: str):
+        """把 `path` 的精確前綴跳掉(只封它自己,不連坐目錄)。"""
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(os.path.realpath(path))
+
+    def test_capture_path_makes_no_syscall_on_a_broken_prefix(self):
+        path = self.source / "clip.mov"
+        path.write_bytes(b"\x00video")
+        self._trip(str(path))
+
+        item = self.store.capture_path("cc:x", str(path))
+        self.assertFalse(item["available"])
+        self.assertEqual(item["unavailable_reason"], "io_unavailable",
+                         "要跟 unsafe_path 分得開,否則事故現場看起來像權限問題")
+
+    def test_broken_prefix_does_not_block_a_healthy_sibling(self):
+        bad = self.source / "bad.mov"
+        good = self.source / "good.png"
+        bad.write_bytes(b"\x00video")
+        good.write_bytes(b"\x89PNG\r\nok")
+        self._trip(str(bad))
+
+        item = self.store.capture_path("cc:x", str(good))
+        self.assertTrue(item["available"], "好檔被斷路器連坐了")
+        self.assertEqual(item["kind"], "image")
+
+    def test_capture_path_recovers_after_the_breaker_closes(self):
+        path = self.source / "clip.mov"
+        path.write_bytes(b"\x00video")
+        self._trip(str(path))
+        self.assertFalse(self.store.capture_path("cc:x", str(path))["available"])
+
+        io_guard.record_success(os.path.realpath(str(path)))
+        item = self.store.capture_path("cc:x", str(path))
+        self.assertTrue(item["available"], "斷路器關了就該照常入庫")
+
+    def test_vet_keeps_a_broken_path_retryable(self):
+        """被擋 → `False`(等一下再試),不是 `None`(永久拒絕)。
+
+        記成永久拒絕的話,呼叫端會把它放進「看過了」集合,掛載修好之後
+        那些檔**再也不會**被掛上 —— 正是這個功能要治的病。
+        """
+        path = self.source / "clip.mov"
+        path.write_bytes(b"\x00video")
+        # `vet_attachable_path` 用 realpath 比對 root(macOS 的 /tmp 是
+        # /private/tmp 的 symlink),root 也要先 realpath 過才對得上。
+        roots = (os.path.realpath(str(self.source)),)
+        real = os.path.realpath(str(path))
+        self.assertEqual(vet_attachable_path(str(path), roots), real)
+
+        self._trip(str(path))
+        self.assertIs(vet_attachable_path(str(path), roots), False)
+
+
+# ── bridge 接線:卡死的掃描不准把附件鎖永久扣住 ──────────────────────────
+class MediaAttachDeadlineTests(_GuardTestCase):
+    """12-04 事故裡最粗的那條管:`_media_attach_cards`。
+
+    它在**一次** `to_thread` 裡掃完整個卡片庫的每個 ref,而且**握著
+    `_media_attach_lock`**。底下卡死的話那把 `asyncio.Lock` 永遠不放,
+    之後每一次附件掃描(每個 `/cards`、每條 SSE 連線)都排在它後面一起死
+    —— 一個死掛載因此可以癱掉整個附件功能,不只癱掉踩到它的那一次。
+    """
+
+    def test_capture_cards_deadline_releases_the_attach_lock(self):
+        store = types.SimpleNamespace(cards={}, media_session_id="cc:guard")
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def _wedged(*_args):
+            release.wait(30)
+            return []
+
+        async def scenario():
+            with patch.object(bridge, "_media_capture_cards_sync", _wedged):
+                first = await bridge._media_attach_cards(store, "cc:guard")
+                lock = bridge._media_attach_lock(store)
+                self.assertFalse(
+                    lock.locked(),
+                    "期限開槍了,鎖卻還扣著 —— 之後每次附件掃描都會排隊排到死")
+                # 第二次必須還走得進去(修好前這裡會永遠卡在 acquire 上)。
+                second = await asyncio.wait_for(
+                    bridge._media_attach_cards(store, "cc:guard"), 5)
+            return first, second
+
+        self.assertEqual(asyncio.run(scenario()), (0, 0))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
