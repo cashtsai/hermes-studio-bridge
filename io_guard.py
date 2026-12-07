@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import os
 import threading
 import time
@@ -91,6 +92,8 @@ POOL_WORKERS = max(2, int(os.environ.get("POCKET_IO_POOL_WORKERS", "16") or 16))
 MAX_PREFIX_DEPTH = 6
 #: 失敗簿的條數上限(防止被亂路徑灌爆記憶體)。
 MAX_TRACKED_KEYS = 4096
+#: 每個前綴記幾個「不同的失敗路徑」。判斷只用到「有沒有 ≥2 個」,所以 8 夠。
+_MAX_DISTINCT_PATHS = 8
 
 
 class GuardedIOError(TimeoutError):
@@ -316,7 +319,11 @@ class PrefixBreaker:
                 entry = self._entry(key, now)
                 self._prune(entry, now)
                 entry.fails.append(now)
-                entry.paths.add(path)
+                # 只需要知道「不同路徑有沒有 ≥2 個」,所以集合封頂。
+                # 不封頂的話,死掛載跳閘後每個新路徑還是會往裡面塞 ——
+                # 條目活著的那幾十分鐘內就是一條慢性記憶體洩漏。
+                if len(entry.paths) < _MAX_DISTINCT_PATHS:
+                    entry.paths.add(path)
                 if entry.opened_at:
                     # 探針失敗 → 冷卻加倍重新跳閘。
                     if entry.probe_at:
@@ -394,7 +401,6 @@ def _key_hash(key: str) -> str:
 
     (`media_artifacts._media_vet_logged` 的同一條規矩。)
     """
-    import hashlib
     return hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()[:12]
 
 

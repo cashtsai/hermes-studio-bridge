@@ -239,6 +239,16 @@ class BreakerTests(_GuardTestCase):
         self.assertFalse(io_guard.blocked(path),
                          "視窗外的舊失敗不該累積成跳閘")
 
+    def test_distinct_path_set_is_capped(self):
+        """跳閘後每個新路徑還往集合裡塞 = 條目活著那段時間的慢性洩漏。"""
+        mount = "/mnt/devicefs"
+        for i in range(200):
+            io_guard.record_failure(f"{mount}/{i}/f.mov")
+        entry = io_guard.BREAKER._entries[mount]
+        self.assertLessEqual(len(entry.paths), io_guard._MAX_DISTINCT_PATHS)
+        self.assertTrue(io_guard.blocked(f"{mount}/other.pdf"),
+                        "封頂不該影響跳閘判斷(只需要知道有沒有 ≥2 個)")
+
     def test_tracked_keys_are_capped(self):
         saved = io_guard.MAX_TRACKED_KEYS
         io_guard.MAX_TRACKED_KEYS = 64
