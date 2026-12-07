@@ -2551,19 +2551,24 @@ def _canon_init():
             # 解,**壞 JSON 不準讓整個 migration 炸** —— 這張表從 2026-07 就
             # 在跑,meta 的形狀換過好幾次(有 NULL、有空字串、有 legacy dict)。
             # 解不開的留 NULL:那就是「沒有父委派」,與閘門的語意一致。
-            backfilled = 0
+            backfilled, unparsable = 0, 0
             for _did, _meta in con.execute(
                     "SELECT id, meta FROM delegations").fetchall():
                 try:
                     _parent = (json.loads(_meta or "{}") or {}).get("parent_delegation")
-                except Exception:  # noqa: BLE001
+                except Exception as _exc:  # noqa: BLE001
+                    # 留痕,不中斷:一列壞 meta 不該讓整台 bridge 起不來。
+                    _log_exc("delegation_parent_backfill", _exc, expected=True,
+                             delegation=str(_did))
+                    unparsable += 1
                     continue
                 if not _parent or not isinstance(_parent, str):
                     continue
                 con.execute("UPDATE delegations SET parent_delegation=? WHERE id=?",
                             (_parent, _did))
                 backfilled += 1
-            _log_event("delegation_parent_column_backfilled", rows=backfilled)
+            _log_event("delegation_parent_column_backfilled", rows=backfilled,
+                       unparsable=unparsable)
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_sibling "
                     "ON delegations(parent_delegation, status)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_parent ON delegations(parent_persona, updated_at)")
