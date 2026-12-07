@@ -662,17 +662,19 @@ async def _isfile_guarded(path: str) -> bool:
     停的不是一條執行緒,是整條事件圈(所有端點 + 所有 SSE + 看門狗探活),
     比 2026-11-20 的池子耗盡更嚴重一級。
 
-    碰不得時丟 **503**(`FILE_IO_UNAVAILABLE`)而不是 404:兩者要分得開。
-    404 的意思是「這個檔不存在」,客戶端會據此放棄;真相是「現在問不到」,
-    冷卻期滿就該再試。講成 404 就又是一次靜默失敗。
+    碰不得時的回應是 **503**(`FILE_IO_UNAVAILABLE`)而不是 404:兩者要分得
+    開。404 的意思是「這個檔不存在」,客戶端會據此放棄;真相是「現在問不
+    到」,冷卻期滿就該再試。講成 404 就又是一次靜默失敗。
+
+    翻成 503 這件事**不在這裡做**,而是統一由 `_bridge_io_guard_handler`
+    —— 一個形狀、一個地方,不要散出兩份不一樣的 503 body。這裡只留痕。
     """
     try:
         return await io_guard.run_path_io(path, os.path.isfile, path,
                                          op="file.isfile")
     except io_guard.GuardedIOError as exc:
         _log_event("file_io_unavailable", kind=type(exc).__name__)
-        raise http_err(503, "FILE_IO_UNAVAILABLE",
-                       "檔案系統目前沒有回應(已暫時停止嘗試這個路徑)") from exc
+        raise
 
 
 def _media_wire_item(item: dict) -> dict:
@@ -1739,6 +1741,28 @@ def _http_4xx_should_log(code: str, path: str) -> bool:
             _HTTP_4XX_LOG_STATE.clear()
             _HTTP_4XX_LOG_STATE[key] = now
     return True
+
+
+@app.exception_handler(io_guard.GuardedIOError)
+async def _bridge_io_guard_handler(request: Request, exc: io_guard.GuardedIOError):
+    """檔案 I/O 守衛主動讓請求失敗 → **503**,而且講清楚是哪一種。
+
+    為什麼要這個 handler:沒有它,`IODeadlineExceeded` 會掉進下面那個
+    「未接住的例外」→ 一句沒有內容的 500。500 的意思是「我壞了」,
+    真相是「這個路徑現在碰不得,等一下再試」—— 差別在客戶端會不會重試,
+    也差在查案的人要不要去翻 traceback。
+
+    `Retry-After` 給的是斷路器的初始冷卻:客戶端照它重試就不會在冷卻期內
+    一直撞門(撞門本身是 0 成本的,但重試風暴會把 log 洗掉)。
+    """
+    kind = type(exc).__name__
+    _log_event("io_guard_rejected", path=request.url.path, kind=kind)
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": str(int(io_guard.BREAKER_COOLDOWN))},
+        content={"error": {"code": "FILE_IO_UNAVAILABLE", "kind": kind,
+                           "message": "檔案系統目前沒有回應,稍後再試"}},
+    )
 
 
 @app.exception_handler(Exception)
@@ -40630,6 +40654,13 @@ async def health(agents: int = 0):
            "bg_tasks": len(_BG_TASKS),
            "turns_in_flight": inflight,
            "capabilities": _host_capabilities(),
+           # 技術債 4-4:**檔案 I/O 還通嗎**。`ok: True` 只證明事件圈還在
+           # 轉 —— 2026-11-20 那 17.5 小時裡它一直是 True(不碰檔案的路由
+           # 照樣 3 毫秒回話),所以所有存活指標都說健康。這一欄才是行為
+           # 訊號:`inflight` 貼著 `pool_workers` = 池快被吃光;
+           # `breaker.open` 非空 = 有前綴已經被封(附件會少,不是壞了)。
+           # 純數字 + 前綴雜湊,不含任何路徑字串。
+           "file_io": io_guard.stats(),
            # 釘版 release(lobster-update.sh 落的戳;非釘版部署=無此欄)。
            # 艦隊面板(Appsmith)靠它看「哪台跑哪版、誰落後」。
            "release": _lobster_release()}

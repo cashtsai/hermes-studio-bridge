@@ -437,5 +437,51 @@ class MediaAttachDeadlineTests(_GuardTestCase):
         self.assertEqual(asyncio.run(scenario()), (0, 0))
 
 
+class HealthAndHttpSurfaceTests(_GuardTestCase):
+    """守衛的失敗要在 HTTP 面上**講得出是哪一種**,而且狀態要看得到。"""
+
+    def setUp(self):
+        super().setUp()
+        from fastapi.testclient import TestClient
+        self.client = TestClient(bridge.app, client=("127.0.0.1", 50000))
+        self.addCleanup(self.client.close)
+
+    def test_health_exposes_file_io_truth(self):
+        """`ok: True` 在 2026-11-20 那 17.5 小時裡一直是 True。這一欄才是訊號。"""
+        body = self.client.get("/health").json()
+        self.assertIn("file_io", body)
+        self.assertEqual(body["file_io"]["pool_workers"], io_guard.POOL_WORKERS)
+        self.assertEqual(body["file_io"]["breaker"]["open"], [])
+
+        io_guard.record_failure("/mnt/dead/a.mov")
+        io_guard.record_failure("/mnt/dead/a.mov")
+        io_guard.record_failure("/mnt/dead/a.mov")
+        opened = self.client.get("/health").json()["file_io"]["breaker"]["open"]
+        self.assertEqual(len(opened), 1)
+        # 只有前綴雜湊,不准出現路徑字串(被擋的檔很可能本身就是敏感檔)。
+        self.assertNotIn("/mnt/dead", repr(opened))
+
+    def test_guarded_failure_becomes_503_not_500(self):
+        """500 的意思是「我壞了」;真相是「這個路徑現在碰不得」。差別在客戶端
+        會不會重試,也差在查案的人要不要去翻 traceback。"""
+        # 冷卻要撐過整個請求。預設的測試尺度是 0.25 秒,TestClient 第一次
+        # 送請求比那還久 → 冷卻期滿放探針 → 請求被放行 → 拿到的是 isfile 的
+        # 404,驗不到守衛(第一次寫這條時就是這樣綠得莫名其妙)。
+        io_guard.BREAKER_COOLDOWN = 30.0
+        # `/file` 的允許根目錄檢查在 isfile **之前**,所以探針路徑得先落在
+        # 允許範圍內(否則拿到的是那一關的 404)。
+        path = os.path.join(tempfile.gettempdir(), "io-guard-probe", "clip.mov")
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(os.path.realpath(path))
+        resp = self.client.get(
+            "/file", params={"path": path},
+            headers={"Authorization": f"Bearer {os.environ['BRIDGE_TOKEN']}"},
+        )
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertEqual(resp.json()["error"]["code"], "FILE_IO_UNAVAILABLE")
+        self.assertEqual(resp.json()["error"]["kind"], "IOCircuitOpen")
+        self.assertIn("Retry-After", resp.headers)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
