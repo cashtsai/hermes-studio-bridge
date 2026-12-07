@@ -78,6 +78,38 @@ class PrefixKeyTests(_GuardTestCase):
                           os.path.realpath(os.path.expanduser("~")), "/Users"):
             self.assertNotIn(forbidden, keys)
 
+    def test_untrippable_prefix_stops_the_climb(self):
+        """豁免清單不准被**它自己的上一層**繞過。
+
+        原本碰到豁免前綴是「跳過不記、繼續往上爬」,於是 `/private/tmp` 雖然
+        在清單裡,它的父層 `/private` 不在 —— macOS 的真實路徑一路爬到
+        `/private`,整個 `/private` 就成了可跳閘單位。兩個壞掉的暫存檔路徑
+        足以把系統暫存與測試隔離目錄全部封掉。
+        """
+        for path in ("/private/tmp/agent/out.mp4",
+                     "/private/var/folders/zz/T/clip.mov",
+                     "/tmp/agent/out.mp4",
+                     os.path.join(os.path.expanduser("~"), "a/b.png")):
+            keys = io_guard.prefix_keys(path)
+            for key in keys:
+                self.assertNotIn(
+                    key, io_guard._UNTRIPPABLE,
+                    f"{key} 不准當跳閘單位,卻出現在 {path} 的 key 鏈裡")
+            self.assertNotIn("/private", keys, path)
+
+    def test_two_bad_temp_paths_cannot_trip_all_of_private(self):
+        """驗收實測的那條:壞掉的暫存檔路徑不准連坐整個 `/private`。"""
+        for path in ("/private/tmp/a/one.mov", "/private/tmp/b/two.mov"):
+            for _ in range(io_guard.BREAKER_FAILURES):
+                io_guard.record_failure(path)
+        self.assertFalse(
+            io_guard.blocked("/private/var/folders/zz/T/unrelated.png"),
+            "系統暫存被連坐了 —— 斷路器變成全機器檔案 I/O 的總開關")
+        self.assertFalse(io_guard.blocked("/private/tmp/c/other.pdf"),
+                         "`/private/tmp` 是豁免前綴,不該整片被封")
+        self.assertTrue(io_guard.blocked("/private/tmp/a/one.mov"),
+                        "真的壞掉的那條還是要封")
+
     def test_relative_paths_have_no_keys(self):
         self.assertEqual(io_guard.prefix_keys("relative/x.png"), [])
         self.assertEqual(io_guard.prefix_keys(""), [])

@@ -163,8 +163,9 @@ def _untrippable() -> frozenset[str]:
     流量最密集**的地方;讓它們可跳閘,一次誤判就是整個附件功能停擺。
     """
     out = {"", "/"}
-    for raw in ("~", "/Users", "/home", "/var", "/etc", "/opt", "/usr",
-                "/tmp", "/private/tmp", "/var/folders", "/private/var/folders"):
+    for raw in ("~", "/Users", "/home", "/var", "/private", "/etc", "/opt",
+                "/usr", "/tmp", "/private/tmp", "/var/folders",
+                "/private/var/folders"):
         try:
             out.add(os.path.realpath(os.path.expanduser(raw)))
         except OSError:
@@ -181,6 +182,18 @@ def prefix_keys(path: str) -> list[str]:
 
     不做 `realpath`(那本身就是 syscall,而且在死掛載上一樣會卡)——
     純字串處理,0 成本。呼叫端餵進來的通常已經是 realpath 過的路徑。
+
+    ⚠️ **碰到不准跳閘的前綴就停,不是跳過它繼續往上爬。**「不准跳閘」的
+    理由永遠是「這個前綴太廣」,而祖先只會**更廣** —— 所以不可跳閘這個性質
+    對上層是單調的,爬上去必定也不該跳。
+
+    原本寫成「跳過不記、繼續往上」,豁免清單就會被它自己的上一層繞過:
+    `/private/tmp` 跟 `/private/var/folders` 都在清單裡,但它們的父層
+    `/private` 不在 —— macOS 上真實路徑的 key 鏈一路走到 `/private`,於是
+    **整個 `/private` 變成一個可跳閘單位**。後果:兩個壞掉的暫存檔路徑就能
+    讓 `/private` 底下所有存取被 0 成本拒絕 —— 系統暫存與測試隔離目錄都在
+    裡面。被繞過的白名單比沒有白名單更糟,因為它讓人以為有保護。
+    (2026-12-07 驗收實測抓到。)
     """
     raw = str(path or "")
     if not raw.startswith("/"):
@@ -188,8 +201,9 @@ def prefix_keys(path: str) -> list[str]:
     keys: list[str] = []
     cur = os.path.normpath(raw)
     while cur and cur != "/" and len(keys) < MAX_PREFIX_DEPTH:
-        if cur not in _UNTRIPPABLE:
-            keys.append(cur)
+        if cur in _UNTRIPPABLE:
+            break
+        keys.append(cur)
         parent = os.path.dirname(cur)
         if parent == cur:
             break
