@@ -432,14 +432,10 @@ def timed(path: str, fn, *args, **kwargs):
     (`None` / `False` / 丟例外),代它決定只會製造假資料。
     """
     started = time.monotonic()
-    try:
-        out = fn(*args, **kwargs)
-    except GuardedIOError:
-        raise
-    except OSError:
-        # 真正的 OSError(ENOENT / EACCES)不是「卡住」—— 不記失敗,
-        # 否則一個不存在的檔就能把目錄封掉。
-        raise
+    # 例外一律讓它往上,**而且刻意不記帳**:真正的 OSError(ENOENT /
+    # EACCES)不是「卡住」,一個不存在的檔不准把整個目錄封掉。
+    # (所以下面的記帳只在正常回來的那條路上 —— 這不是漏寫 try。)
+    out = fn(*args, **kwargs)
     elapsed = time.monotonic() - started
     if elapsed >= SLOW_SYSCALL_SECONDS:
         BREAKER.record_failure(path, reason="slow_syscall")
@@ -477,10 +473,10 @@ def inflight() -> int:
 
 
 def stats() -> dict:
-    """給 `/healthz` 之類的端點用 —— 這才是「檔案 I/O 還活著嗎」的真訊號。
+    """`/health` 的 `file_io` 欄 —— 這才是「檔案 I/O 還活著嗎」的真訊號。
 
-    (`/healthz` 回 200 不代表檔案 I/O 通,見 2026-11-20 事故:不碰檔案的
-    路由照樣 3 毫秒回話。)
+    (`/health` 回 `ok: true` 不代表檔案 I/O 通:2026-11-20 那 17.5 小時裡
+    它一直是 true,因為不碰檔案的路由照樣 3 毫秒回話。)
     """
     return {
         "pool_workers": POOL_WORKERS,
