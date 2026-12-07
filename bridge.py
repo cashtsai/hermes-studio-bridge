@@ -237,7 +237,49 @@ TOOL_CMD_MAX = 500
 # Entries expire after 600s; cleanup happens on each access so the dict can't leak.
 _APP_TURN_INFLIGHT: dict = {}
 _APP_TURN_INFLIGHT_TTL = 600.0
+#: 連「任務還活著」都不保它的硬上限。見 `_app_turn_inflight_sweep`:正常的
+#: 長回合遠低於此,碰到它基本上代表那個回合卡死了,這時寧可把 claim 放掉讓
+#: 使用者重送(= 改動前的行為,只是從 10 分鐘延到 40 分鐘),並留一筆響亮的
+#: log 讓「卡死的回合」看得見,而不是安靜地讓他永遠重送不了。
+_APP_TURN_INFLIGHT_HARD_TTL = 2400.0
 _APP_TURN_INFLIGHT_LOCK = asyncio.Lock()
+
+
+def _app_turn_inflight_sweep(now: float) -> int:
+    """回收過期的 in-flight claim,回傳回收幾筆。**只准在 LOCK 內呼叫。**
+
+    `ts` 是**認領時**的時戳,從不更新,所以原本的 TTL 掃描會把一個**還在
+    跑**的回合的 claim 清掉(> 600 秒的長回合:工具鏈長一點就會發生)。
+    claim 一掉,同 client_id 的重試就既附掛不到進行中的回合、也在 canonical
+    撈不到還沒落地的回覆 → **整個回合重跑一次**(工具再跑一次、行事曆再建
+    一次)。這正是重送冪等要擋的事。
+
+    所以:任務還活著的 claim **不准回收**,不管多久。TTL 的用途是清掉
+    「沒人收尾的殘渣」(認領後還沒掛上任務就炸、或任務早已結束),那兩種
+    照舊回收。長回合的 claim 會在它自己結束後的下一次掃描被收走。
+
+    2026-12-07:這是「messages 的 client_id 冪等」那條 TOCTOU 的真正缺口。
+    不是加 DB 唯一約束 —— 見 `_canon_reply_for_client` 處的長註解。
+    """
+    stale, wedged = [], []
+    for key, entry in _APP_TURN_INFLIGHT.items():
+        age = now - entry.get("ts", 0.0)
+        if age <= _APP_TURN_INFLIGHT_TTL:
+            continue
+        task = entry.get("task")
+        if task is not None and not task.done():
+            if age <= _APP_TURN_INFLIGHT_HARD_TTL:
+                continue      # 還在跑 → 這張 claim 還有用,留著
+            # 超過硬上限還活著 = 幾乎只可能是卡死的回合。不放掉的話使用者
+            # 永遠重送不了(「靜默卡住」比重跑更難查),所以放掉並留痕。
+            wedged.append(key)
+        stale.append(key)
+    for key in stale:
+        _APP_TURN_INFLIGHT.pop(key, None)
+    if stale:
+        _log_event("app_turn_inflight_swept", count=len(stale),
+                   wedged=len(wedged), remaining=len(_APP_TURN_INFLIGHT))
+    return len(stale)
 
 # CX input dedup:(thread_id, client_id) -> {ts, result, event}。
 # persona 早就有 _APP_TURN_INFLIGHT,CX 一直沒有 —— 以前是靠 app-server 的
@@ -4067,7 +4109,37 @@ def _canon_add_retry(session: str, role: str, content: str, attachments=None,
 def _canon_reply_for_client(session: str, client_id: str):
     """If this logical send already produced a recorded assistant reply (e.g. the
     first attempt succeeded server-side but the client's network dropped), return
-    it so a retry replays it instead of re-running the turn."""
+    it so a retry replays it instead of re-running the turn.
+
+    ⚠️ `idx_msg_client(session, client_id)` 是**非唯一**索引,而且**刻意
+    不改成唯一**(2026-12-07 評估;2109bda 的 commit 當時推測「要修得在 DB
+    層加唯一約束」,查下來那個方向是錯的):
+
+    1. **這個鍵本來就不唯一。** 同一個 client_id 會有 user 與 assistant
+       各一列(`app_post_message` 先 `_canon_add_retry(..., "user", …)`,
+       收尾再落 assistant),`_delegation_notify` 也用 `dlg-notify-…`
+       當 client_id。`UNIQUE(session, client_id)` 每一輪正常對話都會違反
+       —— 現場 canonical 實測:1592 列帶 client_id,其中 **779 組**
+       (session, client_id) 有超過一列,單一鍵最多 4 列。
+    2. **最窄的版本也會造成資料遺失,而且建不起來。** 退一步做
+       `UNIQUE(session, client_id) WHERE role='assistant'` 的部分索引:
+       現場資料裡**已經有 3 組違反**它,`CREATE UNIQUE INDEX` 當場就炸,
+       要建得先刪掉現有的回覆列。就算刪了,`_canon_add` 是
+       `INSERT OR REPLACE` —— 撞到唯一索引時 REPLACE 會**刪掉舊那一列**
+       再插新的(新 mid)。舊 mid 還被同交易鏡進去的 `event_log`
+       (`_event_mirror_messages`)與 reactions/pin 引用著,等於把「兩列
+       回覆」換成「安靜刪掉第一列 + event_log 懸空引用」,正好打在
+       #163 剛修完的事件副本那條線上。
+    3. **它治不了真正的傷害。** 競態的傷害是「**回合跑了兩次**」(工具跑
+       兩次、行事曆建兩次),約束只能決定第二份回覆怎麼記,不能把已經跑掉
+       的回合收回來。
+
+    真正的防線在 `_APP_TURN_INFLIGHT` + `_APP_TURN_INFLIGHT_LOCK`
+    (asyncio.Lock,取值與寫入同一個臨界區、中間沒有 await,所以
+    「同一 client_id 兩個請求同時進來」是擋住的),而它原本的缺口是
+    **TTL 會把還在跑的回合的 claim 掃掉** —— 那條已經在
+    `_app_turn_inflight_sweep` 修掉。
+    """
     import sqlite3
     if not client_id:
         return None
@@ -25223,9 +25295,7 @@ async def _v2_persona_input(session: str, session_id: str, body: dict,
             return {"ok": True, "session_id": session_id, "replayed": True}
         async with _APP_TURN_INFLIGHT_LOCK:
             _now = time.monotonic()
-            for k in [k for k, e in _APP_TURN_INFLIGHT.items()
-                      if _now - e["ts"] > _APP_TURN_INFLIGHT_TTL]:
-                _APP_TURN_INFLIGHT.pop(k, None)
+            _app_turn_inflight_sweep(_now)
             if _APP_TURN_INFLIGHT.get((session, client_id)) is not None:
                 return {"ok": True, "session_id": session_id, "in_flight": True}
             inflight_entry = {"ts": _now, "wall": time.time(), "task": None, "state": None}
@@ -38019,9 +38089,7 @@ async def app_post_message(request: Request):
     if not dry_run and inflight_key:
         async with _APP_TURN_INFLIGHT_LOCK:
             _now = time.monotonic()
-            for k in [k for k, e in _APP_TURN_INFLIGHT.items()
-                      if _now - e["ts"] > _APP_TURN_INFLIGHT_TTL]:
-                _APP_TURN_INFLIGHT.pop(k, None)   # TTL cleanup on each access
+            _app_turn_inflight_sweep(_now)        # TTL cleanup on each access
             attached = _APP_TURN_INFLIGHT.get(inflight_key)
             if attached is None:
                 inflight_entry = {"ts": _now, "wall": time.time(), "task": None, "state": None}
