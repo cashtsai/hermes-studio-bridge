@@ -181,7 +181,8 @@ def prefix_keys(path: str) -> list[str]:
 
 
 class _Entry:
-    __slots__ = ("fails", "paths", "opened_at", "cooldown", "probe_at", "last")
+    __slots__ = ("fails", "paths", "opened_at", "cooldown", "probe_at", "last",
+                 "rejected")
 
     def __init__(self):
         self.fails: list[float] = []      # 視窗內的失敗時戳
@@ -190,6 +191,10 @@ class _Entry:
         self.cooldown = BREAKER_COOLDOWN
         self.probe_at = 0.0               # 已放出的探針的發出時間
         self.last = 0.0                   # 最後一次被碰到(LRU 用)
+        #: 這個前綴拒掉幾次。同步呼叫端(卡片掃描、TG 附件)每次掃都會被拒,
+        #: 逐次留 log 會把事件流洗掉 —— 所以只在狀態轉換時留 log,用這個計數
+        #: 讓「它悄悄擋掉多少」在 `/health` 上看得見(不計數就是靜默抑制)。
+        self.rejected = 0
 
 
 class PrefixBreaker:
@@ -255,6 +260,11 @@ class PrefixBreaker:
         `take_probe=True` 時,冷卻期滿的前綴會把這次呼叫**認領為探針**
         (回 `None` = 放行)。唯讀的查詢要用 `take_probe=False`,否則光是
         「看一下」就把探針額度用掉了。
+
+        ⚠️ **真的要去碰檔案的呼叫端一律要 `take_probe=True`。** 用唯讀版就
+        永遠不會有人認領探針 → 跳閘的前綴**永遠不會復原**,只能靠重啟服務。
+        (寫這支時就踩過:媒體庫的同步路徑全用唯讀版,結果掛載修好之後附件
+        還是掛不上 —— 一個比它要治的病更安靜的病。)
         """
         keys = prefix_keys(path)
         if not keys:
@@ -266,6 +276,7 @@ class PrefixBreaker:
                 if entry is None or not entry.opened_at:
                     continue
                 if now < entry.opened_at + entry.cooldown:
+                    entry.rejected += 1
                     return key
                 # 冷卻期滿 → half-open
                 probe_stale = (
@@ -273,6 +284,7 @@ class PrefixBreaker:
                     or now - entry.probe_at > 2 * DEADLINE_SECONDS
                 )
                 if not probe_stale:
+                    entry.rejected += 1
                     return key          # 已經有人在探了,別一起衝
                 if not take_probe:
                     return key
@@ -282,9 +294,14 @@ class PrefixBreaker:
                      cooldown=round(entry.cooldown, 1))
         return None
 
-    def blocked(self, path: str) -> bool:
-        """便宜的唯讀查詢(給 worker thread 裡的同步碼用,不耗探針額度)。"""
-        return self.blocked_key(path) is not None
+    def blocked(self, path: str, *, claim: bool = False) -> bool:
+        """`path` 現在碰不得嗎?
+
+        `claim=True` = 「我接下來**真的要**對它發 syscall」:冷卻期滿時這次
+        呼叫就當探針(所以跳閘的前綴有機會自己復原)。同步呼叫端一律用它。
+        `claim=False` 是唯讀窺看,給測試斷言與診斷用。
+        """
+        return self.blocked_key(path, take_probe=claim) is not None
 
     # ── 記帳 ────────────────────────────────────────────────────────────
     def record_failure(self, path: str, *, reason: str = "deadline") -> list[str]:
@@ -344,7 +361,9 @@ class PrefixBreaker:
                 entry.probe_at = 0.0
                 entry.cooldown = BREAKER_COOLDOWN
                 if was_open:
-                    _log("io_breaker_closed", prefix_hash=_key_hash(key))
+                    _log("io_breaker_closed", prefix_hash=_key_hash(key),
+                         rejected=entry.rejected)
+                entry.rejected = 0
 
     # ── 觀測 / 測試 ─────────────────────────────────────────────────────
     def snapshot(self) -> dict:
@@ -356,6 +375,10 @@ class PrefixBreaker:
                     "open_for": round(now - entry.opened_at, 1),
                     "cooldown": round(entry.cooldown, 1),
                     "fails": len(entry.fails),
+                    "rejected": entry.rejected,
+                    # 冷卻已過 = 下一個真的要碰它的呼叫會被放行當探針。
+                    # 不分出來的話,`/health` 會把「等著復原」講成「還封著」。
+                    "half_open": now >= entry.opened_at + entry.cooldown,
                 }
                 for key, entry in self._entries.items() if entry.opened_at
             ]
@@ -379,8 +402,8 @@ BREAKER = PrefixBreaker()
 
 
 # ── 便捷轉發(呼叫端用 io_guard.blocked(...) 就好)────────────────────────
-def blocked(path: str) -> bool:
-    return BREAKER.blocked(path)
+def blocked(path: str, *, claim: bool = False) -> bool:
+    return BREAKER.blocked(path, claim=claim)
 
 
 def record_failure(path: str, *, reason: str = "deadline") -> list[str]:

@@ -17566,7 +17566,7 @@ def _tg_extract_attachments(content: str):
         # 踩到死掛載就是整條事件圈停住。這裡還沒辦法改成 await(呼叫端有兩處
         # 是同步函式,見交辦回報的「剩下的洞」),但斷路器擋得住**重複**踩:
         # 第一次踩到的那條會凍住,之後同前綴一律 0 成本跳過。
-        if io_guard.blocked(path):
+        if io_guard.blocked(path, claim=True):
             return False
         if io_guard.timed(path, os.path.isfile, path):
             return True

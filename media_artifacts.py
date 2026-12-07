@@ -226,7 +226,9 @@ def vet_attachable_path(ref: str, roots: Iterable[str], allow_any_kind: bool = F
     # 斷路器開著的前綴 → **不發 syscall**,當「現在不行、等一下可能行」
     # (`False` 而不是 `None`):封鎖是暫時的,冷卻期滿探針成功就該掛得上。
     # 記成永久拒絕的話,掛載修好之後那些檔再也不會被掛。
-    if io_guard.blocked(path):
+    # `claim=True`:下面真的會 stat,所以冷卻期滿時這次就當探針 —— 用唯讀版
+    # 的話沒人認領探針,跳閘的前綴永遠不會自己復原。
+    if io_guard.blocked(path, claim=True):
         return False
     try:
         if not io_guard.timed(path, os.path.isfile, path):
@@ -562,7 +564,9 @@ class MediaArtifactStore:
         # 查詢必須在 `_file_changed` / `os.path.isfile` **之前**:那兩個也是
         # syscall,死掛載上一樣會把執行緒吃掉(逾時只會讓這個請求晚一點死,
         # 執行緒照樣回不來)。
-        io_blocked = bool(local_path) and io_guard.blocked(local_path)
+        # `claim=True`:沒被擋的話下面真的會去 stat/open,所以冷卻期滿時這次
+        # 就當探針。唯讀版在這裡會讓跳閘的前綴永遠復原不了(見 blocked_key)。
+        io_blocked = bool(local_path) and io_guard.blocked(local_path, claim=True)
         if io_blocked:
             local_path = None
         previous = self._existing_available(session_id, source_ref)

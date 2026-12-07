@@ -160,6 +160,44 @@ class BreakerTests(_GuardTestCase):
         snapshot = io_guard.BREAKER.snapshot()
         self.assertEqual(snapshot["open"], [])
 
+    def test_read_only_peek_does_not_spend_the_probe_budget(self):
+        """唯讀窺看不准認領探針,真要碰檔案的呼叫端才可以(`claim=True`)。
+
+        分不開的話會壞兩邊:測試斷言 / 診斷光是「看一下」就把額度用掉;
+        或者反過來,同步呼叫端只窺看 → 永遠沒人探 → 永遠不復原。
+        """
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+
+        self.assertTrue(io_guard.blocked(path), "唯讀窺看看到的是『還封著』")
+        self.assertTrue(io_guard.blocked(path), "而且窺看幾次都不該改變狀態")
+        self.assertFalse(io_guard.blocked(path, claim=True),
+                         "真要碰檔案的呼叫端應該被放行當探針")
+        self.assertTrue(io_guard.blocked(path, claim=True),
+                        "額度只有一顆,第二個同時進來的還是被擋")
+
+    def test_rejection_count_is_visible(self):
+        """同步呼叫端每次掃都被拒,逐次留 log 會洗掉事件流 → 改用計數。"""
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        for _ in range(5):
+            io_guard.blocked(path, claim=True)
+        opened = io_guard.BREAKER.snapshot()["open"]
+        self.assertTrue(any(e["rejected"] >= 5 for e in opened), opened)
+        self.assertTrue(all(e["half_open"] is False for e in opened))
+
+    def test_snapshot_marks_half_open_rather_than_lying(self):
+        """冷卻已過 = 「等著復原」,不是「還封著」。/health 不准講錯。"""
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+        opened = io_guard.BREAKER.snapshot()["open"]
+        self.assertTrue(all(e["half_open"] is True for e in opened), opened)
+
     def test_stale_probe_does_not_block_recovery_for_ever(self):
         """探針自己卡住(永遠不回來)不准把復原之路堵死。"""
         path = "/mnt/dead/one.mov"
@@ -375,15 +413,25 @@ class MediaStoreBreakerTests(_GuardTestCase):
         self.assertTrue(item["available"], "好檔被斷路器連坐了")
         self.assertEqual(item["kind"], "image")
 
-    def test_capture_path_recovers_after_the_breaker_closes(self):
+    def test_capture_path_recovers_by_itself_after_the_cooldown(self):
+        """**不靠任何人手動收拾**:冷卻期滿,下一次 `capture_path` 自己當探針。
+
+        這條是真正的復原路徑。媒體庫的同步呼叫端如果用唯讀版的
+        `blocked()`,就永遠不會有人認領探針 —— 跳閘的前綴只能靠重啟服務才
+        解得開,而症狀是「附件就是掛不上」,比它要治的病更安靜。
+        (寫這支時真的踩到過,所以這條測試不是裝飾。)
+        """
         path = self.source / "clip.mov"
         path.write_bytes(b"\x00video")
         self._trip(str(path))
         self.assertFalse(self.store.capture_path("cc:x", str(path))["available"])
 
-        io_guard.record_success(os.path.realpath(str(path)))
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
         item = self.store.capture_path("cc:x", str(path))
-        self.assertTrue(item["available"], "斷路器關了就該照常入庫")
+        self.assertTrue(item["available"],
+                        "冷卻期滿卻還是進不去 —— 斷路器變成單向門了")
+        self.assertFalse(io_guard.blocked(os.path.realpath(str(path))),
+                         "探針成功之後斷路器就該關閉")
 
     def test_vet_keeps_a_broken_path_retryable(self):
         """被擋 → `False`(等一下再試),不是 `None`(永久拒絕)。
