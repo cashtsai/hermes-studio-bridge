@@ -370,6 +370,33 @@ class DeadMountDoesNotFreezeLoopTests(unittest.TestCase):
         self.assertIn("fs_path_virtual_mount_refused", [e for e, _ in events],
                       f"掛載點拒絕沒留 log。實際:{events}")
 
+    def test_workdir_resolution_is_guarded_too(self):
+        """Session 工作目錄也走同一道閘門。
+
+        workdir 不是使用者直接給的(來自 session 設定),但「誰給的」決定
+        要不要做授權判斷,**不決定它會不會卡住** —— 指到離線網路磁碟或
+        裝置掛載點一樣會把事件圈壓住。`/app/v2/sessions/{id}/diff`、
+        `/changes`、`/ccsessions/{name}/diff` 都吃它。
+        """
+        device_dir = os.path.dirname(_DEVICE_PATH)
+        stub = _HangingRealpath(device_dir, os.path.realpath)
+        self.addCleanup(stub.stop)
+
+        async def scenario():
+            with self.assertRaises(bridge.BridgeError) as caught:
+                await bridge._fs_resolve_workdir(device_dir, what="unit")
+            return caught.exception
+
+        with patch.object(os.path, "realpath", stub):
+            exc = asyncio.run(scenario())
+
+        self.assertEqual(exc.status_code, 403)
+        self.assertEqual(exc.code, "FS_PATH_REFUSED")
+        self.assertFalse(
+            stub.touched("DeviceFS"),
+            "workdir 是裝置掛載點時還是先被 realpath 了 —— "
+            f"實際呼叫:{[s for s in stub.seen if 'DeviceFS' in s]}")
+
     def test_marker_source_is_shared_with_media_store(self):
         """掛載前綴只能有**一份**真相。
 

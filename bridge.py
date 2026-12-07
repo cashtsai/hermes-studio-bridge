@@ -11146,6 +11146,22 @@ async def _fs_resolve_guarded(raw: str, roots: list, lex_roots: list,
     return p
 
 
+async def _fs_resolve_workdir(workdir: str, *, what: str) -> str:
+    """Session 工作目錄 → realpath,同樣不在事件圈上解析。
+
+    workdir 不是使用者直接給的(來自 session 設定),但它一樣可能指到
+    離線的網路磁碟或裝置掛載點 —— 「誰給的」決定要不要做授權判斷,
+    不決定它會不會卡住。所以掛載前綴 + 下放 + 逾時照樣要有。
+    """
+    lex = _fs_lexical(workdir or "")
+    _fs_refuse_virtual_mount(lex, what, "lexical")
+    wd = await _fs_offload(os.path.realpath, lex, what=what,
+                           op="realpath_workdir",
+                           timeout=_FS_RESOLVE_TIMEOUT)
+    _fs_refuse_virtual_mount(wd, what, "resolved")
+    return wd
+
+
 #: `/file` 與 `/filediff` 共用的安全根目錄**拼法**(未解析)。
 #: home 以外收的是 agent(含 Claude Code 的 scratchpad)慣常落腳的暫存區,
 #: 否則產生出來的檔案在 app 上只會 404。
@@ -11457,7 +11473,8 @@ async def _session_git_root(wd: str, workdir: str) -> str:
     # Never return the diagnostic (it can include private absolute paths).
     if "Permission denied" in out or "Operation not permitted" in out or "dubious ownership" in out:
         raise http_err(403, "WORKDIR_FORBIDDEN", "無權讀取工作目錄")
-    if not os.path.isdir(wd):
+    if not await _fs_offload(os.path.isdir, wd, what="session_git_root",
+                             op="isdir", timeout=_FS_RESOLVE_TIMEOUT):
         raise http_err(404, "WORKDIR_NOT_FOUND", "找不到工作目錄")
     if "not a git repository" in out.lower():
         raise http_err(404, "NOT_GIT_REPO", "工作目錄不是 Git 儲存庫")
@@ -11471,19 +11488,34 @@ async def _session_workdir_diff(workdir: str, path: str) -> dict:
     untracked 的新檔用 no-index 對 /dev/null 合成 new-file diff,app 端一樣
     有 +行綠可看(/filediff 這種情況只退回全文,是 #38 驗收的缺口)。
     回 {path, workdir, diff, truncated};diff 為空字串 = 該檔沒有待定變更。"""
-    wd = os.path.realpath(os.path.expanduser(workdir or ""))
+    wd = await _fs_resolve_workdir(workdir, what="session_diff")
     top = await _session_git_root(wd, workdir)
     raw = os.path.expanduser(path or "")
     if not raw:
         raise HTTPException(status_code=400, detail="path required")
-    p = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(wd, raw))
+    # `path` 是**使用者給的**(query param),所以掛載點防線要擋在解析之前
+    # —— 與 /file 那三支同一個病(技術債 4-3)。
+    #
+    # 這裡**刻意不做**「白名單詞法預檢」那一步。那三支的預檢之所以安全,
+    # 是因為它們的允許範圍大(家目錄 + 暫存區)、而且把未解析的拼法也收
+    # 進去了,寬得起。這裡的範圍是**單一個 session 工作目錄**,詞法預檢
+    # 等於要求「路徑拼法上就得在 workdir 底下」—— 那會把「workdir 外的
+    # symlink 指回 workdir 內」這種現在可用的情況弄壞。防卡死靠掛載前綴 +
+    # 下放 + 逾時就夠了;圈死在 workdir 內的授權判斷照舊只在解析後做。
+    lex = _fs_lexical(raw if os.path.isabs(raw) else os.path.join(wd, raw))
+    _fs_refuse_virtual_mount(lex, "session_diff", "lexical")
+    p = await _fs_offload(os.path.realpath, lex, what="session_diff",
+                          op="realpath", timeout=_FS_RESOLVE_TIMEOUT)
+    _fs_refuse_virtual_mount(p, "session_diff", "resolved")
     if p != wd and not p.startswith(wd + os.sep):
         raise HTTPException(status_code=400, detail="path 不在 session 工作目錄內")
     rel = os.path.relpath(p, top)
     rc2, out = await _git_capture("git", "--literal-pathspecs", "-C", top, "diff",
                                   "--no-ext-diff", "--no-textconv", "--no-renames", "HEAD", "--", rel)
     diff = out if rc2 == 0 else ""
-    if not diff and os.path.isfile(p):
+    if not diff and await _fs_offload(os.path.isfile, p, what="session_diff",
+                                      op="isfile",
+                                      timeout=_FS_RESOLVE_TIMEOUT):
         # tracked 且乾淨 vs untracked 新檔:porcelain 分辨;新檔合成 no-index
         # diff(它的 rc=1 是「有差異」,不是錯)。
         rcs, st = await _git_capture("git", "--literal-pathspecs", "-C", top, "status", "--porcelain",
@@ -11539,7 +11571,12 @@ async def _v2_diff_workdir(session_id, request):
     else:
         raise http_err(400, "UNSUPPORTED_PROVIDER", "這個 session 沒有工作目錄")
     if getattr(getattr(request, "state", None), "console_remote", False) is True:
-        if not wd or not os.path.isabs(wd) or not _console_remote_file_ok(os.path.realpath(wd)):
+        # `os.path.isabs` 純詞法、不碰檔案系統,先擋掉最便宜的那一類;
+        # 真正的解析走共用閘門(以前是事件圈上直接 realpath)。
+        if not wd or not os.path.isabs(wd):
+            raise http_err(403, "SCOPE_FORBIDDEN", "此工作目錄未開放")
+        if not _console_remote_file_ok(
+                await _fs_resolve_workdir(wd, what="v2_diff_workdir")):
             raise http_err(403, "SCOPE_FORBIDDEN", "此工作目錄未開放")
     return wd
 
@@ -11557,7 +11594,7 @@ async def _session_workdir_changes(workdir: str) -> dict:
     什麼」—— 得先知道有哪些檔。這支補上缺的那一半:`git status --porcelain` 整理
     成清單,前端拿它列檔案,再逐檔打 `/diff` 看內容。
     """
-    wd = os.path.realpath(os.path.expanduser(workdir or ""))
+    wd = await _fs_resolve_workdir(workdir, what="session_changes")
     root = await _session_git_root(wd, workdir)
     rc, out = await _git_capture("git", "--literal-pathspecs", "-C", wd, "status",
                                  "--porcelain=v1", "-z", "--no-renames", "-uall", "--", ".")
