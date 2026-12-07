@@ -38650,6 +38650,26 @@ def _approvals_expire(con):
     # 違反該檔「單事件圈,不需要鎖」的前提。同圈呼叫也安全:排到下一輪跑。
     # 用的是 `_report_notice_create` 早就在用的同一個家法(_MAIN_LOOP +
     # call_soon_threadsafe),不是為這裡新發明的機制。
+    #
+    # 2026-12-07 複查(結論:**這條已經收乾了,不用再查一次**)。審查當時點名
+    # 「`_probe` → `upsert_card` 的同種路徑沒做」,實測不成立:本檔從來沒有
+    # 叫 `_probe` 的函式落在這條鏈上(f8c9ba7 當時的樹也沒有),上面那句
+    # commit 說明把第五個呼叫端的名字寫錯了而已。八個呼叫端的實況是 ——
+    # 七處走 to_thread(`_hermes_pending_by_session` ×3、
+    # `_openclaw_pending_by_session`、`_grok_pending_by_session`、
+    # `_opencode_pending_by_session`、`_approval_list_db`、
+    # `_approval_fetch_db`、`_dashboard_approvals`),一處仍在事件圈上
+    # (`_gemini_pending_by_session`,經 `_gemini_v2_rows` → `_gm_row_align`
+    # → `_gm_pending_approval_for`)。兩種都安全:池執行緒走
+    # call_soon_threadsafe,事件圈上則排到下一輪。
+    # AST 全掃也確認:全檔 25 處直接動卡片庫(`upsert_card`/`_push`/
+    # `set_status`)的位置,每一處都有事件圈祖先;沒有任何 to_thread 目標
+    # 碰得到 `SessionCardStore`。
+    #
+    # ⚠️ 但那條 gemini 鏈本身是**另一條債**:`_gemini_v2_rows`(async)隔著
+    # 兩層同步 helper 碰 sqlite,而這支還在裡面做 UPDATE+commit —— 就是
+    # 技術債 4-1 的病,只是躲過了棘輪(`_blocking_sqlite` 刻意只看一層,
+    # 理由見 tests/test_async_blocking_open.py)。本輪範圍外,記在這裡。
     loop = _MAIN_LOOP
     for aid, title, sid in stale:
         rec = {"id": aid, "title": title}
