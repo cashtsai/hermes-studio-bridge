@@ -51,8 +51,15 @@ agent 餵進來的任意位置?會的話**不要用同步 open**。真的只是�
 本來就自己開連線、自己在 `finally` 關,包起來不會拆掉任何交易。
 正當的例外只有兩類,都要把 SQLITE_BASELINE +1 並在**碼內**寫下理由:
 
-1. **包在同步鎖(`threading.Lock`)區塊內**:那裡 await 會把同步鎖留在
-   事件圈手上讓出控制權,換來死鎖,比它要修的卡頓更糟。
+1. ~~**包在同步鎖(`threading.Lock`)區塊內**~~ —— **這條 2026-12-07 作廢。**
+   它不是正當例外,是「還沒想到正解」。正解是把**整個臨界區(含取鎖)**
+   抽成同步 helper,再 `await asyncio.to_thread(helper, …)`:鎖只在工作
+   執行緒裡被持有、事件圈空著、臨界區內一行 await 都沒有,所以也不會有
+   「持鎖讓出事件圈」的死鎖。`_PAIR_LOCK` 那五處已照這個做法還完
+   (`_pair_revoke_locked`、`_line_tokens_drop_stale`、
+   `_line_token_activate_locked`、`_console_logout_revoke_locked`、
+   `_device_token_forget_locked`),所以 SQLITE_BASELINE 2→1。
+   再遇到同一型,不准 +1,照抽 helper。
 2. **取消路徑上的收尾寫入 fallback**:`except asyncio.CancelledError:` /
    `finally:` 裡的 await 會被再次打斷(關機、重複 cancel),一打斷就
    `raise` 出去 → 那筆寫入整段跳過。原本是同步、「一定寫到」是結構性
@@ -75,17 +82,18 @@ SRC = os.path.join(ROOT, "bridge.py")
 #: to_thread 讀尾(技術債 4-2)→ 23 降 22。
 BASELINE = 22
 
-#: 2026-12-06 凍結。**只准往下調。** 現在的兩處(兩類例外各一):
-#: 1. `pair_revoke` 的 `_account_device_revoke`,被包在 `with _PAIR_LOCK:`
-#:    (`threading.Lock`)內 —— 持有同步鎖時 await 會讓出事件圈卻不放鎖,
-#:    另一個 coroutine 跑到同一個 `with` 就同步阻塞整圈等一把不會放的鎖,
-#:    直接死鎖。
-#: 2. `_stream_agent` 的 `_subsession_persist`,只在
+#: 2026-12-06 凍結,2026-12-07 收到 1。**只准往下調。** 剩下的一處:
+#: 1. `_stream_agent` 的 `_subsession_persist`,只在
 #:    `except asyncio.CancelledError:` 分支裡同步呼叫(正路照走 to_thread)
 #:    —— 取消時 await 會被再次打斷,而這是 resume target 唯一的落盤點,
 #:    「一定寫到」本來是結構性保證,不能因為下放而降級成「可能不寫」。
-#: 兩處的理由都同時寫在 bridge.py 該處的碼內註解。
-SQLITE_BASELINE = 2
+#: 理由同時寫在 bridge.py 該處的碼內註解。
+#:
+#: 2→1(2026-12-07):`pair_revoke` 的 `_account_device_revoke` 原本以
+#: 「包在 `with _PAIR_LOCK:` 裡,await 會死鎖」入帳。真正的解是把整個臨界
+#: 區(含取鎖)抽成 `_pair_revoke_locked` 再 `to_thread` —— 鎖只在工作
+#: 執行緒裡被持有,臨界區內沒有任何 await,死鎖的前提根本不成立。
+SQLITE_BASELINE = 1
 
 
 def _blocking_opens(path: str) -> list[tuple[int, str]]:
@@ -294,6 +302,60 @@ class AsyncBlockingOpenRatchetTests(unittest.TestCase):
         self.assertEqual([fn for _ln, fn, _h in hits],
                          ["bad", "bad_in_comprehension"],
                          f"偵測器抓錯了:{hits}")
+
+    def test_pair_lock_never_wraps_io_on_the_event_loop(self):
+        """`async def` 裡的 `with _PAIR_LOCK:` 不准包住落檔/DB(2026-12-07)。
+
+        `_PAIR_LOCK` 刻意留成 `threading.Lock`(它有八個同步取用者,其中
+        `_check_auth` 有兩百多個呼叫點,換 asyncio.Lock 等於重寫整個認證面
+        —— 理由寫在 bridge.py 宣告處)。它真正的病是「在事件圈上持著它做
+        阻塞 I/O」:`_save_device_tokens()` 要落檔+chmod、
+        `_account_device_revoke()` 是 sqlite,兩者都會把整圈停住。
+
+        正解是把**整個臨界區(含取鎖)**抽成同步 helper 再 `to_thread`。
+        這條守門盯的就是「別又把它搬回事件圈上」—— 只讀記憶體 dict 的短
+        臨界區不在範圍內(那是微秒級的 GIL 內操作,下放只會更貴)。
+        """
+        with open(SRC, encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        blocking = ("_save_device_tokens", "_account_device_revoke",
+                    "_account_device_put", "_account_device_for_token")
+        offenders: list[tuple[int, str, str]] = []
+
+        class Visitor(ast.NodeVisitor):
+            def __init__(self):
+                self.fn = None
+
+            def visit_AsyncFunctionDef(self, node):
+                prev, self.fn = self.fn, node.name
+                self.generic_visit(node)
+                self.fn = prev
+
+            def visit_FunctionDef(self, node):
+                prev, self.fn = self.fn, None   # 同步 helper 本來就是解法
+                self.generic_visit(node)
+                self.fn = prev
+
+            def visit_With(self, node):
+                guards = any("_PAIR_LOCK" in ast.unparse(item.context_expr)
+                             for item in node.items)
+                if self.fn and guards:
+                    for sub in ast.walk(node):
+                        if not isinstance(sub, ast.Call):
+                            continue
+                        name = getattr(sub.func, "id", None)
+                        if name in blocking:
+                            offenders.append((sub.lineno, self.fn, name))
+                self.generic_visit(node)
+
+        Visitor().visit(tree)
+        self.assertEqual(
+            offenders, [],
+            "`async def` 裡又出現「持 _PAIR_LOCK 做阻塞 I/O」:\n  "
+            + "\n  ".join(f"bridge.py:{ln} 在 {fn}() 呼叫 {call}()"
+                          for ln, fn, call in offenders)
+            + "\n把整個臨界區(含 `with _PAIR_LOCK:`)抽成同步 helper,"
+              "再 `await asyncio.to_thread(helper, …)`。")
 
     def test_media_store_never_opens_virtual_mounts(self):
         """同一場事故的另一半防線,放在這裡一起看守。

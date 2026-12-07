@@ -281,6 +281,27 @@ BRIDGE_TOKEN = os.environ.get("BRIDGE_TOKEN", "CHANGE-ME")  # real value injecte
 # keeps working (desktop + any already-connected client), so this is additive.
 _POCKET_DIR = os.path.expanduser("~/.pocket")
 _DEVICE_TOKENS_PATH = os.path.join(_POCKET_DIR, "device-tokens.json")
+#: `_DEVICE_TOKENS` / `_PAIR_CODES` 的互斥鎖。**刻意留成 `threading.Lock`**
+#: (2026-12-07 評估後的結論,不是沒想過換 asyncio.Lock):
+#:
+#: 它有八個**同步**取用者 —— `_token_entry`、`_token_is_valid`、`_check_auth`、
+#: `_pair_mint_code`、`_pair_issue_device_token`、`_pair_qr_check_mint_rate`、
+#: `_ws_token_authorized`、`_line_helper_token_value`。換成 asyncio.Lock 等於
+#: 要把這八支全部改成 `async def`,其中 `_check_auth` 有 237 個呼叫點(幾乎
+#: 每一個端點),而且它同時也從工作執行緒被呼叫 —— 那不是還債,是把整個
+#: 認證面重寫一次。
+#:
+#: 它真正的病是「async 路徑持有同步鎖的期間做阻塞 I/O」:鎖內有
+#: `_save_device_tokens()`(落檔 + chmod)與 `_account_device_revoke()`
+#: (sqlite),跑在事件圈上就是整圈停住。治法是**把整個臨界區(含取鎖)
+#: 抽成同步 helper,由 `await asyncio.to_thread(helper, …)` 呼叫** ——
+#: 鎖只在工作執行緒裡被持有,事件圈空著,而且臨界區內一行 await 都沒有,
+#: 所以不會出現「持鎖讓出事件圈」那種死鎖。
+#:
+#: 規矩:**async 函式裡不准出現 `with _PAIR_LOCK:` 包住檔案/DB 操作。**
+#: 只讀記憶體 dict 的短臨界區(`pair_claim`、`pair_devices`、
+#: `_line_delivery_once`)留在原地 —— 那是微秒級的 GIL 內操作,丟進執行緒
+#: 池只會換來更貴的排隊成本。
 _PAIR_LOCK = threading.Lock()
 _PAIR_CODES: dict = {}          # code -> {expiry, apple_user_id} or legacy expiry
 _PAIR_CODE_TTL = 600.0          # a pairing code is valid for 10 minutes
@@ -11588,7 +11609,8 @@ async def pair_claim(request: Request, response: Response = None):
             extra.update(scope=CONSOLE_REMOTE_SCOPE, expires=issued + CONSOLE_REMOTE_TOKEN_TTL)
             if meta.get("relay_host"):
                 extra["relay_host"] = meta["relay_host"]
-    token, device = _pair_issue_device_token(name, platform, claim_user_id, extra=extra)
+    token, device = await asyncio.to_thread(
+        _pair_issue_device_token, name, platform, claim_user_id, extra)
     if response is not None and console == CONSOLE_REMOTE_SCOPE and meta.get("relay_host"):
         response.set_cookie("pocket_console_resume", token, max_age=max(0, int(extra["expires"]-time.time())),
                             path="/console/session", secure=True, httponly=True, samesite="strict")
@@ -11665,6 +11687,40 @@ def _line_seed_pocket_home(home: str) -> None:
             os.chmod(dst, mode)
 
 
+def _line_tokens_drop_stale(has_target: bool) -> int:
+    """丟掉舊的 LINE 裝置 token,回傳丟了幾筆。**整段跑在工作執行緒**
+    (見 `_PAIR_LOCK` 的檔頭註解:鎖內有 `_save_device_tokens` 的落檔)。
+
+    `has_target` 為真(綁定某 session)時只清掉還 pending 的那些,正式啟用
+    過的留著;為假時整批清 —— 與原本 `not target or d.get("pending")`
+    的判斷完全相同。"""
+    with _PAIR_LOCK:
+        stale = [t for t, d in _DEVICE_TOKENS.items()
+                 if d.get("platform") == "line" and
+                 (not has_target or d.get("pending"))]
+        for t in stale:
+            _DEVICE_TOKENS.pop(t, None)
+        if stale:
+            _save_device_tokens(_DEVICE_TOKENS)
+    return len(stale)
+
+
+def _line_token_activate_locked(token: str) -> None:
+    """pending 的 LINE token 轉正式,並擠掉其他已啟用的。**工作執行緒**。
+
+    `_DEVICE_TOKENS[token]` 刻意保留裸索引:呼叫端(`line_binding_info`)
+    已經驗過這把 token 在表裡,真的不在就該炸出 KeyError 而不是安靜放過。
+    透過 to_thread 的例外原樣穿回呼叫端。"""
+    with _PAIR_LOCK:
+        entry = _DEVICE_TOKENS[token]
+        for old in [t for t, d in _DEVICE_TOKENS.items()
+                    if d.get("platform") == "line" and t != token and not d.get("pending")]:
+            _DEVICE_TOKENS.pop(old, None)
+        entry["pending"] = False
+        entry.pop("expires", None)
+        _save_device_tokens(_DEVICE_TOKENS)
+
+
 @app.post("/app/v1/line/token")
 async def line_helper_token(request: Request):
     """Mint a separately revocable LINE credential for Pocket ID.
@@ -11695,21 +11751,15 @@ async def line_helper_token(request: Request):
                        provisioned=False, via="line_bind_default")
     if target:
         await _line_target(target, request)
-    with _PAIR_LOCK:
-        stale = [t for t, d in _DEVICE_TOKENS.items()
-                 if d.get("platform") == "line" and
-                 (not target or d.get("pending"))]
-        for t in stale:
-            _DEVICE_TOKENS.pop(t, None)
-        if stale:
-            _save_device_tokens(_DEVICE_TOKENS)
-    token, _device = _pair_issue_device_token("LINE 小幫手", "line", extra={
-        "scope": "line-session", "session_id": target,
-        "pending": True, "expires": time.time() + 600,
-    } if target else None)
+    stale = await asyncio.to_thread(_line_tokens_drop_stale, bool(target))
+    token, _device = await asyncio.to_thread(
+        _pair_issue_device_token, "LINE 小幫手", "line", None, {
+            "scope": "line-session", "session_id": target,
+            "pending": True, "expires": time.time() + 600,
+        } if target else None)
     # Preserve the host identity from enrollment; Pocket ID checks ownership.
     host_id = str((_pocket_id_state() or {}).get("host_id") or "")
-    _log_event("line_helper_token_minted", replaced=len(stale),
+    _log_event("line_helper_token_minted", replaced=stale,
                token_hash=_short_hash(token),
                host_id_hash=_short_hash(host_id))
     return {"token": token, "host_id": host_id}
@@ -11808,14 +11858,7 @@ async def line_binding_info(request: Request):
 async def line_binding_activate(request: Request):
     await line_binding_info(request)
     token = _request_token(request)
-    with _PAIR_LOCK:
-        entry = _DEVICE_TOKENS[token]
-        for old in [t for t, d in _DEVICE_TOKENS.items()
-                    if d.get("platform") == "line" and t != token and not d.get("pending")]:
-            _DEVICE_TOKENS.pop(old, None)
-        entry["pending"] = False
-        entry.pop("expires", None)
-        _save_device_tokens(_DEVICE_TOKENS)
+    await asyncio.to_thread(_line_token_activate_locked, token)
     return {"ok": True}
 
 
@@ -11956,6 +11999,35 @@ async def pair_devices(request: Request):
     return {"devices": out}
 
 
+def _pair_revoke_locked(dev_id: str) -> int:
+    """撤銷同一短 id 的所有裝置 token,回傳撤掉幾筆。**整段跑在工作執行緒**。
+
+    見 `_PAIR_LOCK` 的檔頭註解:這一段同時要拿同步鎖、寫檔、下一筆
+    `_account_device_revoke` 的 UPDATE,所以整段抽成同步函式由
+    `asyncio.to_thread` 呼叫 —— 鎖與 await 從此不會同時出現。"""
+    removed = 0
+    with _PAIR_LOCK:
+        for t in [t for t in _DEVICE_TOKENS if _short_hash(t) == dev_id]:
+            dev = _DEVICE_TOKENS.pop(t, None)
+            if dev and dev.get("apple_user_id") and dev.get("device_id"):
+                _account_device_revoke(dev.get("apple_user_id"), dev.get("device_id"))
+            removed += 1
+        if removed:
+            _save_device_tokens(_DEVICE_TOKENS)
+    return removed
+
+
+def _device_token_forget_locked(token: str) -> bool:
+    """把一顆裝置 token 從表裡拔掉並落檔,回傳「本來在不在」。**工作執行緒**
+    (見 `_PAIR_LOCK` 的檔頭註解)。"""
+    with _PAIR_LOCK:
+        if token not in _DEVICE_TOKENS:
+            return False
+        _DEVICE_TOKENS.pop(token, None)
+        _save_device_tokens(_DEVICE_TOKENS)
+    return True
+
+
 @app.post("/pair/revoke")
 async def pair_revoke(request: Request):
     """Revoke a paired device by its short id (from /pair/devices). Desktop only."""
@@ -11966,25 +12038,7 @@ async def pair_revoke(request: Request):
         _log_exc("pair_revoke", _exc, expected=True)
         body = {}
     dev_id = (body.get("id") or "").strip()
-    removed = 0
-    # ⚠️ 這一處**刻意不下放 to_thread**(技術債 4-1 的例外,2026-12-06)。
-    # `_PAIR_LOCK` 是 `threading.Lock`,不是 `asyncio.Lock`:在持有它的
-    # 期間 `await` 等於把一顆同步鎖留在事件圈手上讓出控制權 —— 另一個
-    # coroutine(例如同時進來的 /pair/issue)一旦跑到 `with _PAIR_LOCK`
-    # 就會「同步地」阻塞整個事件圈,等的又是只有自己讓回去才放的鎖,
-    # 直接死鎖,比它要修的 30 秒卡頓嚴重得多。
-    # 這裡被包在鎖內的只有單列 UPDATE(`_account_device_revoke`),而且
-    # 迴圈長度是「同一短 id 的 token 數」= 實際上 1 筆,風險可接受。
-    # 真要還這條債得先把 `_PAIR_LOCK` 換成 asyncio 鎖(它同時被同步與
-    # async 兩邊用),那是獨立一條債,不在機械遷移的範圍。
-    with _PAIR_LOCK:
-        for t in [t for t in _DEVICE_TOKENS if _short_hash(t) == dev_id]:
-            dev = _DEVICE_TOKENS.pop(t, None)
-            if dev and dev.get("apple_user_id") and dev.get("device_id"):
-                _account_device_revoke(dev.get("apple_user_id"), dev.get("device_id"))
-            removed += 1
-        if removed:
-            _save_device_tokens(_DEVICE_TOKENS)
+    removed = await asyncio.to_thread(_pair_revoke_locked, dev_id)
     return {"revoked": removed}
 
 
@@ -13317,16 +13371,12 @@ async def console_auth(request: Request):
     return resp
 
 
-@app.post("/console/logout")
-async def console_logout(request: Request):
-    if _console_login_cross_site(request):
-        raise HTTPException(status_code=403, detail="cross-site logout")
-    auth = request.headers.get("authorization", "")
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    if not token:
-        raise HTTPException(status_code=401, detail="browser authorization required")
-    if hmac.compare_digest(token, BRIDGE_TOKEN):
-        raise HTTPException(status_code=403, detail="not a console session")
+def _console_logout_revoke_locked(token: str) -> dict | None:
+    """撤掉一顆 console 的裝置 token,回傳原本那筆(沒有就 None)。
+    **整段跑在工作執行緒**(見 `_PAIR_LOCK` 的檔頭註解:鎖內要落檔)。
+
+    403 一樣在鎖裡丟:`HTTPException` 原樣穿過 `to_thread` 回到 handler
+    (#167 已驗證過這個性質),所以語意與原本的同步版本完全相同。"""
     with _PAIR_LOCK:
         entry = _DEVICE_TOKENS.get(token)
         if entry is not None:
@@ -13338,6 +13388,20 @@ async def console_logout(request: Request):
             del remaining[token]
             _save_device_tokens(remaining)
             del _DEVICE_TOKENS[token]
+    return entry
+
+
+@app.post("/console/logout")
+async def console_logout(request: Request):
+    if _console_login_cross_site(request):
+        raise HTTPException(status_code=403, detail="cross-site logout")
+    auth = request.headers.get("authorization", "")
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not token:
+        raise HTTPException(status_code=401, detail="browser authorization required")
+    if hmac.compare_digest(token, BRIDGE_TOKEN):
+        raise HTTPException(status_code=403, detail="not a console session")
+    entry = await asyncio.to_thread(_console_logout_revoke_locked, token)
     _CONSOLE_GRANTS.pop(_console_grant_key(token), None)
     # A repeated request after a lost acknowledgement still expires the cookies.
     response = JSONResponse({"revoked": entry is not None}, headers=_CONSOLE_SECURITY_HEADERS,
@@ -15292,9 +15356,9 @@ async def pair_claim_voucher(request: Request):
         raise http_err(403, "VOUCHER_INVALID", "缺少 voucher")
     payload = _pocket_id_verify_voucher(voucher)
     account_id = str(payload.get("account_id") or "")
-    token, device = _pair_issue_device_token(
-        name, platform, None,
-        extra={"pocket_account_id": account_id})
+    token, device = await asyncio.to_thread(
+        _pair_issue_device_token, name, platform, None,
+        {"pocket_account_id": account_id})
     _log_event("pair_claim_voucher",
                device=name, platform=platform,
                account_hash=_short_hash(account_id),
@@ -35507,10 +35571,7 @@ async def app_revoke_account_device(device_id: str, request: Request):
         _account_device_revoke, user["apple_user_id"], device_id)
     token = device.get("device_token")
     if revoked and token:
-        with _PAIR_LOCK:
-            if token in _DEVICE_TOKENS:
-                _DEVICE_TOKENS.pop(token, None)
-                _save_device_tokens(_DEVICE_TOKENS)
+        await asyncio.to_thread(_device_token_forget_locked, token)
     _log_event("account_device_revoked",
                apple_user_hash=_short_hash(user.get("apple_user_id")),
                device_id=device_id,
