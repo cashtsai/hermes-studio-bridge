@@ -614,5 +614,143 @@ class HealthAndHttpSurfaceTests(_GuardTestCase):
         self.assertIn("Retry-After", resp.headers)
 
 
+# ── 跳閘 ≠ 拒絕:回退路要照走 ─────────────────────────────────────────────
+class BreakerFallsBackRatherThanRefusingTests(_GuardTestCase):
+    """斷路器的語意是「**這條路**不通,走別條」,不是「請求失敗」。
+
+    2026-12-07 驗收抓到的同一個決定造成的三處:守衛失敗被當成終局回應
+    (503 / `False`),把本來走得通的**封存回退**整段跳掉。封存索引在
+    sqlite、檔案在媒體庫自己的目錄 —— 跟壞掉的那個掛載不是同一個儲存,
+    它好得很。用 503 取代回退 = 一個壞掉的暫存檔路徑讓已經封存好的附件
+    也一起拿不到。
+    """
+
+    def setUp(self):
+        super().setUp()
+        # 冷卻要撐過整個測試:預設的測試尺度(0.25 秒)比 TestClient 第一次
+        # 送請求還短 → 冷卻期滿放探針 → 驗到的是放行,不是跳閘。
+        io_guard.BREAKER_COOLDOWN = 30.0
+        self.temp = tempfile.TemporaryDirectory(dir=tempfile.gettempdir())
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.source = self.base / "source"
+        self.source.mkdir()
+        self.store = MediaArtifactStore(
+            self.base / "store", safe_roots=[str(self.source)],
+            max_bytes=1024 * 1024)
+        self._store_patch = patch.object(
+            bridge, "_MEDIA_ARTIFACT_STORE", self.store)
+        self._store_patch.start()
+        self.addCleanup(self._store_patch.stop)
+        bridge._TG_IO_BLOCKED_LOG_STATE.clear()
+        self.addCleanup(bridge._TG_IO_BLOCKED_LOG_STATE.clear)
+
+    def _archived(self, name: str, body: bytes) -> str:
+        """封存一份快照,然後把原檔刪掉 —— 「原檔不在、封存還在」的現場。"""
+        path = self.source / name
+        path.write_bytes(body)
+        real = os.path.realpath(str(path))
+        item = self.store.capture_path("tg:guard", real)
+        self.assertTrue(item["available"], item)
+        os.unlink(real)
+        return real
+
+    def _trip(self, path: str):
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        self.assertTrue(io_guard.blocked(path))
+
+    # ── GET /file ───────────────────────────────────────────────────────
+    def test_get_file_still_serves_the_archived_snapshot_when_tripped(self):
+        """`/file` 的封存回退不准被 503 取代。"""
+        from fastapi.testclient import TestClient
+        body = b"\x89PNG\r\n archived"
+        real = self._archived("clip.png", body)
+        self._trip(real)
+
+        with TestClient(bridge.app, client=("127.0.0.1", 50000)) as client, \
+                patch.object(bridge, "_log_event",
+                             side_effect=bridge._log_event) as logged:
+            resp = client.get(
+                "/file", params={"path": real},
+                headers={"Authorization":
+                         f"Bearer {os.environ['BRIDGE_TOKEN']}"})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.content, body,
+                         "回的不是封存快照 —— 回退沒走到")
+        self.assertIn(
+            "file_original_unreadable_try_archive",
+            [c.args[0] for c in logged.call_args_list if c.args],
+            "走了回退卻一行 log 都沒留 —— 靜默成功跟靜默失敗一樣難查")
+
+    def test_get_file_without_an_archive_is_still_503_not_404(self):
+        """沒有回退可走時才是 503,而且**不准**退化成 404。
+
+        404 的意思是「不存在」,客戶端會據此永久放棄;真相是「現在問不到」,
+        冷卻期滿就該再試。(這條與上面那條合起來才是完整的語意。)
+        """
+        from fastapi.testclient import TestClient
+        path = os.path.join(tempfile.gettempdir(), "io-guard-none", "x.png")
+        self._trip(os.path.realpath(path))
+        with TestClient(bridge.app, client=("127.0.0.1", 50000)) as client:
+            resp = client.get(
+                "/file", params={"path": path},
+                headers={"Authorization":
+                         f"Bearer {os.environ['BRIDGE_TOKEN']}"})
+        self.assertEqual(resp.status_code, 503, resp.text)
+        self.assertEqual(resp.json()["error"]["code"], "FILE_IO_UNAVAILABLE")
+        self.assertEqual(resp.json()["error"]["kind"], "IOCircuitOpen")
+
+    # ── TG 附件 ─────────────────────────────────────────────────────────
+    def test_tg_attachment_keeps_the_archived_reference_when_tripped(self):
+        """被擋就退占位 = 已經封存好的附件在 TG 歷史裡安靜地變成一句廢話。"""
+        real = self._archived("doc.pdf", b"%PDF-1.4 archived")
+        self._trip(real)
+
+        with patch.object(bridge, "_log_event",
+                          side_effect=bridge._log_event) as logged:
+            text, atts = bridge._tg_extract_attachments(f"看這份 MEDIA:{real}")
+
+        self.assertEqual([a["path"] for a in atts], [real],
+                         f"封存回退沒走到,附件掉了:{text!r}")
+        self.assertNotIn("失效", text)
+        events = [c.args[0] for c in logged.call_args_list if c.args]
+        self.assertIn("tg_attachment_io_blocked", events,
+                      "靜默跳過 —— 事故現場只會看到附件安靜地消失")
+
+    def test_tg_attachment_without_an_archive_degrades_but_leaves_a_trace(self):
+        """兩者皆無才退占位 —— 但退占位這件事本身也要留得下痕。"""
+        path = os.path.realpath(
+            os.path.join(tempfile.gettempdir(), "io-guard-none", "gone.png"))
+        self._trip(path)
+        with patch.object(bridge, "_log_event",
+                          side_effect=bridge._log_event) as logged:
+            text, atts = bridge._tg_extract_attachments(f"MEDIA:{path}")
+        self.assertEqual(atts, [])
+        self.assertIn("失效", text)
+        self.assertIn("tg_attachment_io_blocked",
+                      [c.args[0] for c in logged.call_args_list if c.args])
+
+    def test_tg_blocked_log_is_throttled_not_silenced(self):
+        """逐次留會洗掉事件流,永不再留會變成靜默 —— 時間節流兩邊都顧。"""
+        path = os.path.realpath(
+            os.path.join(tempfile.gettempdir(), "io-guard-none", "spam.png"))
+        real = path
+        self._trip(real)
+        with patch.object(bridge, "_log_event") as logged:
+            for _ in range(5):
+                bridge._tg_extract_attachments(f"MEDIA:{path}")
+            first = [c.args[0] for c in logged.call_args_list if c.args]
+            self.assertEqual(first.count("tg_attachment_io_blocked"), 1,
+                             "節流沒生效,5 次掃描留了 5 筆")
+            # 節流簿是時間制的:上次留痕過期之後要能再留(否則掛載修好又壞掉
+            # 的第二次就變成靜默)。
+            bridge._TG_IO_BLOCKED_LOG_STATE[bridge._short_hash(real)] = 0.0
+            bridge._tg_extract_attachments(f"MEDIA:{path}")
+            again = [c.args[0] for c in logged.call_args_list if c.args]
+        self.assertEqual(again.count("tg_attachment_io_blocked"), 2,
+                         "節流變成了永久消音")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

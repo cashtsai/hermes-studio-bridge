@@ -668,6 +668,11 @@ async def _isfile_guarded(path: str) -> bool:
 
     翻成 503 這件事**不在這裡做**,而是統一由 `_bridge_io_guard_handler`
     —— 一個形狀、一個地方,不要散出兩份不一樣的 503 body。這裡只留痕。
+
+    ⚠️ **有回退路可走的呼叫端要自己接住這個例外。** 守衛失敗的語意是「這條
+    路不通」,不是「請求失敗」—— 讓它一路飛到 handler 就等於用 503 **取代**
+    回退,把本來走得通的另一條路(封存快照)一起關掉。接住、走回退、連回退
+    也空手時再把它 re-raise(見 `/file`)。
     """
     try:
         return await io_guard.run_path_io(path, os.path.isfile, path,
@@ -11189,13 +11194,32 @@ async def serve_file(request: Request, path: str):
             roots.append(rt)
     if not any(p == r or p.startswith(r + os.sep) for r in roots):
         raise HTTPException(status_code=404, detail="not found")
+    # 斷路器開著的意思是「**這條路**不通」,不是「這個檔不存在」,也不是
+    # 「整個請求失敗」—— 它應該讓流程**走向回退,而不是取代回退**。
+    # 原檔問不到時正確的下一步就是下面的封存回退:封存索引在 sqlite、檔案在
+    # 媒體庫自己的目錄,跟壞掉的那個掛載**不是同一個儲存**,很可能好得很。
+    # 直接 503 就是把一條本來走得通的路一起關掉。
+    # (真的連封存也沒有時才讓 503 浮上去 —— 見下面。)
+    original_blocked: io_guard.GuardedIOError | None = None
+    try:
+        original_is_file = await _isfile_guarded(p)
+    except io_guard.GuardedIOError as exc:
+        original_blocked, original_is_file = exc, False
+        _log_event("file_original_unreadable_try_archive",
+                   kind=type(exc).__name__, path_hash=_short_hash(p))
     if getattr(request.state, "console_remote", False) is True:
-        if not await _isfile_guarded(p):
+        # 遠端控制台**沒有**封存回退:封存檔落在媒體庫目錄,不在
+        # `POCKET_CONSOLE_REMOTE_FILE_ROOTS` 底下,從這裡供出去等於繞過上面
+        # 那道唯讀目錄限制。所以它問不到就只能 503(「現在問不到」),
+        # 仍然不是 404(「不存在」)。
+        if original_blocked is not None:
+            raise original_blocked
+        if not original_is_file:
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(p, filename=os.path.basename(p), headers={
             "Cache-Control": "no-store", "Content-Security-Policy": "sandbox; default-src 'none'",
             "X-Content-Type-Options": "nosniff"})
-    if await _isfile_guarded(p):
+    if original_is_file:
         # Compatibility traffic also protects the file from disappearing after
         # this response. Session-aware callers use the v2 media index instead.
         try:
@@ -11212,6 +11236,10 @@ async def serve_file(request: Request, path: str):
         archived = await io_guard.run_sqlite_io(
             _media_store().resolve_original, p, op="media.resolve_original")
     if archived is None:
+        # 回退也空手 → 誠實說「現在問不到」(503),不准謊稱 404:客戶端會
+        # 據 404 永久放棄,而真相是冷卻期滿就該再試一次。
+        if original_blocked is not None:
+            raise original_blocked
         raise HTTPException(status_code=404, detail="not found")
     archived_path, archived_mime, _ = archived
     return FileResponse(archived_path, media_type=archived_mime or None)
@@ -17538,6 +17566,27 @@ _TG_SENT_MIRROR_PATH = re.compile(
     r"(?P<path>[^\]\n]+)\]$",
     re.M)   # 行錨定理由同上;路徑允許含空白(image_cache 檔名會有)
 
+#: 「TG 附件的原檔被斷路器擋掉」的留痕節流簿:前綴雜湊 → 上次留痕時戳。
+#
+# 為什麼要節流而不是逐次留:歷史渲染每抓一次就把每一列重跑一遍
+# `_tg_file_ok`,跳閘期間逐次留會把事件流洗掉(`io_guard._Entry.rejected`
+# 改成計數就是為了同一件事)。
+# 為什麼不用「記過就永不再記」的集合:掛載修好又壞掉時第二次就變成靜默,
+# 而靜默失敗正是這條要修的病。時間節流兩邊都顧得到。
+# 形狀抄 `_HTTP_4XX_LOG_STATE`:有界,滿了整批丟掉。
+_TG_IO_BLOCKED_LOG_STATE: dict[str, float] = {}
+
+
+def _tg_io_blocked_should_log(path: str) -> bool:
+    now = time.time()
+    key = _short_hash(path)
+    if now - _TG_IO_BLOCKED_LOG_STATE.get(key, 0.0) < io_guard.BREAKER_COOLDOWN:
+        return False
+    if len(_TG_IO_BLOCKED_LOG_STATE) > 512:   # 有界,不隨路徑數無限長
+        _TG_IO_BLOCKED_LOG_STATE.clear()
+    _TG_IO_BLOCKED_LOG_STATE[key] = now
+    return True
+
 
 def _tg_extract_attachments(content: str):
     """Split a TG-side message into (display_text, attachments).
@@ -17556,9 +17605,10 @@ def _tg_extract_attachments(content: str):
     attachments: list = []
 
     def _tg_file_ok(path: str) -> bool:
-        """原檔在就直接用;被清掉(image_cache 週期修剪)但 media artifacts
-        已封存快照 → 引用仍有效:GET /file 對缺檔路徑會走 resolve_original
-        從封存供檔,app 端照常渲染。兩者皆無才退占位。"""
+        """原檔在就直接用;原檔拿不到(image_cache 週期修剪清掉了,或斷路器
+        開著根本問不到)但 media artifacts 已封存快照 → 引用仍有效:
+        GET /file 對缺檔路徑會走 resolve_original 從封存供檔,app 端照常
+        渲染。兩者皆無才退占位。"""
         if not path:
             return False
         # 技術債 4-4:這支是**同步**的,而 `tg_mirror_event` 是 `async def`
@@ -17566,10 +17616,27 @@ def _tg_extract_attachments(content: str):
         # 踩到死掛載就是整條事件圈停住。這裡還沒辦法改成 await(呼叫端有兩處
         # 是同步函式,見交辦回報的「剩下的洞」),但斷路器擋得住**重複**踩:
         # 第一次踩到的那條會凍住,之後同前綴一律 0 成本跳過。
+        #
+        # 被擋 = 「原檔**問不到**」,不是「原檔不在」,更不是「這個引用無效」。
+        # 上面 docstring 的三種情況裡,它屬於第二種(原檔拿不到但封存可能還
+        # 在),所以要往下走**封存回退**,不是直接退占位 —— 封存索引在
+        # sqlite、檔案在媒體庫目錄,跟壞掉的掛載不是同一個儲存。
+        # 而且就算最後真的退占位也要**留痕**:這裡每次掃都會被擋,靜默跳過
+        # 的話事故現場只看得到「附件安靜地消失」,那是本 repo 的頭號病原。
+        # (逐次留 log 會洗掉事件流 → 只在**第一次**被擋時留,之後的次數
+        # 由斷路器自己的 `rejected` 計數在 `/health` 上看得見。)
         if io_guard.blocked(path, claim=True):
-            return False
+            if _tg_io_blocked_should_log(path):
+                _log_event("tg_attachment_io_blocked",
+                           path_hash=_short_hash(path),
+                           archive_fallback=True)
+            return _archived_ok(path)
         if io_guard.timed(path, os.path.isfile, path):
             return True
+        return _archived_ok(path)
+
+    def _archived_ok(path: str) -> bool:
+        """原檔拿不到 → 媒體庫有封存快照嗎?(`GET /file` 會從那裡供檔。)"""
         try:
             return _media_store().resolve_original(path) is not None
         except Exception as _exc:  # noqa: BLE001
