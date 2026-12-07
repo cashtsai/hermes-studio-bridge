@@ -114,10 +114,12 @@ curl -s localhost:8081/health | python3 -m json.tool | sed -n '/file_io/,/^    }
 | `POCKET_IO_BREAKER_COOLDOWN` | 120 | 初始冷卻(秒),失敗加倍 |
 | `POCKET_IO_BREAKER_COOLDOWN_MAX` | 1800 | 冷卻上限 |
 | `POCKET_IO_SLOW_SYSCALL` | 5 | 同步 syscall 慢到幾秒算一次失敗 |
-| `POCKET_IO_POOL_WORKERS` | 16 | 專用池格數 = **願意輸給死掛載的執行緒上限** |
+| `POCKET_IO_POOL_WORKERS` | 32 | 專用池格數 = **願意輸給死掛載的執行緒上限** |
+| `POCKET_IO_QUEUE_SLACK` | 32 | 池滿後還願意讓多少個排隊;超過才立刻拒絕 |
 
-`POCKET_IO_POOL_WORKERS` 不是吞吐量參數:檔案 I/O 的正常耗時是毫秒級,
-16 格的吞吐遠超實際需求。它是爆炸半徑的上限。
+`POCKET_IO_POOL_WORKERS` 不是吞吐量參數,是爆炸半徑的上限。但也別設太小:
+手機一屏十張圖就是十個併發的 `/file`,誤拒的症狀(圖載不出來)跟真故障長得
+一樣。因為這個池跟 sqlite 的 64 格是分開的,把它放大對 sqlite **零代價**。
 
 ## 為什麼要獨立的池
 

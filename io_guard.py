@@ -34,13 +34,14 @@
 
 這兩種放同一個池 = 第二種的永久洩漏會一格一格吃掉第一種的額度。一個死掛載
 最後會把 sqlite 一起餓死,而 sqlite 是每個端點的必經之路。所以檔案 I/O 走
-自己的小池(預設 16 格):
+自己的池(預設 32 格 + 32 個排隊額度):
 
-  · 死掛載的爆炸半徑**封頂在 16 格**,sqlite 的 64 格一格都不會少。
-  · 池滿了就**立刻拒絕**(`IOPoolSaturated`),不排隊——排隊只是把失敗延後
-    到逾時,期間照樣沒人能用。
-  · 16 格小不小?檔案 I/O 的正常耗時是毫秒級,16 格的吞吐遠超實際需求;
-    這個數字是「願意輸給死掛載的執行緒上限」,不是吞吐量參數。
+  · 死掛載的爆炸半徑**封頂在池的格數**,sqlite 的 64 格一格都不會少。
+  · 池 + 排隊額度都滿了就**立刻拒絕**(`IOPoolSaturated`),不讓隊伍無限長
+    ——那只是把失敗延後到逾時,期間照樣沒人能用。
+  · 格數不是吞吐量參數,是「願意輸給死掛載的執行緒上限」。不過也不能設太
+    小:手機一屏十張圖就是十個併發的 `/file`,誤拒的症狀(圖載不出來)跟
+    真故障長得一樣。因為兩個池是分開的,把這個數字放大對 sqlite **零代價**。
 
 池大小、期限、斷路器門檻都有 env 把手(見下面的常數),出事可以不改碼調整。
 
@@ -86,8 +87,21 @@ BREAKER_COOLDOWN_MAX = max(
 SLOW_SYSCALL_SECONDS = max(
     0.05, float(os.environ.get("POCKET_IO_SLOW_SYSCALL", "5") or 5)
 )
-#: 檔案 I/O 專用池的格數 = 願意輸給死掛載的執行緒上限。
-POOL_WORKERS = max(2, int(os.environ.get("POCKET_IO_POOL_WORKERS", "16") or 16))
+#: 檔案 I/O 專用池的格數 = **願意輸給死掛載的執行緒上限**,不是吞吐量參數。
+#:
+#: 32 的理由:這個池跟 sqlite 的 64 格是**分開的**,所以把它開大對 sqlite
+#: 完全沒有代價 —— 唯一的成本是執行緒本身。開大的好處是不要誤拒正常流量:
+#: 手機一屏十張圖就是十個併發的 `/file`,再加上每筆 agent 事件的 payload
+#: 擷取,16 格在忙的時候會擦到邊,而擦到邊的症狀(圖載不出來)跟真故障
+#: 長得一樣。32 是「容得下正常尖峰,又還是一個封頂」。
+POOL_WORKERS = max(2, int(os.environ.get("POCKET_IO_POOL_WORKERS", "32") or 32))
+#: 池滿之後還願意讓多少個「排隊」(= 已送進池、還沒輪到執行緒)。
+#:
+#: 為什麼要留 slack 而不是一滿就拒:池子滿不一定是壞掉,也可能只是尖峰。
+#: 排隊的那些有期限兜著,壞掉的話它們會逾時失敗,而且**不會**吃掉執行緒
+#: (根本還沒開始跑),逾時後格子就還回來。超過 slack 才是真的不對勁 ——
+#: 那時候立刻拒絕,不要讓隊伍無限長。
+QUEUE_SLACK = max(0, int(os.environ.get("POCKET_IO_QUEUE_SLACK", "32") or 32))
 #: 一條路徑往上記幾層祖先前綴(記憶體上限,也避免把整棵樹都當 key)。
 MAX_PREFIX_DEPTH = 6
 #: 失敗簿的條數上限(防止被亂路徑灌爆記憶體)。
@@ -480,6 +494,7 @@ def stats() -> dict:
     """
     return {
         "pool_workers": POOL_WORKERS,
+        "queue_slack": QUEUE_SLACK,
         "inflight": _INFLIGHT,
         "deadline": DEADLINE_SECONDS,
         "log_dropped": _LOG_DROPPED,
@@ -490,9 +505,10 @@ def stats() -> dict:
 def _enter() -> None:
     global _INFLIGHT
     with _INFLIGHT_LOCK:
-        if _INFLIGHT >= POOL_WORKERS:
+        limit = POOL_WORKERS + QUEUE_SLACK
+        if _INFLIGHT >= limit:
             raise IOPoolSaturated(
-                f"file I/O pool saturated ({_INFLIGHT}/{POOL_WORKERS})")
+                f"file I/O pool saturated ({_INFLIGHT}/{limit})")
         _INFLIGHT += 1
 
 
@@ -503,13 +519,24 @@ def _leave() -> None:
 
 
 async def _run(fn, args, kwargs, timeout: float, op: str):
-    """丟進專用池 + 期限。`_INFLIGHT` 的減一**在執行緒自己的 finally**裡做 ——
-    逾時被取消的那條執行緒還在佔格子,帳就要照佔著算(這是「死掛載最多吃掉
-    16 格」這個保證的實作方式)。"""
+    """丟進專用池 + 期限。
+
+    ## 格子帳怎麼算(這就是「爆炸半徑封頂」的實作)
+
+    `_INFLIGHT` 的減一**在執行緒自己的 `finally`** 裡做:逾時被取消的那條
+    執行緒還卡在 syscall 裡、還佔著池子的格子,帳就要照佔著算。它永遠不
+    回來,那一格就永遠算在帳上 —— **這不是洩漏,這是誠實**:池子真的少了
+    一格,`/health` 的 `inflight` 就該看得出來。
+
+    但**還沒開始跑**的那些要分開處理:逾時時先試著取消 pool 的 future,
+    取消成功(= 還在排隊、一條執行緒都沒碰到)就自己把格子還回來。不還的
+    話,一次尖峰就能把帳永久墊高,然後把後面的正常流量全誤拒掉。
+    """
     try:
         _enter()
     except IOPoolSaturated:
-        _log("io_pool_saturated", op=op, workers=POOL_WORKERS)
+        _log("io_pool_saturated", op=op, workers=POOL_WORKERS,
+             slack=QUEUE_SLACK, inflight=_INFLIGHT)
         raise
 
     def _wrapped():
@@ -518,16 +545,22 @@ async def _run(fn, args, kwargs, timeout: float, op: str):
         finally:
             _leave()
 
-    loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(pool(), _wrapped)
+    # 刻意用 `pool().submit` 而不是 `loop.run_in_executor`:要拿得到
+    # `concurrent.futures.Future` 本體,才問得出「它到底開始跑了沒」。
+    cfut = pool().submit(_wrapped)
     try:
-        return await asyncio.wait_for(future, timeout)
+        return await asyncio.wait_for(asyncio.wrap_future(cfut), timeout)
     except GuardedIOError:
         # `fn` 自己丟的(巢狀守衛)—— 原樣往上,不要被下面那條重新貼標籤。
         # (`GuardedIOError` 繼承 `TimeoutError`,所以順序是必要的,不是潔癖。)
         raise
     except (asyncio.TimeoutError, TimeoutError) as exc:
-        _log("io_deadline_exceeded", op=op, seconds=timeout)
+        # `cancel()` 只在還 PENDING(沒輪到執行緒)時回 True。
+        never_started = cfut.cancel()
+        if never_started:
+            _leave()
+        _log("io_deadline_exceeded", op=op, seconds=timeout,
+             never_started=never_started)
         raise IODeadlineExceeded(f"{op or 'file io'} exceeded {timeout}s") from exc
 
 
@@ -548,8 +581,8 @@ async def run_sqlite_io(fn, *args, timeout: float | None = None, op: str = "",
     """以 sqlite 為主的操作:**只加期限**,仍跑在預設的 64 格池上。
 
     刻意不丟進檔案 I/O 小池:這類操作的壞法是「鎖競爭 park 最多 30 秒」
-    —— 會回來,不會永久洩漏執行緒,所以不需要爆炸半徑封頂;硬塞進 16 格
-    小池反而會跟真正危險的檔案 I/O 互搶格子(12-06 剛把 104 處 sqlite
+    —— 會回來,不會永久洩漏執行緒,所以不需要爆炸半徑封頂;硬塞進檔案 I/O
+    的小池反而會跟真正危險的那些互搶格子(12-06 剛把 104 處 sqlite
     下放到池裡,池壓力已經變大)。期限在這裡的作用只有一個:別讓一個慢
     writer 把端點拖到無限久(2026-12-07 磁碟 100% 滿那次就是整組寫入全掛)。
     """

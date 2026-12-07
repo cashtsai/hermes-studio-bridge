@@ -10,6 +10,7 @@
 """
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import
 import asyncio
+import concurrent.futures
 import os
 import tempfile
 import threading
@@ -39,7 +40,7 @@ class _GuardTestCase(unittest.TestCase):
                 "DEADLINE_SECONDS", "BATCH_DEADLINE_SECONDS",
                 "BREAKER_FAILURES", "BREAKER_WINDOW", "BREAKER_COOLDOWN",
                 "BREAKER_COOLDOWN_MAX", "SLOW_SYSCALL_SECONDS",
-                "POOL_WORKERS", "SQLITE_DEADLINE_SECONDS",
+                "POOL_WORKERS", "QUEUE_SLACK", "SQLITE_DEADLINE_SECONDS",
             )
         }
         io_guard.DEADLINE_SECONDS = 0.3
@@ -317,6 +318,7 @@ class DeadlineTests(_GuardTestCase):
     def test_saturated_pool_rejects_without_blaming_the_path(self):
         """池滿**不是那條路徑的錯**:記在它頭上就是一次塞車誤殺一堆前綴。"""
         io_guard.POOL_WORKERS = 2
+        io_guard.QUEUE_SLACK = 0        # 這條驗的是上限本身,不要排隊額度
         release = threading.Event()
         self.addCleanup(release.set)
 
@@ -336,6 +338,45 @@ class DeadlineTests(_GuardTestCase):
         asyncio.run(scenario())
         self.assertFalse(io_guard.blocked("/mnt/healthy/x.png"),
                          "池滿被誤記成這條路徑的失敗了")
+
+    def test_queued_work_gives_its_slot_back_when_it_times_out(self):
+        """**還沒開始跑**的那些逾時了要把格子還回來。
+
+        不還的話,一次尖峰(排隊的全部逾時)就把 in-flight 帳永久墊高,
+        之後的正常流量全被誤拒 —— 一個「保護機制自己變成故障源」的經典形狀。
+        真的卡在 syscall 裡的那條**不還**,那一格是真的沒了(誠實,不是洩漏)。
+        """
+        io_guard.POOL_WORKERS = 1
+        io_guard.QUEUE_SLACK = 8
+        release = threading.Event()
+        self.addCleanup(release.set)
+        # 真的要讓它排隊:`POOL_WORKERS` 只管 `_enter` 的上限,已經建好的池
+        # 還是 32 條執行緒 —— 不換池的話第二個工作直接就跑掉了,驗不到排隊。
+        saved = io_guard._POOL
+        io_guard._POOL = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="bridge-fileio-onslot")
+        temp_pool = io_guard._POOL
+
+        def _restore():
+            release.set()
+            temp_pool.shutdown(wait=False)
+            io_guard._POOL = saved
+
+        self.addCleanup(_restore)
+
+        async def scenario():
+            held = asyncio.create_task(io_guard.run_file_io(
+                release.wait, 30, timeout=5, op="test.holder"))
+            await asyncio.sleep(0.05)
+            with self.assertRaises(io_guard.IODeadlineExceeded):
+                await io_guard.run_file_io(
+                    lambda: True, timeout=0.2, op="test.queued")
+            # 排隊那個已經逾時且從未開始 → 只剩 holder 佔著一格
+            self.assertEqual(io_guard.inflight(), 1, "排隊的格子沒還回來")
+            release.set()
+            await asyncio.gather(held, return_exceptions=True)
+
+        asyncio.run(scenario())
 
     def test_inflight_accounting_returns_to_zero(self):
         async def scenario():
