@@ -238,7 +238,49 @@ TOOL_CMD_MAX = 500
 # Entries expire after 600s; cleanup happens on each access so the dict can't leak.
 _APP_TURN_INFLIGHT: dict = {}
 _APP_TURN_INFLIGHT_TTL = 600.0
+#: 連「任務還活著」都不保它的硬上限。見 `_app_turn_inflight_sweep`:正常的
+#: 長回合遠低於此,碰到它基本上代表那個回合卡死了,這時寧可把 claim 放掉讓
+#: 使用者重送(= 改動前的行為,只是從 10 分鐘延到 40 分鐘),並留一筆響亮的
+#: log 讓「卡死的回合」看得見,而不是安靜地讓他永遠重送不了。
+_APP_TURN_INFLIGHT_HARD_TTL = 2400.0
 _APP_TURN_INFLIGHT_LOCK = asyncio.Lock()
+
+
+def _app_turn_inflight_sweep(now: float) -> int:
+    """回收過期的 in-flight claim,回傳回收幾筆。**只准在 LOCK 內呼叫。**
+
+    `ts` 是**認領時**的時戳,從不更新,所以原本的 TTL 掃描會把一個**還在
+    跑**的回合的 claim 清掉(> 600 秒的長回合:工具鏈長一點就會發生)。
+    claim 一掉,同 client_id 的重試就既附掛不到進行中的回合、也在 canonical
+    撈不到還沒落地的回覆 → **整個回合重跑一次**(工具再跑一次、行事曆再建
+    一次)。這正是重送冪等要擋的事。
+
+    所以:任務還活著的 claim **不准回收**,不管多久。TTL 的用途是清掉
+    「沒人收尾的殘渣」(認領後還沒掛上任務就炸、或任務早已結束),那兩種
+    照舊回收。長回合的 claim 會在它自己結束後的下一次掃描被收走。
+
+    2026-12-07:這是「messages 的 client_id 冪等」那條 TOCTOU 的真正缺口。
+    不是加 DB 唯一約束 —— 見 `_canon_reply_for_client` 處的長註解。
+    """
+    stale, wedged = [], []
+    for key, entry in _APP_TURN_INFLIGHT.items():
+        age = now - entry.get("ts", 0.0)
+        if age <= _APP_TURN_INFLIGHT_TTL:
+            continue
+        task = entry.get("task")
+        if task is not None and not task.done():
+            if age <= _APP_TURN_INFLIGHT_HARD_TTL:
+                continue      # 還在跑 → 這張 claim 還有用,留著
+            # 超過硬上限還活著 = 幾乎只可能是卡死的回合。不放掉的話使用者
+            # 永遠重送不了(「靜默卡住」比重跑更難查),所以放掉並留痕。
+            wedged.append(key)
+        stale.append(key)
+    for key in stale:
+        _APP_TURN_INFLIGHT.pop(key, None)
+    if stale:
+        _log_event("app_turn_inflight_swept", count=len(stale),
+                   wedged=len(wedged), remaining=len(_APP_TURN_INFLIGHT))
+    return len(stale)
 
 # CX input dedup:(thread_id, client_id) -> {ts, result, event}。
 # persona 早就有 _APP_TURN_INFLIGHT,CX 一直沒有 —— 以前是靠 app-server 的
@@ -282,6 +324,27 @@ BRIDGE_TOKEN = os.environ.get("BRIDGE_TOKEN", "CHANGE-ME")  # real value injecte
 # keeps working (desktop + any already-connected client), so this is additive.
 _POCKET_DIR = os.path.expanduser("~/.pocket")
 _DEVICE_TOKENS_PATH = os.path.join(_POCKET_DIR, "device-tokens.json")
+#: `_DEVICE_TOKENS` / `_PAIR_CODES` 的互斥鎖。**刻意留成 `threading.Lock`**
+#: (2026-12-07 評估後的結論,不是沒想過換 asyncio.Lock):
+#:
+#: 它有八個**同步**取用者 —— `_token_entry`、`_token_is_valid`、`_check_auth`、
+#: `_pair_mint_code`、`_pair_issue_device_token`、`_pair_qr_check_mint_rate`、
+#: `_ws_token_authorized`、`_line_helper_token_value`。換成 asyncio.Lock 等於
+#: 要把這八支全部改成 `async def`,其中 `_check_auth` 有 237 個呼叫點(幾乎
+#: 每一個端點),而且它同時也從工作執行緒被呼叫 —— 那不是還債,是把整個
+#: 認證面重寫一次。
+#:
+#: 它真正的病是「async 路徑持有同步鎖的期間做阻塞 I/O」:鎖內有
+#: `_save_device_tokens()`(落檔 + chmod)與 `_account_device_revoke()`
+#: (sqlite),跑在事件圈上就是整圈停住。治法是**把整個臨界區(含取鎖)
+#: 抽成同步 helper,由 `await asyncio.to_thread(helper, …)` 呼叫** ——
+#: 鎖只在工作執行緒裡被持有,事件圈空著,而且臨界區內一行 await 都沒有,
+#: 所以不會出現「持鎖讓出事件圈」那種死鎖。
+#:
+#: 規矩:**async 函式裡不准出現 `with _PAIR_LOCK:` 包住檔案/DB 操作。**
+#: 只讀記憶體 dict 的短臨界區(`pair_claim`、`pair_devices`、
+#: `_line_delivery_once`)留在原地 —— 那是微秒級的 GIL 內操作,丟進執行緒
+#: 池只會換來更貴的排隊成本。
 _PAIR_LOCK = threading.Lock()
 _PAIR_CODES: dict = {}          # code -> {expiry, apple_user_id} or legacy expiry
 _PAIR_CODE_TTL = 600.0          # a pairing code is valid for 10 minutes
@@ -2537,7 +2600,8 @@ def _canon_init():
             last_error TEXT,
             meta TEXT,
             task_code TEXT,
-            subtask_code TEXT)""")
+            subtask_code TEXT,
+            parent_delegation TEXT)""")
         delegation_cols = [r[1] for r in con.execute("PRAGMA table_info(delegations)").fetchall()]
         for name, ddl in {
             "provider_session_id": "ALTER TABLE delegations ADD COLUMN provider_session_id TEXT",
@@ -2547,9 +2611,39 @@ def _canon_init():
             "meta": "ALTER TABLE delegations ADD COLUMN meta TEXT",
             "task_code": "ALTER TABLE delegations ADD COLUMN task_code TEXT",
             "subtask_code": "ALTER TABLE delegations ADD COLUMN subtask_code TEXT",
+            # parent_delegation:原本只住在 meta JSON 裡。拉成真欄位是為了讓
+            # 「同父併發 running 子單 ≤ 3」這道閘門能寫進 INSERT 自己的
+            # WHERE 子句(見 `_delegation_insert` 的 max_running_siblings)——
+            # json_extract 要 JSON1 擴充,而且索引不到,不能當熱路徑的守門。
+            "parent_delegation": "ALTER TABLE delegations ADD COLUMN parent_delegation TEXT",
         }.items():
             if name not in delegation_cols:
                 con.execute(ddl)
+        if "parent_delegation" not in delegation_cols:
+            # 回填:現場資料的 parent_delegation 只在 meta JSON 裡。一列一列
+            # 解,**壞 JSON 不準讓整個 migration 炸** —— 這張表從 2026-07 就
+            # 在跑,meta 的形狀換過好幾次(有 NULL、有空字串、有 legacy dict)。
+            # 解不開的留 NULL:那就是「沒有父委派」,與閘門的語意一致。
+            backfilled, unparsable = 0, 0
+            for _did, _meta in con.execute(
+                    "SELECT id, meta FROM delegations").fetchall():
+                try:
+                    _parent = (json.loads(_meta or "{}") or {}).get("parent_delegation")
+                except Exception as _exc:  # noqa: BLE001
+                    # 留痕,不中斷:一列壞 meta 不該讓整台 bridge 起不來。
+                    _log_exc("delegation_parent_backfill", _exc, expected=True,
+                             delegation=str(_did))
+                    unparsable += 1
+                    continue
+                if not _parent or not isinstance(_parent, str):
+                    continue
+                con.execute("UPDATE delegations SET parent_delegation=? WHERE id=?",
+                            (_parent, _did))
+                backfilled += 1
+            _log_event("delegation_parent_column_backfilled", rows=backfilled,
+                       unparsable=unparsable)
+        con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_sibling "
+                    "ON delegations(parent_delegation, status)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_parent ON delegations(parent_persona, updated_at)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_provider ON delegations(provider, provider_session_id)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_delegation_task ON delegations(task_code, subtask_code)")
@@ -4093,7 +4187,37 @@ def _canon_add_retry(session: str, role: str, content: str, attachments=None,
 def _canon_reply_for_client(session: str, client_id: str):
     """If this logical send already produced a recorded assistant reply (e.g. the
     first attempt succeeded server-side but the client's network dropped), return
-    it so a retry replays it instead of re-running the turn."""
+    it so a retry replays it instead of re-running the turn.
+
+    ⚠️ `idx_msg_client(session, client_id)` 是**非唯一**索引,而且**刻意
+    不改成唯一**(2026-12-07 評估;2109bda 的 commit 當時推測「要修得在 DB
+    層加唯一約束」,查下來那個方向是錯的):
+
+    1. **這個鍵本來就不唯一。** 同一個 client_id 會有 user 與 assistant
+       各一列(`app_post_message` 先 `_canon_add_retry(..., "user", …)`,
+       收尾再落 assistant),`_delegation_notify` 也用 `dlg-notify-…`
+       當 client_id。`UNIQUE(session, client_id)` 每一輪正常對話都會違反
+       —— 現場 canonical 實測:1592 列帶 client_id,其中 **779 組**
+       (session, client_id) 有超過一列,單一鍵最多 4 列。
+    2. **最窄的版本也會造成資料遺失,而且建不起來。** 退一步做
+       `UNIQUE(session, client_id) WHERE role='assistant'` 的部分索引:
+       現場資料裡**已經有 3 組違反**它,`CREATE UNIQUE INDEX` 當場就炸,
+       要建得先刪掉現有的回覆列。就算刪了,`_canon_add` 是
+       `INSERT OR REPLACE` —— 撞到唯一索引時 REPLACE 會**刪掉舊那一列**
+       再插新的(新 mid)。舊 mid 還被同交易鏡進去的 `event_log`
+       (`_event_mirror_messages`)與 reactions/pin 引用著,等於把「兩列
+       回覆」換成「安靜刪掉第一列 + event_log 懸空引用」,正好打在
+       #163 剛修完的事件副本那條線上。
+    3. **它治不了真正的傷害。** 競態的傷害是「**回合跑了兩次**」(工具跑
+       兩次、行事曆建兩次),約束只能決定第二份回覆怎麼記,不能把已經跑掉
+       的回合收回來。
+
+    真正的防線在 `_APP_TURN_INFLIGHT` + `_APP_TURN_INFLIGHT_LOCK`
+    (asyncio.Lock,取值與寫入同一個臨界區、中間沒有 await,所以
+    「同一 client_id 兩個請求同時進來」是擋住的),而它原本的缺口是
+    **TTL 會把還在跑的回合的 claim 掃掉** —— 那條已經在
+    `_app_turn_inflight_sweep` 修掉。
+    """
     import sqlite3
     if not client_id:
         return None
@@ -4753,25 +4877,63 @@ async def _t3_legacy_projection_startup():
         _log_exc("t3code_legacy_projection", _exc, expected=True)
 
 
-def _delegation_insert(row: dict) -> None:
+#: 同一個父委派名下最多幾個併發 running 子單(防互派炸鏈)。
+DELEGATION_MAX_RUNNING_SIBLINGS = 3
+
+
+def _delegation_insert(row: dict, *, max_running_siblings: int = 0) -> bool:
+    """寫一列委派,回傳「真的寫進去了嗎」。
+
+    `max_running_siblings`(2026-12-07,還 15170d6 記下的 TOCTOU):把
+    「同父併發 running 子單 ≤ N」這道閘門做進 **INSERT 自己的 WHERE
+    子句**,誰的 rowcount=1 就是誰拿到額度。
+
+    為什麼非得做進 SQL:`app_delegation_create` 的記憶體前檢(數 sib_rows)
+    與這支 INSERT 之間隔著**整個 provider spawn** —— codex `thread/start`
+    + `start_turn`,或 `ccsess new` + `_cc_wait_ready` + 貼字,動輒數秒,
+    中間好幾個 await。兩張同父的派工單同時進來,會雙雙通過前檢、雙雙寫
+    進去,閘門等於不存在。程式碼層的檢查擋不住這種窗口,只有讓「數」與
+    「寫」落在同一個 SQL 語句裡才是原子的。
+
+    `max_running_siblings=0`(預設)= 不設閘門,行為與改動前完全相同;
+    `row` 沒有父委派時也一樣不設閘門(頂層派工不受子額限制)。
+    """
     import sqlite3
+    parent_delegation = str(row.get("parent_delegation")
+                            or (row.get("meta") or {}).get("parent_delegation")
+                            or "")
+    cols = ("id, work_order, parent_persona, parent_session, created_via, provider,"
+            " title, objective, cwd, status, provider_session_id, codex_thread_id,"
+            " cc_session_name, created_at, updated_at, last_error, meta,"
+            " task_code, subtask_code, parent_delegation")
+    args = [row.get("id"), row.get("work_order"), row.get("parent_persona"),
+            row.get("parent_session"), row.get("created_via"), row.get("provider"),
+            row.get("title"), row.get("objective"), row.get("cwd"), row.get("status"),
+            row.get("provider_session_id"), row.get("codex_thread_id"),
+            row.get("cc_session_name"), row.get("created_at"), row.get("updated_at"),
+            row.get("last_error"), json.dumps(row.get("meta") or {}, ensure_ascii=False),
+            row.get("task_code"), row.get("subtask_code"), parent_delegation or None]
     con = sqlite3.connect(CANON_DB, timeout=30)
     try:
-        con.execute("""INSERT INTO delegations
-            (id, work_order, parent_persona, parent_session, created_via, provider,
-             title, objective, cwd, status, provider_session_id, codex_thread_id,
-             cc_session_name, created_at, updated_at, last_error, meta,
-             task_code, subtask_code)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (row.get("id"), row.get("work_order"), row.get("parent_persona"),
-             row.get("parent_session"), row.get("created_via"), row.get("provider"),
-             row.get("title"), row.get("objective"), row.get("cwd"), row.get("status"),
-             row.get("provider_session_id"), row.get("codex_thread_id"),
-             row.get("cc_session_name"), row.get("created_at"), row.get("updated_at"),
-             row.get("last_error"), json.dumps(row.get("meta") or {}, ensure_ascii=False),
-             row.get("task_code"), row.get("subtask_code")))
+        if max_running_siblings > 0 and parent_delegation:
+            # INSERT … SELECT … WHERE (SELECT COUNT(…)) < ?:計數與寫入同一
+            # 語句、同一個隱式交易,所以沒有「數完到寫入」的窗口。
+            cur = con.execute(
+                f"INSERT INTO delegations ({cols})\n"
+                "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?\n"
+                "WHERE (SELECT COUNT(*) FROM delegations\n"
+                "       WHERE parent_delegation = ? AND status = 'running') < ?",
+                (*args, parent_delegation, max_running_siblings))
+            inserted = cur.rowcount > 0
+        else:
+            con.execute(
+                f"INSERT INTO delegations ({cols})\n"
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                args)
+            inserted = True
         con.commit()
         con.close()
+        return inserted
     finally:
         con.close()
 
@@ -11890,7 +12052,8 @@ async def pair_claim(request: Request, response: Response = None):
             extra.update(scope=CONSOLE_REMOTE_SCOPE, expires=issued + CONSOLE_REMOTE_TOKEN_TTL)
             if meta.get("relay_host"):
                 extra["relay_host"] = meta["relay_host"]
-    token, device = _pair_issue_device_token(name, platform, claim_user_id, extra=extra)
+    token, device = await asyncio.to_thread(
+        _pair_issue_device_token, name, platform, claim_user_id, extra)
     if response is not None and console == CONSOLE_REMOTE_SCOPE and meta.get("relay_host"):
         response.set_cookie("pocket_console_resume", token, max_age=max(0, int(extra["expires"]-time.time())),
                             path="/console/session", secure=True, httponly=True, samesite="strict")
@@ -11967,6 +12130,40 @@ def _line_seed_pocket_home(home: str) -> None:
             os.chmod(dst, mode)
 
 
+def _line_tokens_drop_stale(has_target: bool) -> int:
+    """丟掉舊的 LINE 裝置 token,回傳丟了幾筆。**整段跑在工作執行緒**
+    (見 `_PAIR_LOCK` 的檔頭註解:鎖內有 `_save_device_tokens` 的落檔)。
+
+    `has_target` 為真(綁定某 session)時只清掉還 pending 的那些,正式啟用
+    過的留著;為假時整批清 —— 與原本 `not target or d.get("pending")`
+    的判斷完全相同。"""
+    with _PAIR_LOCK:
+        stale = [t for t, d in _DEVICE_TOKENS.items()
+                 if d.get("platform") == "line" and
+                 (not has_target or d.get("pending"))]
+        for t in stale:
+            _DEVICE_TOKENS.pop(t, None)
+        if stale:
+            _save_device_tokens(_DEVICE_TOKENS)
+    return len(stale)
+
+
+def _line_token_activate_locked(token: str) -> None:
+    """pending 的 LINE token 轉正式,並擠掉其他已啟用的。**工作執行緒**。
+
+    `_DEVICE_TOKENS[token]` 刻意保留裸索引:呼叫端(`line_binding_info`)
+    已經驗過這把 token 在表裡,真的不在就該炸出 KeyError 而不是安靜放過。
+    透過 to_thread 的例外原樣穿回呼叫端。"""
+    with _PAIR_LOCK:
+        entry = _DEVICE_TOKENS[token]
+        for old in [t for t, d in _DEVICE_TOKENS.items()
+                    if d.get("platform") == "line" and t != token and not d.get("pending")]:
+            _DEVICE_TOKENS.pop(old, None)
+        entry["pending"] = False
+        entry.pop("expires", None)
+        _save_device_tokens(_DEVICE_TOKENS)
+
+
 @app.post("/app/v1/line/token")
 async def line_helper_token(request: Request):
     """Mint a separately revocable LINE credential for Pocket ID.
@@ -11997,21 +12194,15 @@ async def line_helper_token(request: Request):
                        provisioned=False, via="line_bind_default")
     if target:
         await _line_target(target, request)
-    with _PAIR_LOCK:
-        stale = [t for t, d in _DEVICE_TOKENS.items()
-                 if d.get("platform") == "line" and
-                 (not target or d.get("pending"))]
-        for t in stale:
-            _DEVICE_TOKENS.pop(t, None)
-        if stale:
-            _save_device_tokens(_DEVICE_TOKENS)
-    token, _device = _pair_issue_device_token("LINE 小幫手", "line", extra={
-        "scope": "line-session", "session_id": target,
-        "pending": True, "expires": time.time() + 600,
-    } if target else None)
+    stale = await asyncio.to_thread(_line_tokens_drop_stale, bool(target))
+    token, _device = await asyncio.to_thread(
+        _pair_issue_device_token, "LINE 小幫手", "line", None, {
+            "scope": "line-session", "session_id": target,
+            "pending": True, "expires": time.time() + 600,
+        } if target else None)
     # Preserve the host identity from enrollment; Pocket ID checks ownership.
     host_id = str((_pocket_id_state() or {}).get("host_id") or "")
-    _log_event("line_helper_token_minted", replaced=len(stale),
+    _log_event("line_helper_token_minted", replaced=stale,
                token_hash=_short_hash(token),
                host_id_hash=_short_hash(host_id))
     return {"token": token, "host_id": host_id}
@@ -12110,14 +12301,7 @@ async def line_binding_info(request: Request):
 async def line_binding_activate(request: Request):
     await line_binding_info(request)
     token = _request_token(request)
-    with _PAIR_LOCK:
-        entry = _DEVICE_TOKENS[token]
-        for old in [t for t, d in _DEVICE_TOKENS.items()
-                    if d.get("platform") == "line" and t != token and not d.get("pending")]:
-            _DEVICE_TOKENS.pop(old, None)
-        entry["pending"] = False
-        entry.pop("expires", None)
-        _save_device_tokens(_DEVICE_TOKENS)
+    await asyncio.to_thread(_line_token_activate_locked, token)
     return {"ok": True}
 
 
@@ -12258,6 +12442,35 @@ async def pair_devices(request: Request):
     return {"devices": out}
 
 
+def _pair_revoke_locked(dev_id: str) -> int:
+    """撤銷同一短 id 的所有裝置 token,回傳撤掉幾筆。**整段跑在工作執行緒**。
+
+    見 `_PAIR_LOCK` 的檔頭註解:這一段同時要拿同步鎖、寫檔、下一筆
+    `_account_device_revoke` 的 UPDATE,所以整段抽成同步函式由
+    `asyncio.to_thread` 呼叫 —— 鎖與 await 從此不會同時出現。"""
+    removed = 0
+    with _PAIR_LOCK:
+        for t in [t for t in _DEVICE_TOKENS if _short_hash(t) == dev_id]:
+            dev = _DEVICE_TOKENS.pop(t, None)
+            if dev and dev.get("apple_user_id") and dev.get("device_id"):
+                _account_device_revoke(dev.get("apple_user_id"), dev.get("device_id"))
+            removed += 1
+        if removed:
+            _save_device_tokens(_DEVICE_TOKENS)
+    return removed
+
+
+def _device_token_forget_locked(token: str) -> bool:
+    """把一顆裝置 token 從表裡拔掉並落檔,回傳「本來在不在」。**工作執行緒**
+    (見 `_PAIR_LOCK` 的檔頭註解)。"""
+    with _PAIR_LOCK:
+        if token not in _DEVICE_TOKENS:
+            return False
+        _DEVICE_TOKENS.pop(token, None)
+        _save_device_tokens(_DEVICE_TOKENS)
+    return True
+
+
 @app.post("/pair/revoke")
 async def pair_revoke(request: Request):
     """Revoke a paired device by its short id (from /pair/devices). Desktop only."""
@@ -12268,25 +12481,7 @@ async def pair_revoke(request: Request):
         _log_exc("pair_revoke", _exc, expected=True)
         body = {}
     dev_id = (body.get("id") or "").strip()
-    removed = 0
-    # ⚠️ 這一處**刻意不下放 to_thread**(技術債 4-1 的例外,2026-12-06)。
-    # `_PAIR_LOCK` 是 `threading.Lock`,不是 `asyncio.Lock`:在持有它的
-    # 期間 `await` 等於把一顆同步鎖留在事件圈手上讓出控制權 —— 另一個
-    # coroutine(例如同時進來的 /pair/issue)一旦跑到 `with _PAIR_LOCK`
-    # 就會「同步地」阻塞整個事件圈,等的又是只有自己讓回去才放的鎖,
-    # 直接死鎖,比它要修的 30 秒卡頓嚴重得多。
-    # 這裡被包在鎖內的只有單列 UPDATE(`_account_device_revoke`),而且
-    # 迴圈長度是「同一短 id 的 token 數」= 實際上 1 筆,風險可接受。
-    # 真要還這條債得先把 `_PAIR_LOCK` 換成 asyncio 鎖(它同時被同步與
-    # async 兩邊用),那是獨立一條債,不在機械遷移的範圍。
-    with _PAIR_LOCK:
-        for t in [t for t in _DEVICE_TOKENS if _short_hash(t) == dev_id]:
-            dev = _DEVICE_TOKENS.pop(t, None)
-            if dev and dev.get("apple_user_id") and dev.get("device_id"):
-                _account_device_revoke(dev.get("apple_user_id"), dev.get("device_id"))
-            removed += 1
-        if removed:
-            _save_device_tokens(_DEVICE_TOKENS)
+    removed = await asyncio.to_thread(_pair_revoke_locked, dev_id)
     return {"revoked": removed}
 
 
@@ -13619,16 +13814,12 @@ async def console_auth(request: Request):
     return resp
 
 
-@app.post("/console/logout")
-async def console_logout(request: Request):
-    if _console_login_cross_site(request):
-        raise HTTPException(status_code=403, detail="cross-site logout")
-    auth = request.headers.get("authorization", "")
-    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    if not token:
-        raise HTTPException(status_code=401, detail="browser authorization required")
-    if hmac.compare_digest(token, BRIDGE_TOKEN):
-        raise HTTPException(status_code=403, detail="not a console session")
+def _console_logout_revoke_locked(token: str) -> dict | None:
+    """撤掉一顆 console 的裝置 token,回傳原本那筆(沒有就 None)。
+    **整段跑在工作執行緒**(見 `_PAIR_LOCK` 的檔頭註解:鎖內要落檔)。
+
+    403 一樣在鎖裡丟:`HTTPException` 原樣穿過 `to_thread` 回到 handler
+    (#167 已驗證過這個性質),所以語意與原本的同步版本完全相同。"""
     with _PAIR_LOCK:
         entry = _DEVICE_TOKENS.get(token)
         if entry is not None:
@@ -13640,6 +13831,20 @@ async def console_logout(request: Request):
             del remaining[token]
             _save_device_tokens(remaining)
             del _DEVICE_TOKENS[token]
+    return entry
+
+
+@app.post("/console/logout")
+async def console_logout(request: Request):
+    if _console_login_cross_site(request):
+        raise HTTPException(status_code=403, detail="cross-site logout")
+    auth = request.headers.get("authorization", "")
+    token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not token:
+        raise HTTPException(status_code=401, detail="browser authorization required")
+    if hmac.compare_digest(token, BRIDGE_TOKEN):
+        raise HTTPException(status_code=403, detail="not a console session")
+    entry = await asyncio.to_thread(_console_logout_revoke_locked, token)
     _CONSOLE_GRANTS.pop(_console_grant_key(token), None)
     # A repeated request after a lost acknowledgement still expires the cookies.
     response = JSONResponse({"revoked": entry is not None}, headers=_CONSOLE_SECURITY_HEADERS,
@@ -15594,9 +15799,9 @@ async def pair_claim_voucher(request: Request):
         raise http_err(403, "VOUCHER_INVALID", "缺少 voucher")
     payload = _pocket_id_verify_voucher(voucher)
     account_id = str(payload.get("account_id") or "")
-    token, device = _pair_issue_device_token(
-        name, platform, None,
-        extra={"pocket_account_id": account_id})
+    token, device = await asyncio.to_thread(
+        _pair_issue_device_token, name, platform, None,
+        {"pocket_account_id": account_id})
     _log_event("pair_claim_voucher",
                device=name, platform=platform,
                account_hash=_short_hash(account_id),
@@ -25572,9 +25777,7 @@ async def _v2_persona_input(session: str, session_id: str, body: dict,
             return {"ok": True, "session_id": session_id, "replayed": True}
         async with _APP_TURN_INFLIGHT_LOCK:
             _now = time.monotonic()
-            for k in [k for k, e in _APP_TURN_INFLIGHT.items()
-                      if _now - e["ts"] > _APP_TURN_INFLIGHT_TTL]:
-                _APP_TURN_INFLIGHT.pop(k, None)
+            _app_turn_inflight_sweep(_now)
             if _APP_TURN_INFLIGHT.get((session, client_id)) is not None:
                 return {"ok": True, "session_id": session_id, "in_flight": True}
             inflight_entry = {"ts": _now, "wall": time.time(), "task": None, "state": None}
@@ -35992,10 +36195,7 @@ async def app_revoke_account_device(device_id: str, request: Request):
         _account_device_revoke, user["apple_user_id"], device_id)
     token = device.get("device_token")
     if revoked and token:
-        with _PAIR_LOCK:
-            if token in _DEVICE_TOKENS:
-                _DEVICE_TOKENS.pop(token, None)
-                _save_device_tokens(_DEVICE_TOKENS)
+        await asyncio.to_thread(_device_token_forget_locked, token)
     _log_event("account_device_revoked",
                apple_user_hash=_short_hash(user.get("apple_user_id")),
                device_id=device_id,
@@ -36165,6 +36365,7 @@ async def app_delegation_create(request: Request):
     parent_delegation_ref = str(body.get("parent_delegation") or "").strip()
     parent_dlg_id = ""
     depth = 0
+    running_children = 0
     if parent_delegation_ref:
         prow = await asyncio.to_thread(_delegation_get, parent_delegation_ref)
         if not prow:
@@ -36175,14 +36376,19 @@ async def app_delegation_create(request: Request):
         if depth > 2:
             raise HTTPException(status_code=400,
                                 detail="delegation chain too deep (max depth 2)")
+        # 前檢:在 spawn **之前**就拒,這樣超額的請求不會白開一條 provider
+        # session。它不是原子的(與下面的 INSERT 之間隔著整個 spawn),真正
+        # 的閘門在 `_delegation_insert(max_running_siblings=…)` 的 SQL 裡。
         sib_rows = await asyncio.to_thread(_delegation_rows, limit=200)
         running_children = sum(
             1 for r in sib_rows
             if _delegation_meta(dict(r)).get("parent_delegation") == parent_dlg_id
             and dict(r).get("status") == "running")
-        if running_children >= 3:
-            raise HTTPException(status_code=429,
-                                detail="parent already has 3 running children")
+        if running_children >= DELEGATION_MAX_RUNNING_SIBLINGS:
+            raise HTTPException(
+                status_code=429,
+                detail=f"parent already has {DELEGATION_MAX_RUNNING_SIBLINGS}"
+                       " running children")
     did = "dlg-" + uuid.uuid4().hex[:16]
     now = time.time()
     # 戶政(藍圖 §3.1):registry 配額前檢(depth/子額/全域 task 上限)。
@@ -36288,9 +36494,31 @@ async def app_delegation_create(request: Request):
         "subtask_code": subtask_code,
     }
     try:
-        await asyncio.to_thread(_delegation_insert, row)
+        inserted = await asyncio.to_thread(
+            _delegation_insert, row,
+            max_running_siblings=DELEGATION_MAX_RUNNING_SIBLINGS)
     except Exception as e:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"delegation registry write failed: {e}")
+    if not inserted:
+        # SQL 閘門擋下來了 = 在我們 spawn 的這幾秒內,另一張同父派工單把最後
+        # 一個額度拿走了(前檢通過但實際已滿)。**provider session 已經開出去
+        # 了**,所以這裡絕不能只回個 429 就算了 —— 把座標整組 log 出來,才
+        # 不會變成一條沒人知道存在的孤兒 session(靜默失敗是這個系統最大的
+        # 病原)。殘留的清理走既有的 registry reap / 🧹收工,不在這裡動手:
+        # 這條路徑上硬拆 provider session 會長出一組新的失敗模式。
+        _log_event("delegation_create_sibling_cap_raced",
+                   work_order=work_order,
+                   parent_delegation=parent_dlg_id,
+                   provider=provider,
+                   cap=DELEGATION_MAX_RUNNING_SIBLINGS,
+                   precheck_running=running_children,
+                   orphan_provider_session=provider_session_id or None,
+                   orphan_codex_thread=codex_thread_id or None,
+                   orphan_cc_session=cc_session_name or None)
+        raise HTTPException(
+            status_code=429,
+            detail=f"parent already has {DELEGATION_MAX_RUNNING_SIBLINGS}"
+                   " running children (lost the race while starting this one)")
     _registry_register(
         f"delegation:{did}", provider=provider, name=title,
         purpose=(body.get("purpose") or "").strip() or objective[:200],
@@ -38351,9 +38579,7 @@ async def app_post_message(request: Request):
     if not dry_run and inflight_key:
         async with _APP_TURN_INFLIGHT_LOCK:
             _now = time.monotonic()
-            for k in [k for k, e in _APP_TURN_INFLIGHT.items()
-                      if _now - e["ts"] > _APP_TURN_INFLIGHT_TTL]:
-                _APP_TURN_INFLIGHT.pop(k, None)   # TTL cleanup on each access
+            _app_turn_inflight_sweep(_now)        # TTL cleanup on each access
             attached = _APP_TURN_INFLIGHT.get(inflight_key)
             if attached is None:
                 inflight_entry = {"ts": _now, "wall": time.time(), "task": None, "state": None}
@@ -38914,6 +39140,26 @@ def _approvals_expire(con):
     # 違反該檔「單事件圈,不需要鎖」的前提。同圈呼叫也安全:排到下一輪跑。
     # 用的是 `_report_notice_create` 早就在用的同一個家法(_MAIN_LOOP +
     # call_soon_threadsafe),不是為這裡新發明的機制。
+    #
+    # 2026-12-07 複查(結論:**這條已經收乾了,不用再查一次**)。審查當時點名
+    # 「`_probe` → `upsert_card` 的同種路徑沒做」,實測不成立:本檔從來沒有
+    # 叫 `_probe` 的函式落在這條鏈上(f8c9ba7 當時的樹也沒有),上面那句
+    # commit 說明把第五個呼叫端的名字寫錯了而已。八個呼叫端的實況是 ——
+    # 七處走 to_thread(`_hermes_pending_by_session` ×3、
+    # `_openclaw_pending_by_session`、`_grok_pending_by_session`、
+    # `_opencode_pending_by_session`、`_approval_list_db`、
+    # `_approval_fetch_db`、`_dashboard_approvals`),一處仍在事件圈上
+    # (`_gemini_pending_by_session`,經 `_gemini_v2_rows` → `_gm_row_align`
+    # → `_gm_pending_approval_for`)。兩種都安全:池執行緒走
+    # call_soon_threadsafe,事件圈上則排到下一輪。
+    # AST 全掃也確認:全檔 25 處直接動卡片庫(`upsert_card`/`_push`/
+    # `set_status`)的位置,每一處都有事件圈祖先;沒有任何 to_thread 目標
+    # 碰得到 `SessionCardStore`。
+    #
+    # ⚠️ 但那條 gemini 鏈本身是**另一條債**:`_gemini_v2_rows`(async)隔著
+    # 兩層同步 helper 碰 sqlite,而這支還在裡面做 UPDATE+commit —— 就是
+    # 技術債 4-1 的病,只是躲過了棘輪(`_blocking_sqlite` 刻意只看一層,
+    # 理由見 tests/test_async_blocking_open.py)。本輪範圍外,記在這裡。
     loop = _MAIN_LOOP
     for aid, title, sid in stale:
         rec = {"id": aid, "title": title}
