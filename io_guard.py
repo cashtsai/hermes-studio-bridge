@@ -163,9 +163,13 @@ def _untrippable() -> frozenset[str]:
     流量最密集**的地方;讓它們可跳閘,一次誤判就是整個附件功能停擺。
     """
     out = {"", "/"}
+    # `/Volumes` 必須在列:它是 macOS 所有外接/網路磁碟的**共同父層**。
+    # 單一死掛載必然以 ≥2 條不同路徑失敗 —— 不豁免的話 `/Volumes` 整個
+    # 跳閘,健康的外接磁碟全被連坐。豁免後,跳閘單位自然落在
+    # `/Volumes/<某顆磁碟>`,壞的封自己,好的照常走。
     for raw in ("~", "/Users", "/home", "/var", "/private", "/etc", "/opt",
                 "/usr", "/tmp", "/private/tmp", "/var/folders",
-                "/private/var/folders"):
+                "/private/var/folders", "/Volumes"):
         try:
             out.add(os.path.realpath(os.path.expanduser(raw)))
         except OSError:
@@ -310,11 +314,25 @@ class PrefixBreaker:
                     entry.rejected += 1
                     return key
                 # 冷卻期滿 → half-open
-                probe_stale = (
-                    not entry.probe_at
-                    or now - entry.probe_at > 2 * DEADLINE_SECONDS
-                )
-                if not probe_stale:
+                if entry.probe_at and now - entry.probe_at > 2 * DEADLINE_SECONDS:
+                    # 上一顆探針逾期未回報 = 它多半卡死在 syscall 裡
+                    # (`timed()` 只在 syscall 回來時記帳,永不回來就沒人
+                    # 替它 `record_failure`)。不補帳的話,條目會永久
+                    # half-open、每 2×DEADLINE 放一顆新探針、每顆都在死
+                    # 掛載上永久吃掉一條執行緒 —— 指數退避對卡死型探針
+                    # 完全失效,20 分鐘左右就把整個 fileio 池吃光。這裡
+                    # 替失蹤的探針補上那筆失敗:重新跳閘 + 冷卻加倍,
+                    # 把執行緒折損率從「每 40s 一條」壓成對數成長;掛載
+                    # 修好後,下一輪冷卻期滿仍會放出新探針 → 照樣復原。
+                    entry.probe_at = 0.0
+                    entry.opened_at = now
+                    entry.cooldown = min(entry.cooldown * 2,
+                                         BREAKER_COOLDOWN_MAX)
+                    entry.rejected += 1
+                    _log("io_breaker_probe_lost", prefix_hash=_key_hash(key),
+                         cooldown=round(entry.cooldown, 1))
+                    return key
+                if entry.probe_at:
                     entry.rejected += 1
                     return key          # 已經有人在探了,別一起衝
                 if not take_probe:
@@ -456,7 +474,7 @@ def record_success(path: str) -> None:
     BREAKER.record_success(path)
 
 
-def timed(path: str, fn, *args, **kwargs):
+def timed(path: str, fn, *args, hang_watchdog: bool = False, **kwargs):
     """同步跑 `fn`,順手把「快/慢/炸」餵給斷路器。**在 worker thread 裡用。**
 
     為什麼需要它:永遠卡住的 syscall 不會回來報告,那是 `run_path_io` 的
@@ -464,14 +482,39 @@ def timed(path: str, fn, *args, **kwargs):
     硬碟)只有在這裡量得到 —— 而那正是跳閘該提前發生的時候,不要等到它
     完全卡死才反應。
 
+    `hang_watchdog=True`:**連「永遠不回來」也要餵斷路器。** 批次路徑
+    (`run_file_io`:卡片全掃、payload 擷取)的期限掛在整批上、無路徑可
+    歸因 —— 只被 capture/vet 流量碰到的死掛載前綴若只靠「syscall 回來才
+    記帳」就**永遠不會跳閘**,每次 capture 都再洩一條專用池執行緒
+    (2026-12-08 對抗驗證)。開了這個旗標,`DEADLINE_SECONDS` 內沒回來就
+    由計時器代它 `record_failure(reason="hang")`;之後 fn 真的回來了照常
+    記帳(成功會關閘 —— 真相收斂,不怕先錯殺)。計時器一顆一條短命執行
+    緒,**只給低頻的持久化路徑用**(media_artifacts 的 capture/vet),
+    不准掛在每列渲染掃描上。
+
     `blocked()` 的檢查**不在**這裡做:呼叫端對「被擋」要回什麼各有語意
     (`None` / `False` / 丟例外),代它決定只會製造假資料。
     """
     started = time.monotonic()
+    watchdog = None
+    if hang_watchdog:
+        def _on_hang():
+            BREAKER.record_failure(path, reason="hang")
+            keys = prefix_keys(path)
+            _log("io_hang_recorded", seconds=DEADLINE_SECONDS,
+                 prefix_hash=_key_hash(keys[0]) if keys else "")
+        watchdog = threading.Timer(DEADLINE_SECONDS, _on_hang)
+        watchdog.daemon = True
+        watchdog.start()
     # 例外一律讓它往上,**而且刻意不記帳**:真正的 OSError(ENOENT /
     # EACCES)不是「卡住」,一個不存在的檔不准把整個目錄封掉。
-    # (所以下面的記帳只在正常回來的那條路上 —— 這不是漏寫 try。)
-    out = fn(*args, **kwargs)
+    # (所以下面的記帳只在正常回來的那條路上 —— 這不是漏寫 try;
+    # watchdog 的取消放 finally,炸出去也不能留著計時器亂記帳。)
+    try:
+        out = fn(*args, **kwargs)
+    finally:
+        if watchdog is not None:
+            watchdog.cancel()
     elapsed = time.monotonic() - started
     if elapsed >= SLOW_SYSCALL_SECONDS:
         BREAKER.record_failure(path, reason="slow_syscall")
@@ -584,6 +627,17 @@ async def _run(fn, args, kwargs, timeout: float, op: str):
         _log("io_deadline_exceeded", op=op, seconds=timeout,
              never_started=never_started)
         raise IODeadlineExceeded(f"{op or 'file io'} exceeded {timeout}s") from exc
+    except asyncio.CancelledError:
+        # 呼叫端的 task 被取消(SSE 斷線、watchdog 收回合、收攤取消背景
+        # task)。`wrap_future` 的 done-callback 會把還在排隊的 cfut 連帶
+        # cancel —— `_wrapped` 從此不會執行,它 finally 裡的 `_leave()` 也
+        # 不會跑。這條路上的格子要在這裡還,否則死掛載事故期間每一次取消
+        # 都永久墊高 `_INFLIGHT`,帳滿後連掛載修好都只剩重啟能救。
+        # `cancel()` 對 PENDING 與已 CANCELLED 都回 True;RUNNING/已完成回
+        # False —— 那些由 `_wrapped` 自己的 finally 歸還,不會重複。
+        if cfut.cancel() or cfut.cancelled():
+            _leave()
+        raise
 
 
 async def run_file_io(fn, *args, timeout: float | None = None, op: str = "",

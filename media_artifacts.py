@@ -231,7 +231,7 @@ def vet_attachable_path(ref: str, roots: Iterable[str], allow_any_kind: bool = F
     if io_guard.blocked(path, claim=True):
         return False
     try:
-        if not io_guard.timed(path, os.path.isfile, path):
+        if not io_guard.timed(path, os.path.isfile, path, hang_watchdog=True):
             return False        # 還沒產生 → 保留重試機會
     except OSError:
         return None
@@ -357,7 +357,7 @@ def _file_changed(local_path, previous: dict) -> bool:
     if local_path is None:
         return False
     try:
-        st = io_guard.timed(local_path, os.stat, local_path)
+        st = io_guard.timed(local_path, os.stat, local_path, hang_watchdog=True)
     except OSError:
         return True
     if previous.get("byte_size") not in (None, st.st_size):
@@ -467,7 +467,7 @@ class MediaArtifactStore:
             # 的 syscall 本體(20 條、後來 64 條執行緒全停在這)。單獨量它:
             # 慢到不健康(還回得來)就先餵給斷路器,不要等到完全卡死。
             # 真的卡死的那種,由 `io_guard.run_path_io` 的期限在外面認列。
-            source = io_guard.timed(path, open, path, "rb")
+            source = io_guard.timed(path, open, path, "rb", hang_watchdog=True)
             with source, open(temporary, "xb") as target:
                 while True:
                     chunk = source.read(1024 * 1024)
@@ -573,7 +573,7 @@ class MediaArtifactStore:
         if previous and (
             (not any((filename, mime, kind)) and not _file_changed(local_path, previous))
             or local_path is None
-            or not io_guard.timed(local_path, os.path.isfile, local_path)
+            or not io_guard.timed(local_path, os.path.isfile, local_path, hang_watchdog=True)
         ):
             return self._preserve_available(
                 previous, filename=filename, mime=mime, kind=kind
@@ -599,11 +599,11 @@ class MediaArtifactStore:
             # (暫時、會自己復原),`unsafe_path` 是「這個路徑永遠不准碰」。
             # 兩個都塞成 unsafe_path 的話,事故現場看起來像一堆權限問題。
             reason = "io_unavailable" if io_blocked else "unsafe_path"
-        elif not io_guard.timed(local_path, os.path.isfile, local_path):
+        elif not io_guard.timed(local_path, os.path.isfile, local_path, hang_watchdog=True):
             reason = "not_found"
         else:
             try:
-                size = io_guard.timed(local_path, os.path.getsize, local_path)
+                size = io_guard.timed(local_path, os.path.getsize, local_path, hang_watchdog=True)
                 if size > self.max_bytes:
                     reason = "too_large"
                 else:

@@ -248,15 +248,47 @@ class BreakerTests(_GuardTestCase):
         self.assertTrue(all(e["half_open"] is True for e in opened), opened)
 
     def test_stale_probe_does_not_block_recovery_for_ever(self):
-        """探針自己卡住(永遠不回來)不准把復原之路堵死。"""
+        """探針自己卡住(永遠不回來)不准把復原之路堵死。
+
+        2026-12-08 語意收緊(對抗驗證):額度過期的下一個呼叫**先替失蹤的
+        探針補一筆失敗**(重新跳閘 + 冷卻加倍),那一下不放行 —— 否則每
+        2×deadline 就放一顆新探針、每顆都在死掛載上永久吃掉一條執行緒,
+        指數退避對卡死型探針形同虛設。復原之路仍在:加倍後的冷卻期滿,
+        新探針照樣放行。
+        """
         path = "/mnt/dead/one.mov"
         for _ in range(io_guard.BREAKER_FAILURES):
             io_guard.record_failure(path)
         time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
         self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
-        # 探針發出就沒回來 → 超過 2×deadline 後額度作廢,下一個可以再探
+        # 探針發出就沒回來 → 超過 2×deadline 後額度作廢
         time.sleep(2 * io_guard.DEADLINE_SECONDS + 0.05)
+        # 補帳的那一下不放行(冷卻加倍重新起算)……
+        self.assertIsNotNone(
+            io_guard.BREAKER.blocked_key(path, take_probe=True),
+            "失蹤探針沒補帳就又放了一顆 —— 執行緒折損率回到每 2×deadline 一條")
+        # ……但加倍後的冷卻期滿,復原照常發生
+        time.sleep(io_guard.BREAKER_COOLDOWN * 2 + 0.1)
         self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
+
+    def test_lost_probe_backoff_doubles_but_does_not_seal_recovery(self):
+        """失蹤探針的補帳走的就是「探針失敗」同一套退避:初始冷卻過了還擋
+        (= 真的加倍了),加倍後的冷卻期滿放新探針(= 沒有封死)。"""
+        path = "/mnt/dead/one.mov"
+        for _ in range(io_guard.BREAKER_FAILURES):
+            io_guard.record_failure(path)
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+        self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True))
+        time.sleep(2 * io_guard.DEADLINE_SECONDS + 0.05)
+        self.assertIsNotNone(          # 補帳,冷卻 0.25 → 0.5
+            io_guard.BREAKER.blocked_key(path, take_probe=True))
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.05)
+        self.assertIsNotNone(
+            io_guard.BREAKER.blocked_key(path, take_probe=True),
+            "初始冷卻就放行 —— 失蹤探針的補帳沒有加倍冷卻")
+        time.sleep(io_guard.BREAKER_COOLDOWN + 0.1)
+        self.assertIsNone(io_guard.BREAKER.blocked_key(path, take_probe=True),
+                          "加倍後的冷卻期滿還不放 —— 復原之路被堵死了")
 
     def test_success_elsewhere_clears_the_directory_but_not_the_bad_file(self):
         """同目錄下讀得出東西 = **那個目錄**不是死掛載 → 清掉目錄的失敗記錄。
@@ -817,6 +849,52 @@ class BreakerFallsBackRatherThanRefusingTests(_GuardTestCase):
         self.assertIn("tg_attachment_io_blocked",
                       [c.args[0] for c in logged.call_args_list if c.args])
 
+    def test_tg_render_path_never_claims_the_probe(self):
+        """blocker 釘死:事件圈渲染路徑不准認領探針。
+
+        冷卻期滿時 `claim=True` 會把**這條事件圈呼叫自己**放行當探針,
+        下一行就是無期限的 `isfile` 直踩死掛載 —— 整條事件圈(所有端點 +
+        SSE + /health)凍住,而且每個冷卻期重演一次。探針額度要留給有
+        期限的 worker 呼叫端(GET /file、capture/vet)。
+        """
+        io_guard.BREAKER_COOLDOWN = 0.0     # 跳閘即 half-open,逼出認領時機
+        self._reset_archived_cache()
+        real = self._archived("probe.pdf", b"%PDF-1.4 probe")
+        self._trip(real)
+
+        isfile_calls: list = []
+        orig_isfile = os.path.isfile
+
+        def _spy(p):
+            isfile_calls.append(p)
+            return orig_isfile(p)
+
+        with patch.object(bridge.os.path, "isfile", side_effect=_spy):
+            bridge._tg_extract_attachments(f"MEDIA:{real}")
+        bridge._archived_ok_drain_for_testing()
+        self.assertNotIn(real, isfile_calls,
+                         "渲染路徑對死掛載發了 stat —— 事件圈把自己當探針了")
+        # 探針額度沒被渲染路徑吃掉:真要碰檔案的 worker 呼叫端照樣認領得到
+        self.assertIsNone(
+            io_guard.BREAKER.blocked_key(real, take_probe=True),
+            "探針額度被唯讀的渲染路徑花掉了")
+
+    def test_tg_mirror_persist_path_waits_for_the_archive_truth(self):
+        """blocker 釘死:落地路徑(persist=True)不吃冷快取的占位 False。
+
+        `tg_mirror_event` 的萃取結果經 `_canon_add` 一次性永久寫進
+        canonical store —— 「下一輪渲染收斂」對它不存在。跳閘期間封存快照
+        明明在,冷快取回 False 就把『已失效』占位永久寫死。
+        """
+        self._reset_archived_cache()
+        real = self._archived("persist.pdf", b"%PDF-1.4 persist")
+        self._trip(real)
+        text, atts = bridge._tg_extract_attachments(
+            f"MEDIA:{real}", persist=True)
+        self.assertEqual([a["path"] for a in atts], [real],
+                         f"落地是一次性的,第一眼就要是真相:{text!r}")
+        self.assertNotIn("失效", text)
+
     def test_tg_blocked_log_is_throttled_not_silenced(self):
         """逐次留會洗掉事件流,永不再留會變成靜默 —— 時間節流兩邊都顧。"""
         path = os.path.realpath(
@@ -836,6 +914,129 @@ class BreakerFallsBackRatherThanRefusingTests(_GuardTestCase):
             again = [c.args[0] for c in logged.call_args_list if c.args]
         self.assertEqual(again.count("tg_attachment_io_blocked"), 2,
                          "節流變成了永久消音")
+
+
+# ── 2026-12-08 對抗驗證回補:取消路徑的格子帳 ────────────────────────────
+class CancelledWorkInflightTests(_GuardTestCase):
+
+    def test_cancelled_queued_work_returns_its_inflight_slot(self):
+        """排隊中被取消的工作不准永久墊高 in-flight 帳(blocker)。
+
+        情境:死掛載吃滿 worker,佇列裡的工作掛在 SSE/watchdog 的 task 上;
+        客戶端斷線 → task 被 cancel → `wrap_future` 的 done-callback 連帶
+        cancel 掉 PENDING 的 future → `_wrapped` 永不執行、它 finally 的
+        `_leave()` 永不跑。少了取消分支的歸還,事故期間每次斷線都洩一格,
+        帳滿(預設 64)後掛載修好也只剩重啟能救。
+        """
+        io_guard.POOL_WORKERS = 1
+        io_guard.QUEUE_SLACK = 8
+        release = threading.Event()
+        self.addCleanup(release.set)
+        saved = io_guard._POOL
+        io_guard._POOL = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="bridge-fileio-cancelslot")
+        temp_pool = io_guard._POOL
+
+        def _restore():
+            release.set()
+            temp_pool.shutdown(wait=False)
+            io_guard._POOL = saved
+
+        self.addCleanup(_restore)
+
+        async def scenario():
+            held = asyncio.create_task(io_guard.run_file_io(
+                release.wait, 30, timeout=5, op="test.holder"))
+            await asyncio.sleep(0.05)
+            queued = asyncio.create_task(io_guard.run_file_io(
+                lambda: True, timeout=5, op="test.queued"))
+            await asyncio.sleep(0.05)       # 讓它真的進佇列(PENDING)
+            queued.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await queued
+            self.assertEqual(io_guard.inflight(), 1,
+                             "被取消的排隊工作沒把格子還回來")
+            release.set()
+            await asyncio.gather(held, return_exceptions=True)
+
+        asyncio.run(scenario())
+        deadline = time.monotonic() + 2
+        while io_guard.inflight() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(io_guard.inflight(), 0)
+
+
+# ── 2026-12-08 對抗驗證回補:/Volumes 不准當跳閘單位 ─────────────────────
+class VolumesPrefixTests(_GuardTestCase):
+
+    def test_volumes_parent_is_untrippable(self):
+        """單一死掛載不准連坐所有外接/網路磁碟。
+
+        `/Volumes` 是 macOS 所有外接磁碟的共同父層;死掛載必然以 ≥2 條
+        不同路徑失敗,不豁免的話 `/Volumes` 整個跳閘,健康磁碟全被 0 成本
+        拒絕,事故期間附件整面消失。
+        """
+        keys = io_guard.prefix_keys("/Volumes/DeadDisk/media/clip.mov")
+        self.assertNotIn("/Volumes", keys,
+                         "/Volumes 出現在 key 鏈裡 —— 它成了可跳閘單位")
+        self.assertIn("/Volumes/DeadDisk", keys)
+
+        for p in ("/Volumes/DeadDisk/a/x.mov", "/Volumes/DeadDisk/b/y.png"):
+            for _ in range(io_guard.BREAKER_FAILURES):
+                io_guard.record_failure(p)
+        self.assertTrue(io_guard.blocked("/Volumes/DeadDisk/c/z.pdf"),
+                        "壞掉的那顆磁碟自己要封起來")
+        self.assertFalse(io_guard.blocked("/Volumes/HealthyDisk/ok.png"),
+                         "健康的外接磁碟被連坐了")
+
+
+# ── 2026-12-08 對抗驗證回補:卡死的 syscall 也要餵斷路器 ─────────────────
+class HangWatchdogTests(_GuardTestCase):
+
+    def test_hang_watchdog_feeds_the_breaker_while_stuck(self):
+        """批次路徑(`run_file_io`)的期限掛在整批上、無路徑可歸因 ——
+        只被 capture/vet 流量碰到的死掛載前綴,若只靠「syscall 回來才
+        記帳」就永遠不會跳閘,每次 capture 再洩一條專用池執行緒。
+        `hang_watchdog=True` 讓計時器在期限內沒等到人時代它記一筆失敗。
+        """
+        io_guard.DEADLINE_SECONDS = 0.05
+        path = "/mnt/hang/clip.mov"
+        release = threading.Event()
+        self.addCleanup(release.set)
+        failures: list = []
+        orig = io_guard.BREAKER.record_failure
+
+        def _spy(p, **kw):
+            failures.append((p, kw.get("reason")))
+            return orig(p, **kw)
+
+        with patch.object(io_guard.BREAKER, "record_failure",
+                          side_effect=_spy):
+            def _stuck():
+                release.wait(2.0)
+                return True
+
+            t = threading.Thread(
+                target=lambda: io_guard.timed(path, _stuck,
+                                              hang_watchdog=True))
+            t.start()
+            deadline = time.monotonic() + 1.5
+            while (path, "hang") not in failures \
+                    and time.monotonic() < deadline:
+                time.sleep(0.01)
+            release.set()
+            t.join(3)
+        self.assertIn((path, "hang"), failures,
+                      "卡死期間沒人替它記帳 —— 前綴永遠不會跳閘")
+
+    def test_hang_watchdog_is_cancelled_on_a_fast_return(self):
+        """快速回來的呼叫不准留下亂記帳的計時器。"""
+        io_guard.DEADLINE_SECONDS = 5.0
+        path = "/mnt/hang/ok.png"
+        io_guard.timed(path, lambda: True, hang_watchdog=True)
+        time.sleep(0.05)
+        self.assertFalse(io_guard.blocked(path))
+        self.assertEqual(io_guard.BREAKER.snapshot()["open"], [])
 
 
 if __name__ == "__main__":

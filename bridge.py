@@ -17695,8 +17695,13 @@ def _archived_ok_drain_for_testing(timeout: float = 5.0) -> None:
         time.sleep(0.01)
 
 
-def _tg_extract_attachments(content: str):
+def _tg_extract_attachments(content: str, *, persist: bool = False):
     """Split a TG-side message into (display_text, attachments).
+
+    `persist=True` = 萃取結果會被**一次性永久落地**(`tg_mirror_event` →
+    `_canon_add`):跳閘期間的封存回退改走阻塞查(拿真相),不吃冷快取的
+    占位 False —— 寫進 canonical 的東西沒有「下一輪渲染收斂」可言。
+    渲染路徑(預設 False)維持非阻塞 + 快取收斂。
 
     Attachments use the SAME shape the app already renders for app-sent turns
     ({kind, filename, mime, path} — see att_meta in POST /app/v1/messages);
@@ -17726,6 +17731,15 @@ def _tg_extract_attachments(content: str):
         # 被擋後的封存回退走答案快取(_ARCHIVED_OK_CACHE),代價是
         # O(不同路徑數) 的背景查詢,不是每列一次。
         #
+        # ⚠️ `claim=False`,**刻意的,不准改回 True**(2026-12-08 對抗驗證
+        # 抓到的 blocker):這裡在事件圈上。`claim=True` 會在每次冷卻期滿
+        # 時把**這條事件圈呼叫自己**認領成探針 —— 放行後下面那行
+        # `io_guard.timed(os.path.isfile)` 無期限直踩死掛載,整條事件圈
+        # (所有端點 + SSE + /health)凍住,事故期間每個冷卻期重演一次。
+        # 探針留給 worker 執行緒的呼叫端認領(GET /file 的 run_path_io、
+        # media_artifacts.capture_path/vet —— 它們有期限、卡死只折損一條
+        # worker,不是整條事件圈)。
+        #
         # 被擋 = 「原檔**問不到**」,不是「原檔不在」,更不是「這個引用無效」。
         # 上面 docstring 的三種情況裡,它屬於第二種(原檔拿不到但封存可能還
         # 在),所以要往下走**封存回退**,不是直接退占位 —— 封存索引在
@@ -17735,17 +17749,23 @@ def _tg_extract_attachments(content: str):
         # (留痕按**跳閘前綴**節流 —— 每場事故、每個冷卻期一筆;之後的次數
         # 由斷路器自己的 `rejected` 計數在 `/health` 上看得見。)
         #
-        # 被擋分支的封存回退一律 blocking=False:這裡在事件圈熱路徑上
-        # (`_persona_history` ← `_hp_merged_messages` ← SSE),每列同步開
-        # sqlite 就是 round 2 被退件的 90 倍回歸。冷快取先占位、worker 落地
-        # 後下一輪渲染收斂 —— 歷史掃描本來就每次狀態變動都重跑。
-        tripped = io_guard.blocked_key(path, claim=True)
+        # 封存回退的 blocking 跟著 `persist` 走:
+        # · 渲染路徑(persist=False,`_persona_history` ← SSE 熱路徑):
+        #   blocking=False —— 每列同步開 sqlite 就是 round 2 被退件的 90 倍
+        #   回歸;冷快取先占位、worker 落地後下一輪渲染收斂,歷史掃描本來
+        #   就每次狀態變動都重跑。
+        # · 落地路徑(persist=True,`tg_mirror_event` → `_canon_add`):
+        #   blocking=True —— 這條寫進 canonical store 是**一次性且永久**的,
+        #   冷快取的 False 會把占位文字永久寫死(2026-12-08 對抗驗證
+        #   blocker)。落地頻率是每則 TG 訊息一次,不是每列一次;封存庫跟
+        #   死掛載不同儲存,等這一下換來的是寫進正本的是真相不是占位。
+        tripped = io_guard.blocked_key(path, claim=False)
         if tripped is not None:
             if _tg_io_blocked_should_log(tripped):
                 _log_event("tg_attachment_io_blocked",
                            prefix_hash=_short_hash(tripped),
                            archive_fallback=True)
-            return _archived_ok_cached(path, blocking=False)
+            return _archived_ok_cached(path, blocking=persist)
         if io_guard.timed(path, os.path.isfile, path):
             return True
         # 未跳閘、單純缺檔(image_cache 修剪):維持同步查 —— 第一眼就要對
@@ -22696,7 +22716,7 @@ async def tg_mirror_event(request: Request):
     # 鏡射佔位也要還原/翻譯)—— 與 _persona_history 的 state.db 路徑同一套,
     # 兩條路落出同一種文字+附件,合併端同文壓重才對得上(不然 canonical
     # 留原字串、state.db 掃描出人話版,同一則變兩顆氣泡)。
-    content, attachments = _tg_extract_attachments(content)
+    content, attachments = _tg_extract_attachments(content, persist=True)
     if role == "user":
         content = _tg_clean_content(content) or ""
     if not content.strip() and not attachments:

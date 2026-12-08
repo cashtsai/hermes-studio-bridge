@@ -169,6 +169,27 @@ sqlite 的**。兩者的壞法不同:
 餓死,而 sqlite 是每個端點的必經之路。12-06 剛把 104 處同步 sqlite 下放進池,
 池壓力已經變大 —— 這個分流就是在那之後做的。
 
+## 2026-12-08 對抗驗證回補(合併前抓到的)
+
+- **取消路徑的格子帳**(blocker):`_run` 的 `await wait_for(wrap_future)`
+  被 `CancelledError` 打斷時,排隊中(PENDING)的 future 會被連帶 cancel,
+  `_wrapped` 的 finally 永不執行 —— 取消分支現在自己歸還格子
+  (`cfut.cancel() or cfut.cancelled()` 才還,RUNNING 的由 worker 自己還)。
+- **事件圈不准認領探針**(blocker):`_tg_file_ok` 改 `claim=False`。
+  `claim=True` 會在每次冷卻期滿把事件圈呼叫自己放行當探針,下一行的
+  無期限 `isfile` 直踩死掛載 = 整條事件圈凍住。探針留給有期限的 worker
+  呼叫端(GET /file、`capture_path`/`vet_attachable_path`)。
+- **落地路徑等真相**(blocker):`_tg_extract_attachments(persist=True)`
+  (`tg_mirror_event` → `_canon_add`)的封存回退改 blocking —— 寫進
+  canonical 是一次性的,冷快取的占位 False 不准被永久寫死。
+- **失蹤探針要補帳**:額度過期的下一個呼叫先替失蹤的探針
+  `record_failure`(重新跳閘 + 冷卻加倍、`io_breaker_probe_lost`),那一
+  下不放行 —— 否則每 2×deadline 折損一條執行緒,20 分鐘吃光整個池。
+- **卡死也要餵斷路器**:`timed(..., hang_watchdog=True)`(media 的
+  capture/vet 全開)—— 期限內沒回來就由計時器代記 `reason="hang"`,
+  只被批次流量碰到的死掛載前綴才跳得了閘。
+- **`/Volumes` 進豁免清單**:它是所有外接磁碟的共同父層,跳了就是連坐。
+
 ## 還沒收的洞(下一輪)
 
 - `_tg_extract_attachments` → `_tg_file_ok` 是**同步**函式,卻被
@@ -176,7 +197,8 @@ sqlite 的**。兩者的壞法不同:
   (另兩個呼叫端是同步函式,改成 await 要連帶動三處)。斷路器擋住重複的
   isfile;被擋後的封存查詢走 `_ARCHIVED_OK_CACHE` + 背景 worker(round 3),
   事件圈上不再開 sqlite。**未跳閘的缺檔路徑**仍同步查一次(main 既有代價,
-  第一眼就要對),之後由快取攤掉。
+  第一眼就要對),之後由快取攤掉 —— 真正的了結是把三個呼叫端全改 await,
+  讓這支整個離開事件圈。
 - 同一個形狀的盲點棘輪掃不到:`_blocking_sqlite` 不下鑽巢狀 `def`,而
   `_media_store().resolve_original(...)` 是屬性呼叫,名稱解析不到。
 - `_snapshot_file` 只量了 `open()`,後面的 `read()` 迴圈沒有單獨量
