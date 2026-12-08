@@ -103,5 +103,83 @@ class TestGuardDoesNotOverbite(unittest.TestCase):
         self.assertTrue(os.path.exists(p))
 
 
+class TestCleanupLayer(unittest.TestCase):
+    """清潔層(2026-12-08):閂不只要咬,還要收攤 —— 12-07 碟滿事故的共犯
+    之一就是 3,599 個從不清理的 bridge-test-isolation-*。"""
+
+    def test_sweep_removes_stale_keeps_fresh_and_self(self):
+        import time as _t
+        root = tempfile.gettempdir()
+        stale = tempfile.mkdtemp(prefix="bridge-test-isolation-", dir=root)
+        fresh = tempfile.mkdtemp(prefix="bridge-test-isolation-", dir=root)
+        try:
+            old = _t.time() - _isolation._STALE_AFTER_SECS - 60
+            os.utime(stale, (old, old))
+            _isolation._sweep_stale_isolation_dirs()
+            self.assertFalse(os.path.exists(stale), "超齡殭屍目錄要被收走")
+            self.assertTrue(os.path.exists(fresh), "新鮮目錄(可能正在跑)不准動")
+            self.assertTrue(os.path.exists(_isolation._TMP), "自己的 _TMP 不准動")
+        finally:
+            for d in (stale, fresh):
+                if os.path.exists(d):
+                    __import__("shutil").rmtree(d, ignore_errors=True)
+
+    def test_sweep_skips_dir_whose_owner_is_still_alive(self):
+        """超過 24h 但主人還活著的目錄不准掃(2026-12-08 對抗驗證)。
+
+        mtime 記的是建立那一刻,整夜掛著的 QA roundtrip / 睡醒續跑的套件
+        都會超齡 —— 光看 mtime 會把活人的 sqlite/設定檔從腳下抽走,
+        中途全變 ENOENT 假故障。
+        """
+        import time as _t
+        root = tempfile.gettempdir()
+        live = tempfile.mkdtemp(
+            prefix=f"bridge-test-isolation-{os.getpid()}-", dir=root)
+        try:
+            old = _t.time() - _isolation._STALE_AFTER_SECS - 60
+            os.utime(live, (old, old))
+            _isolation._sweep_stale_isolation_dirs()
+            self.assertTrue(os.path.exists(live),
+                            "主人(本行程)明明活著,地毯被抽走了")
+        finally:
+            __import__("shutil").rmtree(live, ignore_errors=True)
+
+    def test_sweep_still_collects_dir_of_a_dead_owner(self):
+        """主人死了的超齡目錄照收 —— 活人檢查不准變成永久豁免。"""
+        import subprocess
+        import sys as _sys
+        import time as _t
+        child = subprocess.Popen([_sys.executable, "-c", "pass"])
+        child.wait()
+        root = tempfile.gettempdir()
+        dead = tempfile.mkdtemp(
+            prefix=f"bridge-test-isolation-{child.pid}-", dir=root)
+        try:
+            old = _t.time() - _isolation._STALE_AFTER_SECS - 60
+            os.utime(dead, (old, old))
+            _isolation._sweep_stale_isolation_dirs()
+            self.assertFalse(os.path.exists(dead),
+                             "主人早就死了,殭屍目錄卻留著")
+        finally:
+            if os.path.exists(dead):
+                __import__("shutil").rmtree(dead, ignore_errors=True)
+
+    def test_own_tmp_removed_at_process_exit(self):
+        """端到端:子行程 import 閂 → 正常結束 → 它的 _TMP 要消失。"""
+        import subprocess
+        import sys as _sys
+        code = ("import _isolation, sys\n"
+                "sys.stdout.write(_isolation._TMP)\n")
+        out = subprocess.run(
+            [_sys.executable, "-c", code],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        child_tmp = out.stdout.strip()
+        self.assertTrue(child_tmp.startswith(tempfile.gettempdir()))
+        self.assertFalse(os.path.exists(child_tmp),
+                         "子行程結束後 _TMP 還在 —— atexit 沒收攤")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -28,7 +28,11 @@ import sys
 import tempfile
 
 # ── env 層:所有已知的 production 路徑把手,一次導到 tmp ────────────────
-_TMP = tempfile.mkdtemp(prefix="bridge-test-isolation-")
+# 目錄名帶建立者 pid(bridge-test-isolation-<pid>-<rand>):清潔層的掃帚
+# 據此判斷「主人還活著嗎」—— mtime 只記建立那一刻,整夜掛著的 QA
+# roundtrip / 睡醒續跑的套件都超過 24h,光看 mtime 會把活人的地毯抽走
+# (2026-12-08 對抗驗證)。
+_TMP = tempfile.mkdtemp(prefix=f"bridge-test-isolation-{os.getpid()}-")
 
 _ENV_TMP_DEFAULTS = {
     # bridge.py
@@ -247,3 +251,66 @@ def _audit(event, args):
 
 
 sys.addaudithook(_audit)
+
+
+# ── 清潔層(2026-12-08 補)────────────────────────────────────────────
+# 每個測試檔 import 本檔都 mkdtemp 一次、從來不清 —— 12-07 盤點時 /tmp 下
+# 累積 3,599 個 bridge-test-isolation-*(約 2.2G),是把碟塞滿的共犯之一
+# (碟滿連鎖:媒體歸檔 sqlite 開不了、CX websocket 被 ENOSPC 打死)。兩件事:
+#   1. atexit 收自己的 _TMP —— 測試行程正常結束就還地。
+#   2. import 時掃同前綴、mtime 超過 24h 的殭屍目錄 —— 收被 SIGKILL /
+#      crash 跳過 atexit 的前人。正在跑的測試不可能超過 24h,安全;
+#      兩個行程同時掃到同一個目錄,靠 ignore_errors 容錯。
+import atexit
+import shutil
+import time as _time
+
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
+
+_STALE_AFTER_SECS = 24 * 3600
+
+
+def _owner_alive(name: str) -> bool:
+    """目錄主人還活著嗎?新式目錄名帶建立者 pid,活著就不碰。
+
+    mtime 不會因為「裡面的檔還在被寫」而更新 —— 24h 不是「沒人在用」的
+    證據。pid 重用的方向是保守的:頂多多留一個殭屍目錄一陣子,不會把
+    活人的 sqlite/設定檔從腳下抽走。舊式目錄名(沒 pid)回 False,退回
+    mtime 規則 —— 它們本來就是 12-07 之前留下的殭屍。
+    """
+    parts = name.split("-")
+    if len(parts) < 5 or not parts[3].isdigit():
+        return False
+    try:
+        os.kill(int(parts[3]), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True              # EPERM 等 = 有這個行程(別人的);拿不準不刪
+    return True
+
+
+def _sweep_stale_isolation_dirs() -> None:
+    root = tempfile.gettempdir()
+    cutoff = _time.time() - _STALE_AFTER_SECS
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("bridge-test-isolation-"):
+            continue
+        p = os.path.join(root, name)
+        if p == _TMP:
+            continue
+        if _owner_alive(name):
+            continue             # 主人在線 —— 不管幾歲都不准掃
+        try:
+            stale = os.path.getmtime(p) < cutoff
+        except OSError:
+            continue             # 掃到一半被別的行程收走:不是錯
+        if stale:
+            shutil.rmtree(p, ignore_errors=True)
+
+
+_sweep_stale_isolation_dirs()
