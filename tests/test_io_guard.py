@@ -64,11 +64,11 @@ class PrefixKeyTests(_GuardTestCase):
 
     def test_keys_go_from_exact_path_up_to_bounded_depth(self):
         keys = io_guard.prefix_keys(
-            "/Users/u/Library/Developer/CoreDevice/DeviceFS/dev/clip.mov")
+            "/Users/you/Library/Developer/CoreDevice/DeviceFS/dev/clip.mov")
         self.assertEqual(
             keys[0],
-            "/Users/u/Library/Developer/CoreDevice/DeviceFS/dev/clip.mov")
-        self.assertIn("/Users/u/Library/Developer/CoreDevice/DeviceFS", keys)
+            "/Users/you/Library/Developer/CoreDevice/DeviceFS/dev/clip.mov")
+        self.assertIn("/Users/you/Library/Developer/CoreDevice/DeviceFS", keys)
         self.assertLessEqual(len(keys), io_guard.MAX_PREFIX_DEPTH)
 
     def test_broad_prefixes_are_never_a_trip_unit(self):
