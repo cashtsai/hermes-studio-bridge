@@ -20,6 +20,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable
 
+import io_guard
+
 
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024
 
@@ -221,8 +223,15 @@ def vet_attachable_path(ref: str, roots: Iterable[str], allow_any_kind: bool = F
         guessed = mimetypes.guess_type(path)[0] or ""
         if media_kind(path, guessed) not in ATTACHABLE_KINDS:
             return None
+    # 斷路器開著的前綴 → **不發 syscall**,當「現在不行、等一下可能行」
+    # (`False` 而不是 `None`):封鎖是暫時的,冷卻期滿探針成功就該掛得上。
+    # 記成永久拒絕的話,掛載修好之後那些檔再也不會被掛。
+    # `claim=True`:下面真的會 stat,所以冷卻期滿時這次就當探針 —— 用唯讀版
+    # 的話沒人認領探針,跳閘的前綴永遠不會自己復原。
+    if io_guard.blocked(path, claim=True):
+        return False
     try:
-        if not os.path.isfile(path):
+        if not io_guard.timed(path, os.path.isfile, path, hang_watchdog=True):
             return False        # 還沒產生 → 保留重試機會
     except OSError:
         return None
@@ -348,7 +357,7 @@ def _file_changed(local_path, previous: dict) -> bool:
     if local_path is None:
         return False
     try:
-        st = os.stat(local_path)
+        st = io_guard.timed(local_path, os.stat, local_path, hang_watchdog=True)
     except OSError:
         return True
     if previous.get("byte_size") not in (None, st.st_size):
@@ -454,7 +463,12 @@ class MediaArtifactStore:
             f".incoming.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
         )
         try:
-            with open(path, "rb") as source, open(temporary, "xb") as target:
+            # 這個 `open()` 就是 2026-11-20 / 12-04 兩起事故裡「永遠回不來」
+            # 的 syscall 本體(20 條、後來 64 條執行緒全停在這)。單獨量它:
+            # 慢到不健康(還回得來)就先餵給斷路器,不要等到完全卡死。
+            # 真的卡死的那種,由 `io_guard.run_path_io` 的期限在外面認列。
+            source = io_guard.timed(path, open, path, "rb", hang_watchdog=True)
+            with source, open(temporary, "xb") as target:
                 while True:
                     chunk = source.read(1024 * 1024)
                     if not chunk:
@@ -543,11 +557,23 @@ class MediaArtifactStore:
         now = time.time()
         media_id = self._media_id(session_id, source_ref)
         local_path = self._safe_local_path(source_ref)
+        # 斷路器開著的前綴 = **這一輪一個 syscall 都不發**。把 local_path
+        # 當成 None 往下走,所以既有的「封存還在就照用、沒有就記 unavailable」
+        # 兩條路原封不動 —— 這裡只是把「去開它」整段跳掉。
+        #
+        # 查詢必須在 `_file_changed` / `os.path.isfile` **之前**:那兩個也是
+        # syscall,死掛載上一樣會把執行緒吃掉(逾時只會讓這個請求晚一點死,
+        # 執行緒照樣回不來)。
+        # `claim=True`:沒被擋的話下面真的會去 stat/open,所以冷卻期滿時這次
+        # 就當探針。唯讀版在這裡會讓跳閘的前綴永遠復原不了(見 blocked_key)。
+        io_blocked = bool(local_path) and io_guard.blocked(local_path, claim=True)
+        if io_blocked:
+            local_path = None
         previous = self._existing_available(session_id, source_ref)
         if previous and (
             (not any((filename, mime, kind)) and not _file_changed(local_path, previous))
             or local_path is None
-            or not os.path.isfile(local_path)
+            or not io_guard.timed(local_path, os.path.isfile, local_path, hang_watchdog=True)
         ):
             return self._preserve_available(
                 previous, filename=filename, mime=mime, kind=kind
@@ -569,12 +595,15 @@ class MediaArtifactStore:
         reason = "not_found"
 
         if local_path is None:
-            reason = "unsafe_path"
-        elif not os.path.isfile(local_path):
+            # 分得開才查得動:`io_unavailable` 是「掛載/磁碟現在碰不得」
+            # (暫時、會自己復原),`unsafe_path` 是「這個路徑永遠不准碰」。
+            # 兩個都塞成 unsafe_path 的話,事故現場看起來像一堆權限問題。
+            reason = "io_unavailable" if io_blocked else "unsafe_path"
+        elif not io_guard.timed(local_path, os.path.isfile, local_path, hang_watchdog=True):
             reason = "not_found"
         else:
             try:
-                size = os.path.getsize(local_path)
+                size = io_guard.timed(local_path, os.path.getsize, local_path, hang_watchdog=True)
                 if size > self.max_bytes:
                     reason = "too_large"
                 else:

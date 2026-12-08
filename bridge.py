@@ -64,6 +64,7 @@ from harness import distill as harness_distill
 from harness import model as harness_model
 from harness import store as harness_store
 from harness import trajectory as harness_traj
+import io_guard          # 技術債 4-4:檔案 I/O 的期限 + 路徑前綴斷路器 + 獨立池
 import media_artifacts
 import session_reports
 import hermes_media
@@ -601,6 +602,9 @@ def _log_exc(site: str, exc: BaseException, *, expected: bool = False,
 # A1/A3 的看門狗/巡檢事件(acp_turn_stalled / acp_proc_died_swept /
 # acp_crash_loop…)由這裡注入 _log_event 落到 bridge 事件流。
 acp_client.configure(log=_log_event)
+# 同款注入:斷路器跳閘/復原/拒絕要進得了 bridge 的事件流,否則「附件安靜地
+# 不存在」又會變成沒線索可查的那種病。
+io_guard.configure(log=_log_event)
 
 
 def _media_store() -> media_artifacts.MediaArtifactStore:
@@ -626,8 +630,13 @@ def _schedule_media_capture(session_id: str, payload) -> None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    task = loop.create_task(asyncio.to_thread(
-        _media_capture_sync, session_id, payload
+    # 技術債 4-4:payload 裡有幾十個 ref,沒有單一路徑可歸因 → 走
+    # `run_file_io`(批次期限 + 檔案 I/O 專用池)。斷路器由裡面的
+    # `capture_path` 逐 ref 自己查,所以死掛載上的 ref 是 0 成本跳過,
+    # 不會讓整個 payload 跟著一起死。
+    task = loop.create_task(io_guard.run_file_io(
+        _media_capture_sync, session_id, payload,
+        op="media.capture_payload",
     ))
     _BG_TASKS.add(task)
 
@@ -643,6 +652,34 @@ def _schedule_media_capture(session_id: str, payload) -> None:
             )
 
     task.add_done_callback(_done)
+
+
+async def _isfile_guarded(path: str) -> bool:
+    """`os.path.isfile(path)`,但走斷路器 + 期限 + 檔案 I/O 專用池。
+
+    為什麼連 `isfile` 都要包:`/file` 是 `async def`,而那個路徑**完全由
+    呼叫端給**。直接呼叫等於在事件圈上對任意路徑發 syscall —— 踩到死掛載
+    停的不是一條執行緒,是整條事件圈(所有端點 + 所有 SSE + 看門狗探活),
+    比 2026-11-20 的池子耗盡更嚴重一級。
+
+    碰不得時的回應是 **503**(`FILE_IO_UNAVAILABLE`)而不是 404:兩者要分得
+    開。404 的意思是「這個檔不存在」,客戶端會據此放棄;真相是「現在問不
+    到」,冷卻期滿就該再試。講成 404 就又是一次靜默失敗。
+
+    翻成 503 這件事**不在這裡做**,而是統一由 `_bridge_io_guard_handler`
+    —— 一個形狀、一個地方,不要散出兩份不一樣的 503 body。這裡只留痕。
+
+    ⚠️ **有回退路可走的呼叫端要自己接住這個例外。** 守衛失敗的語意是「這條
+    路不通」,不是「請求失敗」—— 讓它一路飛到 handler 就等於用 503 **取代**
+    回退,把本來走得通的另一條路(封存快照)一起關掉。接住、走回退、連回退
+    也空手時再把它 re-raise(見 `/file`)。
+    """
+    try:
+        return await io_guard.run_path_io(path, os.path.isfile, path,
+                                         op="file.isfile")
+    except io_guard.GuardedIOError as exc:
+        _log_event("file_io_unavailable", kind=type(exc).__name__)
+        raise
 
 
 def _media_wire_item(item: dict) -> dict:
@@ -873,8 +910,15 @@ async def _media_attach_cards(store, session_id: str) -> int:
         return 0
     try:
         async with _media_attach_lock(store):
-            wired = await asyncio.to_thread(
-                _media_capture_cards_sync, store, session_id)
+            # 技術債 4-4:這裡是 12-04 事故最粗的那條管 —— 一次 to_thread 裡
+            # 掃完整個卡片庫的每個 ref,沒有期限。更糟的是它**握著
+            # `_media_attach_lock`**:底下卡死的話這把 asyncio.Lock 永遠不放,
+            # 之後每一次附件掃描(每個 /cards、每條 SSE)都排在它後面一起死。
+            # 加了期限之後 `async with` 會隨著 TimeoutError 正常退棧、把鎖放掉,
+            # 所以這一行同時治掉「單次卡死」與「鎖永久被占」兩件事。
+            wired = await io_guard.run_file_io(
+                _media_capture_cards_sync, store, session_id,
+                op="media.capture_cards")
             if not wired:
                 return 0
             n = carddigest.attach_captured_media(store, wired, emit=True)
@@ -1541,6 +1585,13 @@ async def _widen_io_threadpool():
     loop.set_default_executor(pool)
     _log_event("io_threadpool_widened", max_workers=64,
                reason="sqlite busy_timeout parks threads; 20 default starved")
+    # 2026-12-07(技術債 4-4):這 64 格是**給 sqlite 的**。檔案 I/O 另開一個
+    # 小池,因為兩者的壞法不同 —— sqlite 會 park 最多 30 秒但一定回來;
+    # `open()` 踩到死掛載是**永遠回不來**,`wait_for` 也收不回那條執行緒。
+    # 同池共用的結果就是檔案 I/O 的永久洩漏一格一格把 sqlite 餓死,而
+    # sqlite 是每個端點的必經之路。分池把爆炸半徑封頂在小池的格數。
+    # 理由全文見 io_guard.py 檔頭。
+    io_guard.pool()
 
 
 @app.middleware("http")
@@ -1695,6 +1746,28 @@ def _http_4xx_should_log(code: str, path: str) -> bool:
             _HTTP_4XX_LOG_STATE.clear()
             _HTTP_4XX_LOG_STATE[key] = now
     return True
+
+
+@app.exception_handler(io_guard.GuardedIOError)
+async def _bridge_io_guard_handler(request: Request, exc: io_guard.GuardedIOError):
+    """檔案 I/O 守衛主動讓請求失敗 → **503**,而且講清楚是哪一種。
+
+    為什麼要這個 handler:沒有它,`IODeadlineExceeded` 會掉進下面那個
+    「未接住的例外」→ 一句沒有內容的 500。500 的意思是「我壞了」,
+    真相是「這個路徑現在碰不得,等一下再試」—— 差別在客戶端會不會重試,
+    也差在查案的人要不要去翻 traceback。
+
+    `Retry-After` 給的是斷路器的初始冷卻:客戶端照它重試就不會在冷卻期內
+    一直撞門(撞門本身是 0 成本的,但重試風暴會把 log 洗掉)。
+    """
+    kind = type(exc).__name__
+    _log_event("io_guard_rejected", path=request.url.path, kind=kind)
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": str(int(io_guard.BREAKER_COOLDOWN))},
+        content={"error": {"code": "FILE_IO_UNAVAILABLE", "kind": kind,
+                           "message": "檔案系統目前沒有回應,稍後再試"}},
+    )
 
 
 @app.exception_handler(Exception)
@@ -11290,29 +11363,54 @@ async def serve_file(request: Request, path: str):
             and not _console_remote_file_ok(p):
         _log_event("console_remote_file_denied")
         raise HTTPException(status_code=404, detail="not found")
-    is_file = await _fs_offload(os.path.isfile, p, what="file", op="isfile",
-                                timeout=_FS_RESOLVE_TIMEOUT)
+    # 安全根目錄已在上面的 `_fs_resolve_guarded` 做掉(白名單在碰檔案系統
+    # 之前,見 4-3);這裡不再重複 inline roots 檢查。
+    # 斷路器開著的意思是「**這條路**不通」,不是「這個檔不存在」,也不是
+    # 「整個請求失敗」—— 它應該讓流程**走向回退,而不是取代回退**。
+    # 原檔問不到時正確的下一步就是下面的封存回退:封存索引在 sqlite、檔案在
+    # 媒體庫自己的目錄,跟壞掉的那個掛載**不是同一個儲存**,很可能好得很。
+    # 直接 503 就是把一條本來走得通的路一起關掉。
+    # (真的連封存也沒有時才讓 503 浮上去 —— 見下面。)
+    original_blocked: io_guard.GuardedIOError | None = None
+    try:
+        original_is_file = await _isfile_guarded(p)
+    except io_guard.GuardedIOError as exc:
+        original_blocked, original_is_file = exc, False
+        _log_event("file_original_unreadable_try_archive",
+                   kind=type(exc).__name__, path_hash=_short_hash(p))
     if getattr(request.state, "console_remote", False) is True:
-        if not is_file:
+        # 遠端控制台**沒有**封存回退:封存檔落在媒體庫目錄,不在
+        # `POCKET_CONSOLE_REMOTE_FILE_ROOTS` 底下,從這裡供出去等於繞過上面
+        # 那道唯讀目錄限制。所以它問不到就只能 503(「現在問不到」),
+        # 仍然不是 404(「不存在」)。
+        if original_blocked is not None:
+            raise original_blocked
+        if not original_is_file:
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(p, filename=os.path.basename(p), headers={
             "Cache-Control": "no-store", "Content-Security-Policy": "sandbox; default-src 'none'",
             "X-Content-Type-Options": "nosniff"})
-    if is_file:
+    if original_is_file:
         # Compatibility traffic also protects the file from disappearing after
         # this response. Session-aware callers use the v2 media index instead.
         try:
-            await asyncio.to_thread(
-                _media_store().capture_path, "legacy:file", path
-            )
+            await io_guard.run_path_io(
+                p, _media_store().capture_path, "legacy:file", path,
+                op="media.capture_path")
         except Exception as exc:  # noqa: BLE001
             _log_event("media_legacy_capture_error", error=type(exc).__name__)
         return FileResponse(p)
 
-    archived = await asyncio.to_thread(_media_store().resolve_original, path)
+    archived = await io_guard.run_sqlite_io(
+        _media_store().resolve_original, path, op="media.resolve_original")
     if archived is None and p != path:
-        archived = await asyncio.to_thread(_media_store().resolve_original, p)
+        archived = await io_guard.run_sqlite_io(
+            _media_store().resolve_original, p, op="media.resolve_original")
     if archived is None:
+        # 回退也空手 → 誠實說「現在問不到」(503),不准謊稱 404:客戶端會
+        # 據 404 永久放棄,而真相是冷卻期滿就該再試一次。
+        if original_blocked is not None:
+            raise original_blocked
         raise HTTPException(status_code=404, detail="not found")
     archived_path, archived_mime, _ = archived
     return FileResponse(archived_path, media_type=archived_mime or None)
@@ -17672,9 +17770,142 @@ _TG_SENT_MIRROR_PATH = re.compile(
     r"(?P<path>[^\]\n]+)\]$",
     re.M)   # 行錨定理由同上;路徑允許含空白(image_cache 檔名會有)
 
+#: 「TG 附件的原檔被斷路器擋掉」的留痕節流簿:**跳閘前綴**雜湊 → 上次留痕
+#: 時戳(monotonic)。
+#
+# 鍵是跳閘的前綴,不是個別路徑(2026-12-07 驗收實測):死掛載的定義就是
+# 「底下每條路徑都被擋」,按路徑記的話同一個前綴底下 600 條路徑一次渲染
+# 就留 600 筆、512 上限還會在渲染中途 clear 把前面的忘掉 —— 節流在它要防
+# 的場景裡形同虛設。一個前綴 = 一場事故 = 一個冷卻期一筆。
+# 為什麼要節流而不是逐次留:歷史渲染每抓一次就把每一列重跑一遍
+# `_tg_file_ok`,跳閘期間逐次留會把事件流洗掉(`io_guard._Entry.rejected`
+# 改成計數就是為了同一件事)。
+# 為什麼不用「記過就永不再記」的集合:掛載修好又壞掉時第二次就變成靜默,
+# 而靜默失敗正是這條要修的病。時間節流兩邊都顧得到。
+# 形狀對齊 `_HTTP_4XX_LOG_STATE`:monotonic + 鎖、有界,滿了整批丟掉。
+_TG_IO_BLOCKED_LOG_STATE: dict[str, float] = {}
+_TG_IO_BLOCKED_LOG_LOCK = threading.Lock()
 
-def _tg_extract_attachments(content: str):
+
+def _tg_io_blocked_should_log(tripped_prefix: str) -> bool:
+    now = time.monotonic()
+    key = _short_hash(tripped_prefix)
+    with _TG_IO_BLOCKED_LOG_LOCK:
+        last = _TG_IO_BLOCKED_LOG_STATE.get(key)
+        if last is not None and now - last < io_guard.BREAKER_COOLDOWN:
+            return False
+        if len(_TG_IO_BLOCKED_LOG_STATE) > 512:   # 有界,不隨前綴數無限長
+            _TG_IO_BLOCKED_LOG_STATE.clear()
+        _TG_IO_BLOCKED_LOG_STATE[key] = now
+        return True
+
+
+# ── 「這條路徑有沒有封存快照」的答案快取 ────────────────────────────────
+#
+# 為什麼存在(2026-12-07 驗收實測,4-4 round 2 的 blocker):跳閘期間
+# `_tg_file_ok` 的封存回退對**每一列**同步跑一次 `resolve_original` ——
+# 那支每次呼叫都開一條新 sqlite 連線,0.55 ms/列 → 49.3 ms/列(90 倍),
+# 而整條呼叫鏈(`_tg_extract_attachments` ← `_persona_history` ←
+# `_hp_merged_messages` ← SSE)都在事件圈上:死掛載期間每次卡片流重掃
+# = 事件圈停 1.4~4 秒 —— 正是 4-4 要治的那場事故的形狀。
+#
+# 快取之後:代價 = O(不同路徑數),且 TTL 到期才重付。被擋分支(事件圈
+# 熱路徑)一律**不阻塞**:冷快取先回舊答案/占位並把查詢排去 worker,
+# 下一輪渲染自然收斂到真相 —— 歷史掃描本來就是每次狀態變動都重跑的。
+# 未跳閘的缺檔路徑維持同步查(main 既有行為:第一眼就要對),由快取
+# 把重複掃描的代價攤掉。
+_ARCHIVED_OK_CACHE: dict[str, tuple[float, bool]] = {}
+_ARCHIVED_OK_LOCK = threading.Lock()
+_ARCHIVED_OK_TTL = 60.0     # 封存快照幾乎只增不減;過期舊值仍比 False 誠實
+_ARCHIVED_OK_MAX = 1024
+_ARCHIVED_OK_PENDING: set[str] = set()
+_ARCHIVED_OK_POOL = None
+
+
+def _archived_ok_probe(path: str) -> bool:
+    """真的去問媒體庫(每次呼叫開一條 sqlite 連線)。事件圈上的呼叫端
+    不准直接跑這支 —— 走 `_archived_ok_cached(blocking=False)`。"""
+    try:
+        return _media_store().resolve_original(path) is not None
+    except Exception as exc:  # noqa: BLE001
+        _log_exc("_archived_ok_probe", exc, expected=True)
+        return False
+
+
+def _archived_ok_store(path: str, ok: bool) -> None:
+    with _ARCHIVED_OK_LOCK:
+        if len(_ARCHIVED_OK_CACHE) >= _ARCHIVED_OK_MAX:
+            _ARCHIVED_OK_CACHE.clear()   # 有界;形狀同 _HTTP_4XX_LOG_STATE
+        _ARCHIVED_OK_CACHE[path] = (time.monotonic(), ok)
+
+
+def _archived_ok_executor():
+    # 不借 io_guard.pool():那座池的工作可能正卡在死掛載上等期限,封存
+    # 查詢(sqlite,跟壞掉的掛載不是同一個儲存)不能排在它們後面。
+    # 兩個 worker 夠用:單次查詢幾十 ms,積壓只發生在冷快取的第一輪。
+    global _ARCHIVED_OK_POOL
+    if _ARCHIVED_OK_POOL is None:
+        import concurrent.futures
+        with _ARCHIVED_OK_LOCK:
+            if _ARCHIVED_OK_POOL is None:
+                _ARCHIVED_OK_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="archived-ok")
+    return _ARCHIVED_OK_POOL
+
+
+def _archived_ok_schedule(path: str) -> None:
+    with _ARCHIVED_OK_LOCK:
+        if path in _ARCHIVED_OK_PENDING:
+            return
+        _ARCHIVED_OK_PENDING.add(path)
+
+    def _job():
+        try:
+            _archived_ok_store(path, _archived_ok_probe(path))
+        finally:
+            with _ARCHIVED_OK_LOCK:
+                _ARCHIVED_OK_PENDING.discard(path)
+
+    try:
+        _archived_ok_executor().submit(_job)
+    except RuntimeError:          # interpreter 收攤中:下輪再說
+        with _ARCHIVED_OK_LOCK:
+            _ARCHIVED_OK_PENDING.discard(path)
+
+
+def _archived_ok_cached(path: str, *, blocking: bool) -> bool:
+    now = time.monotonic()
+    with _ARCHIVED_OK_LOCK:
+        hit = _ARCHIVED_OK_CACHE.get(path)
+    if hit is not None and now - hit[0] < _ARCHIVED_OK_TTL:
+        return hit[1]
+    if blocking:
+        ok = _archived_ok_probe(path)
+        _archived_ok_store(path, ok)
+        return ok
+    _archived_ok_schedule(path)
+    # 過期舊值聊勝於占位(stale-while-revalidate);全新路徑先占位,
+    # worker 回來後下一輪渲染就是真相。
+    return hit[1] if hit is not None else False
+
+
+def _archived_ok_drain_for_testing(timeout: float = 5.0) -> None:
+    """等背景查詢全部落地 —— 只給測試用,production 沒有任何呼叫端。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _ARCHIVED_OK_LOCK:
+            if not _ARCHIVED_OK_PENDING:
+                return
+        time.sleep(0.01)
+
+
+def _tg_extract_attachments(content: str, *, persist: bool = False):
     """Split a TG-side message into (display_text, attachments).
+
+    `persist=True` = 萃取結果會被**一次性永久落地**(`tg_mirror_event` →
+    `_canon_add`):跳閘期間的封存回退改走阻塞查(拿真相),不吃冷快取的
+    占位 False —— 寫進 canonical 的東西沒有「下一輪渲染收斂」可言。
+    渲染路徑(預設 False)維持非阻塞 + 快取收斂。
 
     Attachments use the SAME shape the app already renders for app-sent turns
     ({kind, filename, mime, path} — see att_meta in POST /app/v1/messages);
@@ -17690,18 +17921,60 @@ def _tg_extract_attachments(content: str):
     attachments: list = []
 
     def _tg_file_ok(path: str) -> bool:
-        """原檔在就直接用;被清掉(image_cache 週期修剪)但 media artifacts
-        已封存快照 → 引用仍有效:GET /file 對缺檔路徑會走 resolve_original
-        從封存供檔,app 端照常渲染。兩者皆無才退占位。"""
+        """原檔在就直接用;原檔拿不到(image_cache 週期修剪清掉了,或斷路器
+        開著根本問不到)但 media artifacts 已封存快照 → 引用仍有效:
+        GET /file 對缺檔路徑會走 resolve_original 從封存供檔,app 端照常
+        渲染。兩者皆無才退占位。"""
         if not path:
             return False
-        if os.path.isfile(path):
+        # 技術債 4-4:這支是**同步**的,而 `tg_mirror_event` 是 `async def`
+        # —— 也就是說這個 `isfile` 跑在事件圈上,路徑由 TG/gateway 事件決定。
+        # 踩到死掛載就是整條事件圈停住。這裡還沒辦法改成 await(呼叫端有兩處
+        # 是同步函式,見交辦回報的「剩下的洞」),但斷路器擋得住**重複**踩:
+        # 第一次踩到的那條會凍住,之後同前綴的 isfile 不再發 syscall;
+        # 被擋後的封存回退走答案快取(_ARCHIVED_OK_CACHE),代價是
+        # O(不同路徑數) 的背景查詢,不是每列一次。
+        #
+        # ⚠️ `claim=False`,**刻意的,不准改回 True**(2026-12-08 對抗驗證
+        # 抓到的 blocker):這裡在事件圈上。`claim=True` 會在每次冷卻期滿
+        # 時把**這條事件圈呼叫自己**認領成探針 —— 放行後下面那行
+        # `io_guard.timed(os.path.isfile)` 無期限直踩死掛載,整條事件圈
+        # (所有端點 + SSE + /health)凍住,事故期間每個冷卻期重演一次。
+        # 探針留給 worker 執行緒的呼叫端認領(GET /file 的 run_path_io、
+        # media_artifacts.capture_path/vet —— 它們有期限、卡死只折損一條
+        # worker,不是整條事件圈)。
+        #
+        # 被擋 = 「原檔**問不到**」,不是「原檔不在」,更不是「這個引用無效」。
+        # 上面 docstring 的三種情況裡,它屬於第二種(原檔拿不到但封存可能還
+        # 在),所以要往下走**封存回退**,不是直接退占位 —— 封存索引在
+        # sqlite、檔案在媒體庫目錄,跟壞掉的掛載不是同一個儲存。
+        # 而且就算最後真的退占位也要**留痕**:這裡每次掃都會被擋,靜默跳過
+        # 的話事故現場只看得到「附件安靜地消失」,那是本 repo 的頭號病原。
+        # (留痕按**跳閘前綴**節流 —— 每場事故、每個冷卻期一筆;之後的次數
+        # 由斷路器自己的 `rejected` 計數在 `/health` 上看得見。)
+        #
+        # 封存回退的 blocking 跟著 `persist` 走:
+        # · 渲染路徑(persist=False,`_persona_history` ← SSE 熱路徑):
+        #   blocking=False —— 每列同步開 sqlite 就是 round 2 被退件的 90 倍
+        #   回歸;冷快取先占位、worker 落地後下一輪渲染收斂,歷史掃描本來
+        #   就每次狀態變動都重跑。
+        # · 落地路徑(persist=True,`tg_mirror_event` → `_canon_add`):
+        #   blocking=True —— 這條寫進 canonical store 是**一次性且永久**的,
+        #   冷快取的 False 會把占位文字永久寫死(2026-12-08 對抗驗證
+        #   blocker)。落地頻率是每則 TG 訊息一次,不是每列一次;封存庫跟
+        #   死掛載不同儲存,等這一下換來的是寫進正本的是真相不是占位。
+        tripped = io_guard.blocked_key(path, claim=False)
+        if tripped is not None:
+            if _tg_io_blocked_should_log(tripped):
+                _log_event("tg_attachment_io_blocked",
+                           prefix_hash=_short_hash(tripped),
+                           archive_fallback=True)
+            return _archived_ok_cached(path, blocking=persist)
+        if io_guard.timed(path, os.path.isfile, path):
             return True
-        try:
-            return _media_store().resolve_original(path) is not None
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_tg_extract_attachments._tg_file_ok", _exc, expected=True)
-            return False
+        # 未跳閘、單純缺檔(image_cache 修剪):維持同步查 —— 第一眼就要對
+        # (main 既有行為與代價),重複掃描由快取攤掉。
+        return _archived_ok_cached(path, blocking=True)
 
     def _img_att(path: str) -> str:
         """圖片路徑 → 附件(回空字串);檔案不在 → 人話占位帶檔名。"""
@@ -22647,7 +22920,7 @@ async def tg_mirror_event(request: Request):
     # 鏡射佔位也要還原/翻譯)—— 與 _persona_history 的 state.db 路徑同一套,
     # 兩條路落出同一種文字+附件,合併端同文壓重才對得上(不然 canonical
     # 留原字串、state.db 掃描出人話版,同一則變兩顆氣泡)。
-    content, attachments = _tg_extract_attachments(content)
+    content, attachments = _tg_extract_attachments(content, persist=True)
     if role == "user":
         content = _tg_clean_content(content) or ""
     if not content.strip() and not attachments:
@@ -33965,11 +34238,14 @@ async def v2_session_media(session_id: str, request: Request, limit: int = 100,
     # Reuse the canonical session router and seed path. Besides validating the
     # id, this captures references from cold history before returning the index.
     await _v2_card_store_with_media(session_id)
-    page = await asyncio.to_thread(
+    # 技術債 4-4:純查庫(sqlite + blob 存在性),不碰 agent 餵進來的路徑 →
+    # 只需要期限,留在預設 64 格池(理由見 io_guard.run_sqlite_io 的 docstring)。
+    page = await io_guard.run_sqlite_io(
         _media_store().list_session,
         session_id,
         limit=max(1, min(limit, 500)),
         before=cursor,
+        op="media.list_session",
     )
     page["items"] = [_media_wire_item(item) for item in page["items"]]
     return page
@@ -33985,13 +34261,17 @@ async def v2_session_reports(session_id: str, request: Request, media_id: str | 
     _check_auth(request)
     store = await _v2_card_store(session_id)
     refs = session_reports.delivered_refs(list(store.cards.values()))
-    items = await asyncio.to_thread(session_reports.report_manifest, _media_store(), session_id, refs)
+    # report_manifest 會讀報告檔本體(預覽前幾 KB)→ 走檔案 I/O 專用池 + 批次期限。
+    items = await io_guard.run_file_io(
+        session_reports.report_manifest, _media_store(), session_id, refs,
+        op="media.report_manifest")
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
     if media_id is None:
         return JSONResponse({"items": items, "max_preview_bytes": session_reports.MAX_REPORT_BYTES}, headers=headers)
     if not any(item["media_id"] == media_id for item in items):
         raise http_err(404, "REPORT_UNAVAILABLE", "報告未交付到此對話或已不在保留歷史內")
-    opened = await asyncio.to_thread(_media_store().open_media, media_id)
+    opened = await io_guard.run_sqlite_io(
+        _media_store().open_media, media_id, op="media.open_media")
     if opened is None:
         raise http_err(404, "REPORT_UNAVAILABLE", "報告未封存或來源已失效")
     path, _mime, filename = opened
@@ -34003,7 +34283,8 @@ async def v2_artifact_download(media_id: str, request: Request):
     """Serve an archived artifact. External URLs stay external and are never
     fetched by the bridge, so they intentionally have no download endpoint."""
     _check_auth(request)
-    opened = await asyncio.to_thread(_media_store().open_media, media_id)
+    opened = await io_guard.run_sqlite_io(
+        _media_store().open_media, media_id, op="media.open_media")
     if opened is None:
         raise http_err(
             404, "ARTIFACT_UNAVAILABLE",
@@ -40773,6 +41054,13 @@ async def health(agents: int = 0):
            "bg_tasks": len(_BG_TASKS),
            "turns_in_flight": inflight,
            "capabilities": _host_capabilities(),
+           # 技術債 4-4:**檔案 I/O 還通嗎**。`ok: True` 只證明事件圈還在
+           # 轉 —— 2026-11-20 那 17.5 小時裡它一直是 True(不碰檔案的路由
+           # 照樣 3 毫秒回話),所以所有存活指標都說健康。這一欄才是行為
+           # 訊號:`inflight` 貼著 `pool_workers` = 池快被吃光;
+           # `breaker.open` 非空 = 有前綴已經被封(附件會少,不是壞了)。
+           # 純數字 + 前綴雜湊,不含任何路徑字串。
+           "file_io": io_guard.stats(),
            # 釘版 release(lobster-update.sh 落的戳;非釘版部署=無此欄)。
            # 艦隊面板(Appsmith)靠它看「哪台跑哪版、誰落後」。
            "release": _lobster_release()}
