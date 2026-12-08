@@ -124,6 +124,46 @@ class TestCleanupLayer(unittest.TestCase):
                 if os.path.exists(d):
                     __import__("shutil").rmtree(d, ignore_errors=True)
 
+    def test_sweep_skips_dir_whose_owner_is_still_alive(self):
+        """超過 24h 但主人還活著的目錄不准掃(2026-12-08 對抗驗證)。
+
+        mtime 記的是建立那一刻,整夜掛著的 QA roundtrip / 睡醒續跑的套件
+        都會超齡 —— 光看 mtime 會把活人的 sqlite/設定檔從腳下抽走,
+        中途全變 ENOENT 假故障。
+        """
+        import time as _t
+        root = tempfile.gettempdir()
+        live = tempfile.mkdtemp(
+            prefix=f"bridge-test-isolation-{os.getpid()}-", dir=root)
+        try:
+            old = _t.time() - _isolation._STALE_AFTER_SECS - 60
+            os.utime(live, (old, old))
+            _isolation._sweep_stale_isolation_dirs()
+            self.assertTrue(os.path.exists(live),
+                            "主人(本行程)明明活著,地毯被抽走了")
+        finally:
+            __import__("shutil").rmtree(live, ignore_errors=True)
+
+    def test_sweep_still_collects_dir_of_a_dead_owner(self):
+        """主人死了的超齡目錄照收 —— 活人檢查不准變成永久豁免。"""
+        import subprocess
+        import sys as _sys
+        import time as _t
+        child = subprocess.Popen([_sys.executable, "-c", "pass"])
+        child.wait()
+        root = tempfile.gettempdir()
+        dead = tempfile.mkdtemp(
+            prefix=f"bridge-test-isolation-{child.pid}-", dir=root)
+        try:
+            old = _t.time() - _isolation._STALE_AFTER_SECS - 60
+            os.utime(dead, (old, old))
+            _isolation._sweep_stale_isolation_dirs()
+            self.assertFalse(os.path.exists(dead),
+                             "主人早就死了,殭屍目錄卻留著")
+        finally:
+            if os.path.exists(dead):
+                __import__("shutil").rmtree(dead, ignore_errors=True)
+
     def test_own_tmp_removed_at_process_exit(self):
         """端到端:子行程 import 閂 → 正常結束 → 它的 _TMP 要消失。"""
         import subprocess

@@ -28,7 +28,11 @@ import sys
 import tempfile
 
 # ── env 層:所有已知的 production 路徑把手,一次導到 tmp ────────────────
-_TMP = tempfile.mkdtemp(prefix="bridge-test-isolation-")
+# 目錄名帶建立者 pid(bridge-test-isolation-<pid>-<rand>):清潔層的掃帚
+# 據此判斷「主人還活著嗎」—— mtime 只記建立那一刻,整夜掛著的 QA
+# roundtrip / 睡醒續跑的套件都超過 24h,光看 mtime 會把活人的地毯抽走
+# (2026-12-08 對抗驗證)。
+_TMP = tempfile.mkdtemp(prefix=f"bridge-test-isolation-{os.getpid()}-")
 
 _ENV_TMP_DEFAULTS = {
     # bridge.py
@@ -266,6 +270,26 @@ atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
 _STALE_AFTER_SECS = 24 * 3600
 
 
+def _owner_alive(name: str) -> bool:
+    """目錄主人還活著嗎?新式目錄名帶建立者 pid,活著就不碰。
+
+    mtime 不會因為「裡面的檔還在被寫」而更新 —— 24h 不是「沒人在用」的
+    證據。pid 重用的方向是保守的:頂多多留一個殭屍目錄一陣子,不會把
+    活人的 sqlite/設定檔從腳下抽走。舊式目錄名(沒 pid)回 False,退回
+    mtime 規則 —— 它們本來就是 12-07 之前留下的殭屍。
+    """
+    parts = name.split("-")
+    if len(parts) < 5 or not parts[3].isdigit():
+        return False
+    try:
+        os.kill(int(parts[3]), 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True              # EPERM 等 = 有這個行程(別人的);拿不準不刪
+    return True
+
+
 def _sweep_stale_isolation_dirs() -> None:
     root = tempfile.gettempdir()
     cutoff = _time.time() - _STALE_AFTER_SECS
@@ -279,6 +303,8 @@ def _sweep_stale_isolation_dirs() -> None:
         p = os.path.join(root, name)
         if p == _TMP:
             continue
+        if _owner_alive(name):
+            continue             # 主人在線 —— 不管幾歲都不准掃
         try:
             stale = os.path.getmtime(p) < cutoff
         except OSError:
