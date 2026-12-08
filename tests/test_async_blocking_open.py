@@ -82,7 +82,10 @@ SRC = os.path.join(ROOT, "bridge.py")
 #: 15 處路徑可變(session 逐字稿、provider 輸入、上傳)。
 #: 2026-12-05 還掉一處:cc_session_stream 的 transcript 整檔同步讀改走
 #: to_thread 讀尾(技術債 4-2)→ 23 降 22。
-BASELINE = 22
+#: 2026-12-07 還掉一處:`/filediff` 退回「當前內容」那條的 `open(p,"rb")`
+#: 改走 `_fs_offload`(技術債 4-3)→ 22 降 21。那一處吃的是**使用者給的
+#: 任意路徑**,屬於上面分類裡「路徑可變」那 15 處中最糟的一種。
+BASELINE = 21
 
 #: 2026-12-06 凍結。**只准往下調。** 現在的兩處(兩類例外各一):
 #: 1. `pair_revoke` 的 `_account_device_revoke`,被包在 `with _PAIR_LOCK:`
