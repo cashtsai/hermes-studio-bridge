@@ -11022,6 +11022,165 @@ def _fs_path_allowed(p: str, roots: list) -> bool:
     return any(p == r or p.startswith(r + os.sep) for r in roots)
 
 
+# ═════════ 不受信任路徑的解析閘門(技術債 4-3,2026-12-07)═══════════════
+#
+# `/file`、`/filediff`、`/app/v2/fs/list` 三支都收**使用者/app 給的任意
+# 路徑**。原本的順序是:
+#
+#     p = os.path.realpath(os.path.expanduser(path))   # ← 先碰檔案系統
+#     if not allowed(p): 404                            # ← 才檢查准不准
+#
+# 兩個病疊在一起,要分開看:
+#
+#  1. **順序反了(安全面)**。`realpath` 會對路徑的每一段做 `lstat`/
+#     `readlink` —— 也就是說「還沒通過白名單的路徑」已經先被拿去敲檔案
+#     系統了。白名單根本沒機會說不。
+#  2. **解析跑在事件圈上(存活面)**。同步 syscall 直接寫在 `async def`
+#     裡 = 整條事件圈停在那裡。這比執行緒池耗盡更嚴重:池子耗盡只擋
+#     「要碰檔案的端點」,事件圈停住是**所有端點 + 所有 SSE + 看門狗
+#     探活一起停**(「bridge 塞住不是掛掉」整個家族的指紋)。
+#
+# 防線順序刻意與 tests/test_async_blocking_open.py 的結論一致 ——
+# **逾時不是主防線**:`wait_for` 只取消「等待」,底下那條執行緒還是卡在
+# syscall 裡、照樣佔著池子的格子。所以主防線是「根本不要去碰」:
+#
+#   (a) 詞法正規化(`expanduser` + `abspath`,**完全不碰檔案系統**)
+#   (b) 已知虛擬/裝置掛載前綴 → 直接拒(主防線,不靠逾時)
+#   (c) 白名單**詞法**預檢 → 界外就 404,連 realpath 都不做
+#   (d) 真正的 `realpath` 下放 to_thread + wait_for(次防線:讓單一請求
+#       快點失敗並**留下痕跡**,不是用來救池子的)
+#   (e) 解析後**再查一次**掛載前綴與白名單 —— 這才是權威那一道
+#       (symlink 逃逸只有解析後才看得出來,(c) 擋不住)
+#
+# (c) 是刻意**寬**的快篩,不是權威:見 `_fs_lexical_roots` 的 symlink 說明。
+
+#: 不受信任路徑做 realpath / stat 的逾時(秒)。短:這幾支都是互動端點,
+#: 使用者在等畫面,正常的本機 realpath 是微秒級 —— 會跑到秒的只有異常
+#: 掛載(離線網路磁碟、拔掉的裝置)。
+_FS_RESOLVE_TIMEOUT = float(os.environ.get("POCKET_FS_RESOLVE_TIMEOUT") or 5.0)
+
+#: 列目錄的逾時。比上面寬:`_FS_LIST_MAX` 筆各一次 `lstat` 是合法的慢,
+#: 不該跟「掛載點卡死」用同一個尺。
+_FS_LIST_TIMEOUT = float(os.environ.get("POCKET_FS_LIST_TIMEOUT") or 20.0)
+
+
+def _fs_lexical(raw: str) -> str:
+    """`~` 展開 + 詞法絕對化。**不碰檔案系統**(`abspath` 只用 process cwd)。
+
+    刻意不用 realpath:這一步的任務就是「在還沒敲檔案系統之前先有個能比
+    對的字串」。`abspath` 內含 `normpath`,所以 `a/../../etc` 這種 `../`
+    穿越在這裡就收斂掉了、詞法預檢擋得住;symlink 逃逸它看不出來,那留
+    給解析後的權威那一道。
+    """
+    return os.path.abspath(os.path.expanduser(str(raw or "")))
+
+
+def _fs_lexical_roots(raw_roots, roots: list) -> list:
+    """詞法預檢用的「寬版」根目錄 = 解析後的 + 未解析的拼法。
+
+    為什麼要含未解析的拼法:macOS 上 `/tmp` 是指向 `/private/tmp` 的
+    symlink(`/var/folders` → `/private/var/folders` 同理),所以解析後的
+    根目錄是 `/private/tmp`。若只拿它做詞法比對,使用者傳進來的
+    `/tmp/a.png` 會在預檢就被判界外 —— 那是把現在能用的東西弄壞。
+
+    這道門**刻意寬**:它只回答「這條路徑值不值得花一次 realpath」,
+    真正的授權在解析之後(`_fs_resolve_guarded` 的 (e))。寬在這裡是安全
+    的,窄才會出事。
+    """
+    out = list(roots)
+    for raw in raw_roots:
+        lex = os.path.abspath(os.path.expanduser(raw))
+        if lex not in out:
+            out.append(lex)
+    return out
+
+
+def _fs_refuse_virtual_mount(lex: str, what: str, stage: str) -> None:
+    """已知虛擬/裝置掛載點 → 明確拒絕 + 留 log。**不靜默**。
+
+    判斷共用 `media_artifacts._is_virtual_mount`(單一真相)—— 那邊是
+    2026-11-20 卡死 17.5 小時之後補的同一條防線,複製一份遲早分岔。
+    """
+    if not media_artifacts._is_virtual_mount(lex):
+        return
+    _log_event("fs_path_virtual_mount_refused", endpoint=what, stage=stage)
+    raise http_err(403, "FS_PATH_REFUSED",
+                   "這個路徑在裝置/虛擬掛載點底下，不提供讀取")
+
+
+async def _fs_offload(fn, *args, what: str, op: str, timeout: float):
+    """同步檔案系統呼叫下放執行緒 + 逾時。逾時 → 503 + log,**不靜默吞掉**。
+
+    誠實講清楚這道逾時能做什麼、不能做什麼:它讓**這個請求**在時限內失敗
+    並留下痕跡,事件圈不會被它凍住。它**不能**把卡在 syscall 裡的那條
+    執行緒收回來 —— `wait_for` 只取消「等待」。所以同一個死掛載被打夠多
+    次,池子還是會被榨乾;真正擋住那件事的是上面的 (b)/(c)。
+    """
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout)
+    except asyncio.TimeoutError:
+        _log_event("fs_path_timeout", endpoint=what, op=op, timeout_s=timeout)
+        raise http_err(503, "FS_PATH_TIMEOUT",
+                       "檔案系統沒有在時限內回應這個路徑"
+                       "（可能是離線的網路磁碟或裝置掛載點）")
+
+
+async def _fs_resolve_guarded(raw: str, roots: list, lex_roots: list,
+                              *, what: str) -> str:
+    """不受信任的路徑 → realpath,**但先檢查准不准**。見本節開頭的 (a)–(e)。
+
+    回傳解析後的絕對路徑;擋下時直接 raise(404 界外 / 403 掛載點 /
+    503 逾時)。界外一律 404 不是 403 —— 不要讓呼叫端拿錯誤碼探測檔案
+    存不存在(與既有 `/file` 的政策一致)。
+    """
+    lex = _fs_lexical(raw)                                    # (a)
+    _fs_refuse_virtual_mount(lex, what, "lexical")            # (b)
+    if not _fs_path_allowed(lex, lex_roots):                  # (c)
+        raise HTTPException(status_code=404, detail="not found")
+    p = await _fs_offload(os.path.realpath, lex,              # (d)
+                          what=what, op="realpath",
+                          timeout=_FS_RESOLVE_TIMEOUT)
+    _fs_refuse_virtual_mount(p, what, "resolved")             # (e)
+    if not _fs_path_allowed(p, roots):                        # (e)
+        raise HTTPException(status_code=404, detail="not found")
+    return p
+
+
+async def _fs_resolve_workdir(workdir: str, *, what: str) -> str:
+    """Session 工作目錄 → realpath,同樣不在事件圈上解析。
+
+    workdir 不是使用者直接給的(來自 session 設定),但它一樣可能指到
+    離線的網路磁碟或裝置掛載點 —— 「誰給的」決定要不要做授權判斷,
+    不決定它會不會卡住。所以掛載前綴 + 下放 + 逾時照樣要有。
+    """
+    lex = _fs_lexical(workdir or "")
+    _fs_refuse_virtual_mount(lex, what, "lexical")
+    wd = await _fs_offload(os.path.realpath, lex, what=what,
+                           op="realpath_workdir",
+                           timeout=_FS_RESOLVE_TIMEOUT)
+    _fs_refuse_virtual_mount(wd, what, "resolved")
+    return wd
+
+
+#: `/file` 與 `/filediff` 共用的安全根目錄**拼法**(未解析)。
+#: home 以外收的是 agent(含 Claude Code 的 scratchpad)慣常落腳的暫存區,
+#: 否則產生出來的檔案在 app 上只會 404。
+_FILE_SAFE_RAW_ROOTS = ("~", "/tmp", "/private/tmp", "/var/folders")
+
+
+def _file_safe_roots() -> list:
+    """`/file` / `/filediff` 的安全根目錄(解析後,home 在第一個)。
+
+    原本這段在兩支端點裡各抄一份 —— 安全邏輯的複製品遲早分岔,收成一份。
+    """
+    roots: list = []
+    for raw in _FILE_SAFE_RAW_ROOTS:
+        rt = os.path.realpath(os.path.expanduser(raw))
+        if rt not in roots:
+            roots.append(rt)
+    return roots
+
+
 _FS_LIST_MAX = 2000
 
 
@@ -11052,13 +11211,20 @@ async def fs_list(request: Request, path: str = ""):
     _check_auth(request)
     roots = _fs_browse_roots()
     target = (path or "").strip() or roots[0]
-    p = os.path.realpath(os.path.expanduser(target))
-    if not _fs_path_allowed(p, roots):
-        raise HTTPException(status_code=404, detail="not found")
-    if not os.path.isdir(p):
+    p = await _fs_resolve_guarded(target, roots,
+                                  _fs_lexical_roots(("~",), roots),
+                                  what="fs_list")
+    if not await _fs_offload(os.path.isdir, p, what="fs_list", op="isdir",
+                             timeout=_FS_RESOLVE_TIMEOUT):
         raise HTTPException(status_code=400, detail="not a directory")
-    entries = []
-    try:
+
+    def _scan() -> list:
+        """整個 scandir 迴圈在**一條**執行緒裡跑完。
+
+        刻意不是「每筆 `de.stat()` 各 await 一次」:`_FS_LIST_MAX` 是 2000,
+        那會變成 2000 次執行緒來回,比阻塞還慢。一次下放、一道逾時。
+        """
+        out: list = []
         with os.scandir(p) as it:
             for de in it:
                 if de.name.startswith("."):      # 隱藏檔預設不列
@@ -11068,15 +11234,20 @@ async def fs_list(request: Request, path: str = ""):
                     is_dir = de.is_dir(follow_symlinks=False)
                 except OSError:
                     continue
-                entries.append({
+                out.append({
                     "name": de.name, "is_dir": is_dir,
                     "size": 0 if is_dir else st.st_size,
                     "mtime": st.st_mtime,
                     "kind": _fs_entry_kind(de.name, is_dir),
                     "path": de.path,
                 })
-                if len(entries) >= _FS_LIST_MAX:
+                if len(out) >= _FS_LIST_MAX:
                     break
+        return out
+
+    try:
+        entries = await _fs_offload(_scan, what="fs_list", op="scandir",
+                                    timeout=_FS_LIST_TIMEOUT)
     except OSError:
         raise HTTPException(status_code=403, detail="cannot read directory")
     entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
@@ -11102,32 +11273,32 @@ async def serve_file(request: Request, path: str):
             raise http_err(401, "AUTH_INVALID_TOKEN", "invalid bridge token")
     else:
         _check_auth(request)
-    p = os.path.realpath(os.path.expanduser(path))
+    # 安全根目錄 + 解析:白名單(詞法)與掛載點防線都在碰檔案系統**之前**,
+    # 見 `_fs_resolve_guarded`。
+    roots = _file_safe_roots()
+    p = await _fs_resolve_guarded(
+        path, roots, _fs_lexical_roots(_FILE_SAFE_RAW_ROOTS, roots),
+        what="file")
     # 遠端控制台(QR 登入)**唯讀 + 限定目錄**。機主 2026-10-30 拍板:規格
     # 原本要完全擋掉檔案面,但「手機看家中電腦任何檔案」是產品賣點 ——
     # 折衷成只開指定目錄。沒設 `POCKET_CONSOLE_REMOTE_FILE_ROOTS` 就等於
     # 規格原本的行為(一個都不給)。
     # 回 404 而不是 403:不要讓遠端瀏覽器藉錯誤碼**探測檔案存不存在**。
+    # 這道閘現在排在安全根目錄之後(以前在前面)—— 界外的路徑兩條都回
+    # 404,對呼叫端沒有差別,而把它排在解析後才能拿到 realpath 比對。
     if _token_scope(_request_token(request)) == CONSOLE_REMOTE_SCOPE \
             and not _console_remote_file_ok(p):
         _log_event("console_remote_file_denied")
         raise HTTPException(status_code=404, detail="not found")
-    roots = [os.path.realpath(os.path.expanduser("~"))]
-    # Agents (incl. Claude Code's scratchpad) often emit files under the system
-    # temp dirs; allow those too so generated artifacts render instead of 404ing.
-    for t in ("/tmp", "/private/tmp", "/var/folders"):
-        rt = os.path.realpath(t)
-        if rt not in roots:
-            roots.append(rt)
-    if not any(p == r or p.startswith(r + os.sep) for r in roots):
-        raise HTTPException(status_code=404, detail="not found")
+    is_file = await _fs_offload(os.path.isfile, p, what="file", op="isfile",
+                                timeout=_FS_RESOLVE_TIMEOUT)
     if getattr(request.state, "console_remote", False) is True:
-        if not os.path.isfile(p):
+        if not is_file:
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(p, filename=os.path.basename(p), headers={
             "Cache-Control": "no-store", "Content-Security-Policy": "sandbox; default-src 'none'",
             "X-Content-Type-Options": "nosniff"})
-    if os.path.isfile(p):
+    if is_file:
         # Compatibility traffic also protects the file from disappearing after
         # this response. Session-aware callers use the v2 media index instead.
         try:
@@ -11184,7 +11355,12 @@ async def serve_filediff(request: Request, path: str):
     unified）＋ `files[]` 變更檔清單，app 的多檔選單直接吃；目錄乾淨或
     不在 repo 裡 → 404 人話（目錄沒有「當前內容」可退）。"""
     _check_auth(request)
-    p = os.path.realpath(os.path.expanduser(path))
+    # 與 `/file` 同一套:白名單與掛載點防線排在碰檔案系統之前,共用
+    # `_file_safe_roots()`(以前兩支各抄一份根目錄組裝)。
+    roots = _file_safe_roots()
+    p = await _fs_resolve_guarded(
+        path, roots, _fs_lexical_roots(_FILE_SAFE_RAW_ROOTS, roots),
+        what="filediff")
     # 遠端控制台(QR 登入)**唯讀 + 限定目錄**。機主 2026-10-30 拍板:規格
     # 原本要完全擋掉檔案面,但「手機看家中電腦任何檔案」是產品賣點 ——
     # 折衷成只開指定目錄。沒設 `POCKET_CONSOLE_REMOTE_FILE_ROOTS` 就等於
@@ -11194,19 +11370,17 @@ async def serve_filediff(request: Request, path: str):
             and not _console_remote_file_ok(p):
         _log_event("console_remote_file_denied")
         raise HTTPException(status_code=404, detail="not found")
-    roots = [os.path.realpath(os.path.expanduser("~"))]
-    for t in ("/tmp", "/private/tmp", "/var/folders"):
-        rt = os.path.realpath(t)
-        if rt not in roots:
-            roots.append(rt)
-    if (not any(p == r or p.startswith(r + os.sep) for r in roots)
-            or not (os.path.isfile(p) or os.path.isdir(p))):
+    is_dir = await _fs_offload(os.path.isdir, p, what="filediff", op="isdir",
+                               timeout=_FS_RESOLVE_TIMEOUT)
+    if not is_dir and not await _fs_offload(
+            os.path.isfile, p, what="filediff", op="isfile",
+            timeout=_FS_RESOLVE_TIMEOUT):
         raise HTTPException(status_code=404, detail="not found")
 
     # Preserve native rename display; a scoped diff must not include a rename's old content from outside the root.
     scoped = getattr(getattr(request, "state", None), "console_remote", False) is True
     diff_opts = ("--no-ext-diff", "--no-textconv", "--no-renames") if scoped else ()
-    if os.path.isdir(p):
+    if is_dir:          # 上面已經問過一次,不要再 stat 一遍(而且那次沒下放)
         rc, top = await _git_capture("git", "-C", p, "rev-parse", "--show-toplevel")
         if rc != 0 or not top.strip():
             raise HTTPException(status_code=404, detail="目錄不在 git repo 裡，沒有 diff 可看")
@@ -11245,10 +11419,19 @@ async def serve_filediff(request: Request, path: str):
         return {"kind": "diff", "path": p, "text": diff}
     # No pending diff (already committed / untracked / not a repo) → current
     # content so "看檔案" still works. Reject binaries by a NUL sniff.
-    try:
+
+    def _read_head() -> bytes:
         with open(p, "rb") as f:
-            head = f.read(200_000)
-    except Exception as e:  # noqa: BLE001
+            return f.read(200_000)
+
+    # 這支以前是事件圈上的同步 `open()` + `read()` —— 正是 2026-11-20 把 20
+    # 條檔案 I/O 執行緒全卡住的那個 syscall,而且吃的是使用者給的路徑。
+    # 只收 OSError:原本寫 `except Exception` 會把下放後的逾時 503 一起
+    # 吞成 500,等於把「檔案系統沒回應」偽裝成「程式壞了」。
+    try:
+        head = await _fs_offload(_read_head, what="filediff", op="read",
+                                 timeout=_FS_RESOLVE_TIMEOUT)
+    except OSError as e:
         raise HTTPException(status_code=500, detail=str(e)[:200])
     if b"\x00" in head:
         raise HTTPException(status_code=415, detail="binary file")
@@ -11290,7 +11473,8 @@ async def _session_git_root(wd: str, workdir: str) -> str:
     # Never return the diagnostic (it can include private absolute paths).
     if "Permission denied" in out or "Operation not permitted" in out or "dubious ownership" in out:
         raise http_err(403, "WORKDIR_FORBIDDEN", "無權讀取工作目錄")
-    if not os.path.isdir(wd):
+    if not await _fs_offload(os.path.isdir, wd, what="session_git_root",
+                             op="isdir", timeout=_FS_RESOLVE_TIMEOUT):
         raise http_err(404, "WORKDIR_NOT_FOUND", "找不到工作目錄")
     if "not a git repository" in out.lower():
         raise http_err(404, "NOT_GIT_REPO", "工作目錄不是 Git 儲存庫")
@@ -11304,19 +11488,34 @@ async def _session_workdir_diff(workdir: str, path: str) -> dict:
     untracked 的新檔用 no-index 對 /dev/null 合成 new-file diff,app 端一樣
     有 +行綠可看(/filediff 這種情況只退回全文,是 #38 驗收的缺口)。
     回 {path, workdir, diff, truncated};diff 為空字串 = 該檔沒有待定變更。"""
-    wd = os.path.realpath(os.path.expanduser(workdir or ""))
+    wd = await _fs_resolve_workdir(workdir, what="session_diff")
     top = await _session_git_root(wd, workdir)
     raw = os.path.expanduser(path or "")
     if not raw:
         raise HTTPException(status_code=400, detail="path required")
-    p = os.path.realpath(raw if os.path.isabs(raw) else os.path.join(wd, raw))
+    # `path` 是**使用者給的**(query param),所以掛載點防線要擋在解析之前
+    # —— 與 /file 那三支同一個病(技術債 4-3)。
+    #
+    # 這裡**刻意不做**「白名單詞法預檢」那一步。那三支的預檢之所以安全,
+    # 是因為它們的允許範圍大(家目錄 + 暫存區)、而且把未解析的拼法也收
+    # 進去了,寬得起。這裡的範圍是**單一個 session 工作目錄**,詞法預檢
+    # 等於要求「路徑拼法上就得在 workdir 底下」—— 那會把「workdir 外的
+    # symlink 指回 workdir 內」這種現在可用的情況弄壞。防卡死靠掛載前綴 +
+    # 下放 + 逾時就夠了;圈死在 workdir 內的授權判斷照舊只在解析後做。
+    lex = _fs_lexical(raw if os.path.isabs(raw) else os.path.join(wd, raw))
+    _fs_refuse_virtual_mount(lex, "session_diff", "lexical")
+    p = await _fs_offload(os.path.realpath, lex, what="session_diff",
+                          op="realpath", timeout=_FS_RESOLVE_TIMEOUT)
+    _fs_refuse_virtual_mount(p, "session_diff", "resolved")
     if p != wd and not p.startswith(wd + os.sep):
         raise HTTPException(status_code=400, detail="path 不在 session 工作目錄內")
     rel = os.path.relpath(p, top)
     rc2, out = await _git_capture("git", "--literal-pathspecs", "-C", top, "diff",
                                   "--no-ext-diff", "--no-textconv", "--no-renames", "HEAD", "--", rel)
     diff = out if rc2 == 0 else ""
-    if not diff and os.path.isfile(p):
+    if not diff and await _fs_offload(os.path.isfile, p, what="session_diff",
+                                      op="isfile",
+                                      timeout=_FS_RESOLVE_TIMEOUT):
         # tracked 且乾淨 vs untracked 新檔:porcelain 分辨;新檔合成 no-index
         # diff(它的 rc=1 是「有差異」,不是錯)。
         rcs, st = await _git_capture("git", "--literal-pathspecs", "-C", top, "status", "--porcelain",
@@ -11372,7 +11571,12 @@ async def _v2_diff_workdir(session_id, request):
     else:
         raise http_err(400, "UNSUPPORTED_PROVIDER", "這個 session 沒有工作目錄")
     if getattr(getattr(request, "state", None), "console_remote", False) is True:
-        if not wd or not os.path.isabs(wd) or not _console_remote_file_ok(os.path.realpath(wd)):
+        # `os.path.isabs` 純詞法、不碰檔案系統,先擋掉最便宜的那一類;
+        # 真正的解析走共用閘門(以前是事件圈上直接 realpath)。
+        if not wd or not os.path.isabs(wd):
+            raise http_err(403, "SCOPE_FORBIDDEN", "此工作目錄未開放")
+        if not _console_remote_file_ok(
+                await _fs_resolve_workdir(wd, what="v2_diff_workdir")):
             raise http_err(403, "SCOPE_FORBIDDEN", "此工作目錄未開放")
     return wd
 
@@ -11390,7 +11594,7 @@ async def _session_workdir_changes(workdir: str) -> dict:
     什麼」—— 得先知道有哪些檔。這支補上缺的那一半:`git status --porcelain` 整理
     成清單,前端拿它列檔案,再逐檔打 `/diff` 看內容。
     """
-    wd = os.path.realpath(os.path.expanduser(workdir or ""))
+    wd = await _fs_resolve_workdir(workdir, what="session_changes")
     root = await _session_git_root(wd, workdir)
     rc, out = await _git_capture("git", "--literal-pathspecs", "-C", wd, "status",
                                  "--porcelain=v1", "-z", "--no-renames", "-uall", "--", ".")
