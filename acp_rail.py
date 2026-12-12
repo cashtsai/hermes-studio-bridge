@@ -22,7 +22,9 @@ provider 出現再抽共用層(三點成線)」。opencode 就是第三家 —�
 必要:`_bin_path()`、`_spawn_argv(binp)`、`_no_binary_message()`
 選用:`_spawn_env()`、`_spawn_cwd()`、`_stderr_log_path()`、
 `_initialize_params()`、`_connected_fields(init)`、`_on_proc_reset()`、
-`_on_update_frame(sid, update)`(load replay 擷取等)。
+`_on_update_frame(sid, update)`(load replay 擷取等)、
+`_on_notification(method, frame)`(非 session/update 通知;MSP 事件流)、
+`_stream_limit()`(reader limit;MSP 單幀 >64 KiB 時必須調大)。
 
 子類**不要**覆寫泵本體(_read_loop/_call_locked/_answer_server_request)——
 那正是這個檔案存在的理由。協定層的教訓都釘在這裡:
@@ -134,6 +136,25 @@ class AcpProcessClient:
         on_update 同款毒丸隔離),但會留 log。
         """
 
+    def _on_notification(self, method: str, frame: dict) -> None:
+        """非 `session/update` 通知的掛鉤(預設:照舊丟掉)。
+
+        ACP 系(grok/opencode)的通知只有 session/update 一種有用,其餘
+        刻意不接(進度 metadata,接了就有維護債)—— 預設 pass 保存這個
+        行為。MSP 系(muse)的整個事件流(item/*、turn/*、approval/*)
+        都走通知,子類覆寫這裡來接。丟例外不會斷流(與 _on_update_frame
+        同款毒丸隔離),但會留 log。
+        """
+
+    def _stream_limit(self) -> int:
+        """子程序 stdout 的 asyncio reader limit(bytes)。
+
+        預設 2**16 = asyncio 自己的預設(64 KiB)—— grok/opencode 行為
+        bit-for-bit 不變。MSP 的單幀可達 10 MiB(實測 >64 KiB),超過
+        limit 的行會讓 readline 丟例外 → 靜默斷流,所以 muse 必須調大。
+        """
+        return 2 ** 16
+
     # ── 便利 ──
 
     def _err(self, message: str, code: str = "", retryable: bool = False):
@@ -175,7 +196,8 @@ class AcpProcessClient:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=stderr_to,
-                    env=self._spawn_env(), cwd=cwd)
+                    env=self._spawn_env(), cwd=cwd,
+                    limit=self._stream_limit())
             except FileNotFoundError:
                 raise self._err(self._no_binary_message(), code="NO_BINARY")
             self._on_proc_reset()
@@ -249,8 +271,15 @@ class AcpProcessClient:
                     # server→client 請求(session/request_permission 等)。
                     asyncio.get_running_loop().create_task(
                         self._answer_server_request(proc, f))
-                # 其餘通知刻意不接:它們是進度 metadata,各家擴展會長新型別,
-                # 接了就有維護債(能力一律從 initialize feature-detect)。
+                elif method:
+                    # 其餘通知預設不接(進度 metadata,各家擴展會長新型別,
+                    # 接了就有維護債)—— 但給子類一個掛鉤:MSP(muse)的
+                    # 事件流全走通知,不接就什麼都收不到。
+                    try:
+                        self._on_notification(method, f)
+                    except Exception as e:  # noqa: BLE001 — 旁聽不准斷流
+                        self._log(f"{self._log_prefix}_notification_hook_error",
+                                  method=method[:60], error=str(e)[:160])
         except Exception:  # noqa: BLE001 — 斷線走同一條清理路
             pass
         finally:
