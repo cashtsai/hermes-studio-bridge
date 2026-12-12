@@ -34764,9 +34764,11 @@ async def _mu_input_run(key: str, session_id: str, body: dict,
                 mime = (a.get("mime") or mimetypes.guess_type(path)[0]
                         or "image/png")
                 try:
-                    with open(path, "rb") as fh:
-                        blocks.append({"type": "image", "mimeType": mime,
-                                       "data": base64.b64encode(fh.read()).decode()})
+                    def _read_b64(p=path):
+                        with open(p, "rb") as fh:
+                            return base64.b64encode(fh.read()).decode()
+                    blocks.append({"type": "image", "mimeType": mime,
+                                   "data": await asyncio.to_thread(_read_b64)})
                 except OSError as _exc:
                     _log_exc("_mu_input_core.image", _exc, expected=True)
                     note_paths.append(path)
