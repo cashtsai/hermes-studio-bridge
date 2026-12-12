@@ -9,7 +9,7 @@
 > 入庫於 docs/muse-probe/。
 
 # MUSE (MSP) PROVIDER — PROTOCOL ARCHITECTURE REPORT
-Code grounding verified against the worktree copy at /Users/xcash/BuildLocal/hsb-muse (acp_rail.py, grok_sdk.py, gemini_provider.py:761 AntigravityClient, bridge.py:32057 _gm_normalize_options, bridge.py:27915-28015 _oc_approval_record/_oc_approval_upsert/_oc_approval_mark, bridge.py:27835 _OC_APPROVAL_LIST_METHODS reseed pattern, bridge.py:31165-31195 reseed-on-connect).
+Code grounding verified against the worktree copy at /Users/you/BuildLocal/hsb-muse (acp_rail.py, grok_sdk.py, gemini_provider.py:761 AntigravityClient, bridge.py:32057 _gm_normalize_options, bridge.py:27915-28015 _oc_approval_record/_oc_approval_upsert/_oc_approval_mark, bridge.py:27835 _OC_APPROVAL_LIST_METHODS reseed pattern, bridge.py:31165-31195 reseed-on-connect).
 
 ════════════════════════════════════════════
 ## 1. MSP DOSSIER (merged authoritative reference)

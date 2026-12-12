@@ -346,5 +346,84 @@ class GrokOpsBehaviorTest(unittest.TestCase):
                             "切滿的窗口要丟掉最舊一則(可能是半句話)")
 
 
+class MuseOpsBehaviorTest(unittest.TestCase):
+    """muse(S8)三個 op 的實際行為 —— 名錄層與 gemini/grok 同形,逐條釘住。
+
+    config_read/config_write 刻意不在表上(見 _V2_OPS_KNOWN_GAPS:MSP 無
+    byte 實證的 per-session 設定面,全域走 /app/v1/muse/config)。"""
+
+    def setUp(self):
+        import muse_sdk
+        self.mu = muse_sdk
+        self._dir = tempfile.mkdtemp(prefix="mu-ops-")
+        self.p1 = patch.object(muse_sdk, "_STATE_DIR", self._dir)
+        self.p2 = patch.object(muse_sdk, "_SESSIONS_FILE",
+                               os.path.join(self._dir, "sessions.json"))
+        self.p1.start(); self.p2.start()
+        muse_sdk.remember_session("k1", "sid-1", title="原名")
+
+    def tearDown(self):
+        self.p1.stop(); self.p2.stop()
+
+    def test_matrix_has_muse_for_all_three_ops(self):
+        for op in ("rename", "archive", "history"):
+            self.assertIn("muse", bridge._V2_SESSION_OPS[op],
+                          f"muse 的 {op} 不見了 —— UI 的入口會變死按鈕")
+
+    def test_rename_changes_title_only(self):
+        row = self.mu.rename_session("k1", "新名字")
+        self.assertEqual(row["title"], "新名字")
+        self.assertEqual(row["id"], "k1", "muse 的身分是 key,改名不得搬鍵")
+        self.assertIsNone(self.mu.rename_session("nope", "x"))
+
+    def test_archive_hides_from_list_but_keeps_the_row(self):
+        self.mu.set_archived("k1", True)
+        self.assertEqual(self.mu.list_sessions(), [], "封存後不該列出")
+        self.assertIsNotNone(self.mu.get_session("k1"), "但名錄列要還在")
+        self.mu.set_archived("k1", False)
+        self.assertEqual(len(self.mu.list_sessions()), 1, "復原要回得來")
+
+    def test_history_page_shape_matches_cc2(self):
+        for i in range(10):
+            self.mu.transcript_append("k1", "user", f"msg-{i}")
+        page = self.mu.transcript_page("k1", limit=3, offset=0)
+        self.assertEqual(set(page), {"messages", "more", "total"})
+        self.assertEqual(page["total"], 10)
+        self.assertEqual([m["content"] for m in page["messages"]],
+                         ["msg-7", "msg-8", "msg-9"], "offset=0 是最新一頁,舊→新")
+        self.assertTrue(page["more"])
+        tail = self.mu.transcript_page("k1", limit=5, offset=8)
+        self.assertEqual([m["content"] for m in tail["messages"]],
+                         ["msg-0", "msg-1"])
+        self.assertFalse(tail["more"], "翻到底要說到底了")
+
+    def test_history_op_serves_transcript_only(self):
+        """muse 的 history 分頁權威是 bridge 逐字稿 —— MSP 的 view/page 形狀
+        未經 byte 實證,統一路由**不碰**原生路(probe 紀律;_mu_op_history
+        docstring 記了這個決定)。"""
+        import asyncio
+        for i in range(3):
+            self.mu.transcript_append("k1", "user", f"m{i}")
+
+        class _Req:
+            headers = {"authorization": "Bearer test-unit-token"}
+            query_params = {"limit": "10", "offset": "0"}
+
+        page = asyncio.run(bridge._mu_op_history("k1", _Req()))
+        self.assertEqual([m["content"] for m in page["messages"]],
+                         ["m0", "m1", "m2"])
+        self.assertNotIn("source", page, "沒有 native 路,不准標 source")
+
+    def test_history_op_empty_session(self):
+        import asyncio
+
+        class _Req:
+            headers = {"authorization": "Bearer test-unit-token"}
+            query_params = {"limit": "10", "offset": "0"}
+
+        page = asyncio.run(bridge._mu_op_history("never-spoke", _Req()))
+        self.assertEqual(page, {"messages": [], "more": False, "total": 0})
+
+
 if __name__ == "__main__":
     unittest.main()
