@@ -80,8 +80,12 @@ _SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$")
 
 #: session 蒸發(muse 端查無此 session)→ 同 bridge key 換新 sid 續命。
 _EVAPORATED_CODES = ("-32020", "-32024", "-32011")
-#: 重連重放(同 commandId)的 rail/協定碼。
-_REPLAY_CODES = ("TIMEOUT", "PROCESS_LOST", "-32039")
+#: 重連重放(同 commandId)的 rail/協定碼。-32039 daemonDraining 與
+#: -32010 capabilityRequired 必須**先收掉行程**再重放:draining 的 host
+#: 不會因重送而好轉,capability grant 只在握手發生(spec §1.8)。
+_REPLAY_CODES = ("TIMEOUT", "PROCESS_LOST", "-32039", "-32010")
+#: 重放前要 _drop_proc 的碼(行程還活著但不能再用)。
+_DROP_BEFORE_REPLAY = ("-32039", "-32010")
 #: 退避重試(同 commandId)的協定碼:-32001 overloaded、-32031 backpressured。
 _BACKOFF_CODES = ("-32001", "-32031")
 
@@ -438,6 +442,9 @@ class MuseClient(acp_rail.AcpProcessClient):
         super().__init__(log=log)
         self._loaded: set[str] = set()      # 本行程已 start/resume 的 sid
         self._ready = False                 # initialized 通知已送(本行程)
+        #: config 端點讀的「實際用的身分」(grok_sdk 同名欄位;握手成功後
+        #: 更新)—— 兩個引擎都要有,bridge 不 getattr 猜。
+        self.auth_used = ""
         self._last_exit: int | None = None  # 上一顆行程的退出碼(exit-5 偵測)
         #: turnId → Future(turn 終局 waiter;fresh turn 先以 commandId 註冊,
         #: ack 回來再 re-key —— queued submit 的 turnId 可能不同)。
@@ -518,8 +525,10 @@ class MuseClient(acp_rail.AcpProcessClient):
             self._log("muse_schema_fingerprint_mismatch",
                       got=fp[:80], expected=_EXPECTED_FINGERPRINT[:80])
         info = (init or {}).get("serverInfo") or {}
+        self.auth_used = auth_state()["method"]   # 握手成功 = 身分已生效
         return {"version": str(info.get("version") or ""),
                 "fingerprint_match": match,
+                "auth": self.auth_used or "(none)",
                 "provider": load_config().get("provider") or "(cli-default)"}
 
     def _on_proc_reset(self) -> None:
@@ -554,6 +563,9 @@ class MuseClient(acp_rail.AcpProcessClient):
             if e.code in ("TIMEOUT", "PROCESS_LOST") and self._last_exit == 5:
                 raise self._err(GATE_MSG, code="GATE_OFF")
             raise
+        # 連上了 → 舊退出碼證據作廢。不清的話,之後一次單純的 spawn 逾時
+        # 會撿到陳年的 exit 5 而誤報 GATE_OFF(把人指去修錯的東西)。
+        self._last_exit = None
         if self._ready:
             return
         if not await self._notify_initialized():
@@ -595,6 +607,7 @@ class MuseClient(acp_rail.AcpProcessClient):
         cmd = command_id or uuid7()
         p = {**params, "commandId": cmd}
         replayed = False
+        resumed = False
         backoffs = 0
         while True:
             try:
@@ -603,8 +616,29 @@ class MuseClient(acp_rail.AcpProcessClient):
                 code = str(e.code)
                 if code in _REPLAY_CODES and not replayed:
                     replayed = True
+                    if code in _DROP_BEFORE_REPLAY and self.alive():
+                        # draining/缺能力授權的 host 再送也沒用 —— 收掉
+                        # 行程,讓下一輪 msp() 重新 spawn + 握手後才重放。
+                        await self._drop_proc()
                     self._log("muse_cmd_replay", method=method,
                               command=cmd[:12], code=code)
+                    continue
+                if (code == "-32024" and not resumed
+                        and method not in ("session/resume", "session/start")
+                        and str(p.get("sessionId") or "")):
+                    # sessionNotLoaded:重連後的新 host 還沒載這條 session
+                    # (_on_proc_reset 清 _loaded,但重放不走 ensure_session)
+                    # —— spec §1.8:session/resume 後**同 commandId** 重試
+                    # 一次。resume 自己失敗(真蒸發)就讓它傳播,呼叫端的
+                    # 下一輪 ensure_session 會換新 sid 續命。
+                    resumed = True
+                    sid = str(p.get("sessionId") or "")
+                    self._log("muse_cmd_resume_retry", method=method,
+                              command=cmd[:12], session=sid[:12])
+                    await self._cmd("session/resume",
+                                    {"sessionId": sid, "excludeItems": True},
+                                    timeout=_SPAWN_TIMEOUT)
+                    self._loaded.add(sid)
                     continue
                 if code in _BACKOFF_CODES and backoffs < 3:
                     delay = 0.5 * (2 ** backoffs) + random.uniform(0, 0.25)
@@ -856,8 +890,11 @@ class MuseClient(acp_rail.AcpProcessClient):
             text = str(p.get("delta") or "")
             if not text or str(p.get("field") or "text") != "text":
                 return
-            if kind == "userMessage":
-                return                        # 自己的輸入 echo,不當回覆串
+            if kind in ("userMessage", "reminderChild"):
+                # userMessage = 自己的輸入 echo;reminderChild = reminder-
+                # agent 的內部循環(spec §5.3 點名的噪音,exec 引擎同款過濾)
+                # —— 都不准外流成使用者看得到的回覆正文。
+                return
             if kind == "reasoning":
                 self._emit(sid, {"type": "turn_thought", "text": text})
             else:
@@ -1048,7 +1085,11 @@ class MuseExecClient:
                             "或設 POCKET_MUSE_BIN)", code="NO_BINARY")
         row = get_session(key)
         if row is None:
-            row = remember_session(key, f"muse-pending:{key}")
+            # cwd 一定要落名錄:exec 實際跑在 _DEFAULT_CWD,名錄缺 cwd 的話
+            # bridge 的附件掃描根目錄會漏掉工作區(media_cards_attached
+            # cards=0 的靜默病)。
+            row = remember_session(key, f"muse-pending:{key}",
+                                   cwd=_DEFAULT_CWD)
         return str(row["acp_sid"])
 
     def acp_to_key(self, acp_sid: str) -> str | None:
@@ -1234,7 +1275,7 @@ class MuseExecClient:
         if str(row.get("acp_sid") or "") == real:
             return
         remember_session(key, real, title=str(row.get("title") or ""),
-                         cwd=str(row.get("cwd") or ""))
+                         cwd=str(row.get("cwd") or "") or _DEFAULT_CWD)
         self._log("muse_exec_sid_bound", key=key[:32], sid=real[:12])
 
     # ── 中斷/清理 ──
@@ -1271,7 +1312,14 @@ def backend() -> str:
 def make_client(log=None):
     """依 POCKET_MUSE_BACKEND 選引擎 —— 兩個 client 門面相同,bridge 只認
     這個工廠,不認具體類別(gemini/agy 前例)。"""
-    if backend() == "exec":
+    b = backend()
+    raw = (os.environ.get("POCKET_MUSE_BACKEND") or "").strip().lower()
+    if raw and raw not in ("serve", "exec"):
+        # 寬容解析要留痕:設了 exec 打成 exce 卻安靜跑 serve,日誌裡
+        # 什麼都查不到 —— 這正是「壞值降級要有 hint」鐵則防的病。
+        (log or (lambda *_a, **_k: None))(
+            "muse_config_bad_backend", value=raw[:40], using=b)
+    if b == "exec":
         return MuseExecClient(log=log)
     return MuseClient(log=log)
 

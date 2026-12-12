@@ -223,6 +223,24 @@ class FailureTextTest(unittest.TestCase):
         self.assertIn("weird explosion xyz", bridge._muse_failure_text(e),
                       "認不出的錯誤不准吞 —— 原始訊息是唯一線索")
 
+    def test_session_gone_and_capability_rules_present(self):
+        for code, kind in (("-32024", "session_gone"),
+                           ("-32020", "session_gone"),
+                           ("-32010", "capability")):
+            e = muse_sdk.MuseError("x", code=code)
+            self.assertEqual(bridge._muse_failure_kind(e), kind, code)
+            self.assertNotIn("Muse 回合失敗", bridge._muse_failure_text(e),
+                             f"{code} 要有 hint,不是 raw fallback")
+
+    def test_bare_buzai_in_server_message_is_not_no_binary(self):
+        """needle「不在」太寬:server 的 TurnError 只要含這兩個常用字
+        (「檔案不在」…)就會叫人去重裝一個明明在跑的 CLI。"""
+        e = muse_sdk.MuseError("檔案不在,讀不到", code="TURN_FAILED")
+        self.assertNotEqual(bridge._muse_failure_kind(e), "no_binary")
+        e2 = muse_sdk.MuseError("muse CLI 不在這台主機(brew install …)",
+                                code="NO_BINARY")
+        self.assertEqual(bridge._muse_failure_kind(e2), "no_binary")
+
     def test_every_rule_hint_is_actionable(self):
         """守門的守門:表上每一條 hint 至少 12 字,且不是裸錯誤碼。"""
         for kind, needles, msg in bridge._MU_FAILURE_RULES:
@@ -253,6 +271,57 @@ class CapsDeclarationTest(unittest.TestCase):
         self.assertIn("installed", avail["muse"])
         self.assertTrue(avail["muse"]["logged_in"],
                         "muse 沒有登入牆(spec §5.4),logged_in 恆 True")
+
+
+class ConfigEndpointTest(unittest.TestCase):
+    def test_config_get_works_with_default_serve_client(self):
+        """serve 引擎(預設)也要有 auth_used —— 之前只有 exec 引擎有,
+        預設部署一開設定面板就 AttributeError 500(端點整個死著,
+        而測試全綠 —— 因為沒有測試打過它)。"""
+        self.assertTrue(hasattr(muse_sdk.MuseClient(), "auth_used"))
+        from fastapi.testclient import TestClient
+        http = TestClient(bridge.app)
+        env = dict(os.environ)
+        env.pop("POCKET_MUSE_BACKEND", None)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(bridge, "MUSE", muse_sdk.MuseClient()):
+            r = http.get("/app/v1/muse/config",
+                         headers={"Authorization": "Bearer test-unit-token"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["auth_used"], "")
+        self.assertEqual(body["backend"], "serve")
+
+
+class ApprovalRefetchTest(unittest.TestCase):
+    """_mu_approval_meta_for 的兩種「沒拿到 meta」必須分得開:
+    refetch 失敗(TUI 佔用/overloaded)= 暫時查不到 → 503 可重試;
+    listPending 成功但查無此筆 = 真的不在了 → None(呼叫端才可標 expired)。
+    混為一談會把永不過期的 durable 審批誤標 expired(spec §1.6)。"""
+
+    def test_refetch_failure_raises_503_not_none(self):
+        async def boom(key):
+            raise muse_sdk.MuseError(
+                "這條 Muse session 正被另一個客戶端佔用",
+                code="SESSION_IN_USE")
+        row = {"session_id": "muse:k1"}
+        with patch.object(bridge.MUSE, "ensure_session", boom, create=True):
+            with self.assertRaises(Exception) as ctx:
+                asyncio.run(bridge._mu_approval_meta_for("mu-x1", row))
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 503,
+                         "暫時連不上要 503 可重試,不是 None → expired")
+
+    def test_genuinely_absent_returns_none(self):
+        async def ok(key):
+            return "sid-1"
+
+        async def listp(method, params, timeout=None):
+            return {"approvals": [], "userInputs": []}
+        row = {"session_id": "muse:k1"}
+        with patch.object(bridge.MUSE, "ensure_session", ok, create=True), \
+                patch.object(bridge.MUSE, "msp", listp, create=True):
+            meta = asyncio.run(bridge._mu_approval_meta_for("mu-x2", row))
+        self.assertIsNone(meta, "listPending 查過且不在 → None(可標 expired)")
 
 
 class CardSourceTest(unittest.TestCase):

@@ -289,6 +289,25 @@ class NoBinaryTest(ExecBase):
             self.assertFalse(self.client.configured())
 
 
+class RegistryCwdTest(ExecBase):
+    """exec 實際跑在 _DEFAULT_CWD —— 名錄缺 cwd 的話,bridge 的附件掃描
+    根目錄(_media_session_cwd)會漏掉工作區,agent 寫的檔案永遠掛不上卡
+    (media_cards_attached cards=0 的靜默病)。"""
+
+    def test_ensure_session_records_workspace_cwd(self):
+        asyncio.run(self.client.ensure_session("k1"))
+        self.assertEqual(muse_sdk.get_session("k1")["cwd"],
+                         muse_sdk._DEFAULT_CWD)
+
+    def test_record_sid_defaults_cwd_to_workspace(self):
+        muse_sdk.remember_session("k1", "muse-pending:k1")   # 舊名錄無 cwd
+        self.read_turn(echo_turn_lines(), sid="muse-pending:k1", key="k1")
+        row = muse_sdk.get_session("k1")
+        self.assertEqual(row["acp_sid"], SID)
+        self.assertEqual(row["cwd"], muse_sdk._DEFAULT_CWD,
+                         "真 sid 綁定時要補上工作區 cwd")
+
+
 class BackendFactoryTest(unittest.TestCase):
     def test_backend_default_and_tolerant_parsing(self):
         with patch.dict(os.environ, {}, clear=False):
@@ -306,6 +325,22 @@ class BackendFactoryTest(unittest.TestCase):
                                   muse_sdk.MuseExecClient)
         with patch.dict(os.environ, {"POCKET_MUSE_BACKEND": "serve"}):
             self.assertIsInstance(muse_sdk.make_client(), muse_sdk.MuseClient)
+
+    def test_bad_backend_value_logs_with_hint(self):
+        """壞值照寬容解析回 serve,但**必須留痕** —— 否則「設了 exec
+        (打錯字)卻一直跑 serve」在日誌裡完全查不到原因。"""
+        logs = []
+        with patch.dict(os.environ, {"POCKET_MUSE_BACKEND": "exce"}):
+            client = muse_sdk.make_client(
+                log=lambda ev, **kw: logs.append((ev, kw)))
+        self.assertIsInstance(client, muse_sdk.MuseClient)
+        self.assertEqual(logs, [("muse_config_bad_backend",
+                                 {"value": "exce", "using": "serve"})])
+        # 合法值不留痕(不洗版)
+        logs.clear()
+        with patch.dict(os.environ, {"POCKET_MUSE_BACKEND": "exec"}):
+            muse_sdk.make_client(log=lambda ev, **kw: logs.append((ev, kw)))
+        self.assertEqual(logs, [])
 
 
 if __name__ == "__main__":

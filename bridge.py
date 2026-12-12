@@ -34129,7 +34129,15 @@ _MU_FAILURE_RULES = (
     ("unavailable", ("process_lost", "-32039", "daemondraining",
                      "connection refused", "unavailable"),
      "Muse 行程斷線或正在收攤 —— bridge 會自動重連,過一下再試。"),
-    ("no_binary", ("no_binary", "不在"),
+    ("capability", ("-32010", "capabilityrequired"),
+     "Muse 連線缺能力授權 —— bridge 會重新握手重試,稍後再送一次。"),
+    ("session_gone", ("-32024", "-32020", "sessionnotloaded",
+                      "sessionnotfound"),
+     "Muse 端查無這條 session —— 再送一次,bridge 會自動接回或"
+     "開新 session 續命。"),
+    # needle 刻意用全句「不在這台主機」:裸「不在」會把任何含這兩字的
+    # server 錯誤(「檔案不在」…)誤判成未安裝,叫人白裝一次 CLI。
+    ("no_binary", ("no_binary", "不在這台主機"),
      "這台主機還沒安裝 Muse CLI(brew install --cask muse-code,"
      "或設 POCKET_MUSE_BIN 指到執行檔)。"),
 )
@@ -34377,9 +34385,14 @@ def _mu_user_input_card(key: str, update: dict, settled: bool = False) -> None:
     autoResolutionMs×題數後自己收束(timedOut);settled 時同卡收尾。
     autoResolutionMs 可能整個缺席 → 文案要能說「不會自動結束」。"""
     d = _MU_CARD_DIGESTS.get(key)
-    if d is None:
-        return
     uid = str(update.get("user_input_id") or "")
+    if d is None:
+        # 審批有審核中心/DB 當第二 surface,userInput 只有這張卡 ——
+        # digest 還沒建(重啟後 reseed 先到)就丟掉的話,Muse 在等人這件事
+        # 零痕跡。至少留 log,讓「session 卡住」查得到原因。
+        _log_event("mu_user_input_undisplayed", session=key[:32],
+                   user_input_id=uid[:40], settled=settled)
+        return
     if not uid:
         return
     cid = f"card-mu-ui-{uid}"
@@ -34457,6 +34470,11 @@ async def _mu_on_request(frame: dict):
         if key:
             _mu_user_input_card(key, {"type": "user_input",
                                       **muse_sdk.user_input_card(params)})
+        else:
+            # 與 approval 分支同款留痕:這是 userInput 唯一的 surface,
+            # 路由不到就安靜吞掉的話,「Muse 自己回答了自己」查無線索。
+            _log_event("mu_user_input_unroutable",
+                       user_input_id=str(params.get("userInputId"))[:40])
         return {}
     return None   # 其他 server→client 請求交回泵的保守預設
 
@@ -34464,7 +34482,12 @@ async def _mu_on_request(frame: dict):
 async def _mu_approval_meta_for(aid: str, row: dict) -> dict | None:
     """決議所需 wire ref。記憶體命中直接回;miss(bridge 重啟過)→ 以
     approval/listPending 現場重建(審批 durable,server 是真相)——
-    這就是 muse 版的「重啟後仍可答」,對應 caps 的 live_only=False。"""
+    這就是 muse 版的「重啟後仍可答」,對應 caps 的 live_only=False。
+
+    回 None **只代表** listPending 成功查過、這筆真的不在了(呼叫端才可
+    標 expired);refetch 本身失敗(TUI 佔用 -32021、overloaded、spawn 掛)
+    是**暫時查不到 ≠ 不存在** —— 丟 503 讓使用者稍後再按,絕不准讓呼叫端
+    把一筆永不過期的 durable 審批誤標成 expired(spec §1.6)。"""
     meta = _MU_APPROVAL_META.get(aid)
     if meta and meta.get("requirement") is not None:
         return meta
@@ -34474,10 +34497,14 @@ async def _mu_approval_meta_for(aid: str, row: dict) -> dict | None:
     try:
         sid = await MUSE.ensure_session(key)
         res = await MUSE.msp("approval/listPending", {"sessionId": sid})
-    except Exception as e:  # noqa: BLE001 — 查不到就老實說,呼叫端給 409
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 — 暫時查不到,老實說 + 可重試
         _log_event("mu_approval_refetch_failed", approval_id=aid[:40],
                    error=type(e).__name__, error_message=str(e)[:160])
-        return None
+        raise http_err(503, "PROVIDER_BUSY",
+                       "Muse 暫時連不上(可能被 TUI 佔用或正忙)——"
+                       "這筆審批仍然有效,稍後再按一次。")
     raw_aid = aid[3:] if aid.startswith("mu-") else aid
     for ap in (res or {}).get("approvals") or []:
         if isinstance(ap, dict) and str(ap.get("approvalId") or "") == raw_aid:

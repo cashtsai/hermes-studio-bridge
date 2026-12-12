@@ -516,6 +516,73 @@ class RetrySameCommandIdTest(unittest.TestCase):
         self._run_retry({"code": -32031, "message": "backpressured",
                          "data": {"capacity": 4}})
 
+    def test_session_not_loaded_resumes_then_retries_same_command_id(self):
+        """spec §1.8:-32024 sessionNotLoaded → session/resume 後**同
+        commandId** 重試一次。重連重放落在新 host 上時 session 必然沒載
+        (_on_proc_reset 清 _loaded),少這一步,重放對 turn/start 必死。"""
+        calls = []
+
+        def turn_start(req):
+            calls.append(req["params"]["commandId"])
+            if len(calls) == 1:
+                return ([], None, {"code": -32024,
+                                   "message": "session not loaded"}, [])
+            sid = req["params"]["sessionId"]
+            tid = req["params"]["commandId"]
+            return ([], _ack(req), None, [_terminal(sid, tid)])
+
+        def resume(req):
+            return ([], {}, None, [])
+        script = {**_start_script(), "turn/start": turn_start,
+                  "session/resume": resume}
+        with Harness(script) as h:
+            async def main():
+                sid = await h.client.ensure_session("k1")
+                return await h.client.call(
+                    "session/prompt",
+                    {"sessionId": sid,
+                     "prompt": [{"type": "text", "text": "x"}]})
+            res = asyncio.run(main())
+            resumes = h.sent("session/resume")
+        self.assertEqual(res, {"stopReason": "end_turn"})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1], "重試必須同 commandId")
+        self.assertEqual(len(resumes), 1, "-32024 重試前要先 session/resume")
+        self.assertEqual(resumes[0]["params"]["sessionId"], REAL_SID)
+
+    def test_daemon_draining_drops_proc_and_replays_same_command_id(self):
+        """spec §1.8:-32039 daemonDraining → **收掉行程**、respawn 重新
+        握手後同 commandId 重放 —— 不收行程的話,重放只會打回同一顆
+        draining daemon,白白燒掉唯一一次重放。"""
+        calls = []
+
+        def turn_start(req):
+            calls.append(req["params"]["commandId"])
+            if len(calls) == 1:
+                return ([], None, {"code": -32039,
+                                   "message": "daemon draining"}, [])
+            sid = req["params"]["sessionId"]
+            tid = req["params"]["commandId"]
+            return ([], _ack(req), None, [_terminal(sid, tid)])
+
+        def resume(req):
+            return ([], {}, None, [])
+        script = {**_start_script(), "turn/start": turn_start,
+                  "session/resume": resume}
+        with Harness(script) as h:
+            async def main():
+                sid = await h.client.ensure_session("k1")
+                return await h.client.call(
+                    "session/prompt",
+                    {"sessionId": sid,
+                     "prompt": [{"type": "text", "text": "x"}]})
+            res = asyncio.run(main())
+            spawned = len(h.spawned)
+        self.assertEqual(res, {"stopReason": "end_turn"})
+        self.assertEqual(calls[0], calls[1], "重放必須同 commandId")
+        self.assertEqual(spawned, 2,
+                         "-32039 必須收掉 draining 行程、respawn 再重放")
+
     def test_timeout_reconnect_replays_same_command_id(self):
         calls = []
 
@@ -625,6 +692,50 @@ class SessionLifecycleTest(unittest.TestCase):
                              "exit 5 必須翻成 GATE_OFF,不是安靜重試")
             self.assertIn("POCKET_MUSE_BACKEND=exec", str(ctx.exception),
                           "gate 關了要指出降級引擎這條路")
+
+    def test_exit5_evidence_cleared_after_successful_connect(self):
+        """GATE_OFF 的證據(_last_exit=5)在成功連上後必須作廢 —— 否則
+        之後一次單純的握手逾時會撿到陳年 exit 5,把人指去修錯的東西
+        (加 SDK tier / 換 exec),而真正的問題是 hang。"""
+        holder = {}
+        n = {"i": 0}
+        ex = load_exchanges(_BASIC)
+
+        def init(req):
+            n["i"] += 1
+            if n["i"] == 1:
+                proc = holder["h"].proc
+                proc.returncode = 5
+                proc.stdout.feed_eof()
+                return None               # 第一次:gate 擋(exit 5)
+            if n["i"] == 2:
+                return ([], REAL_INIT, None, [])   # 第二次:正常連上
+            return None                   # 第三次:行程活著但 hang(逾時)
+        script = {"initialize": init,
+                  "session/start": lambda req: (ex["session/start"][0][0],
+                                                ex["session/start"][0][1],
+                                                None, [])}
+        with Harness(script) as h, \
+                patch.object(muse_sdk, "_SPAWN_TIMEOUT", 0.2):
+            holder["h"] = h
+
+            async def main():
+                codes = []
+                try:
+                    await h.client.ensure_session("k1")
+                except muse_sdk.MuseError as e:
+                    codes.append(str(e.code))
+                await h.client.ensure_session("k1")   # 成功連上
+                await h.client._drop_proc()           # 之後行程沒了
+                try:
+                    await h.client.ensure_session("k1")
+                except muse_sdk.MuseError as e:
+                    codes.append(str(e.code))
+                return codes
+            codes = asyncio.run(main())
+        self.assertEqual(codes[0], "GATE_OFF")
+        self.assertEqual(codes[1], "TIMEOUT",
+                         "陳年 exit5 不准把單純逾時誤報成 GATE_OFF")
 
     def test_process_lost_mid_turn_fails_waiter_retryable(self):
         def turn_start(req):
@@ -811,6 +922,51 @@ class ApprovalTest(unittest.TestCase):
             self.assertEqual(seen[0]["params"]["approvalId"], "ap-9")
             self.assertEqual(parked.get("t-9"), {"ap-9"},
                              "reseed 也要做 parked 簿記(waiter 續命靠它)")
+
+
+class ReminderNoiseTest(unittest.TestCase):
+    """serve 引擎的 reminder-agent 噪音過濾(exec 引擎的 task.lifecycle
+    過濾同義;spec §5.3 點名)。fixtures 實錄:每回合都有 reminderChild
+    item 進 session view —— 它的 delta 外流就會黏進使用者的回覆卡。"""
+
+    def test_reminder_child_deltas_are_suppressed(self):
+        updates = []
+
+        def turn_start(req):
+            sid = req["params"]["sessionId"]
+            tid = req["params"]["commandId"]
+
+            def mk(m, p):
+                return {"jsonrpc": "2.0", "method": m, "params": p}
+            post = [
+                mk("item/started", {"sessionId": sid,
+                                    "item": {"itemId": "it-rem",
+                                             "kind": "reminderChild"}}),
+                mk("item/delta", {"sessionId": sid, "itemId": "it-rem",
+                                  "field": "text", "delta": "內部提醒噪音"}),
+                mk("item/started", {"sessionId": sid,
+                                    "item": {"itemId": "it-msg",
+                                             "kind": "agentMessage"}}),
+                mk("item/delta", {"sessionId": sid, "itemId": "it-msg",
+                                  "field": "text", "delta": "正文"}),
+                _terminal(sid, tid),
+            ]
+            return ([], _ack(req), None, post)
+        script = {**_start_script(), "turn/start": turn_start}
+        with Harness(script) as h:
+            h.client.on_update = lambda sid, u: updates.append(u)
+
+            async def main():
+                sid = await h.client.ensure_session("k1")
+                return await h.client.call(
+                    "session/prompt",
+                    {"sessionId": sid,
+                     "prompt": [{"type": "text", "text": "x"}]})
+            res = asyncio.run(main())
+        self.assertEqual(res, {"stopReason": "end_turn"})
+        texts = [u["text"] for u in updates if u.get("type") == "turn_delta"]
+        self.assertEqual(texts, ["正文"],
+                         "reminderChild 的 delta 不准外流成回覆正文")
 
 
 class MalformedFrameTest(unittest.TestCase):
