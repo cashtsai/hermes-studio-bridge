@@ -1,9 +1,12 @@
 # MUSE PROVIDER — MSP 協定 dossier 與門面設計(2026-12-11)
 
 > 來源:官方文件八頁 + SDK 文件站(docs 1.4,schema fingerprint sha256:1ba3f8…)
-> 多代理偵查 + 合成。**狀態:未經真機驗證** —— §3 的 E0-E11 實驗跑完、
-> §4 懸問定案之前,涉及 wire 形狀的程式碼一律以 schema dump(E2)與實測為準,
-> 本文件僅為實作藍圖。驗證後把答案回填到 §4 並去掉本段警語。
+> 多代理偵查 + 合成。**狀態:已經真機驗證(2026-12-12)** —— 對 muse-code 1.4.28
+> (build 6e0a20b82fdab9e08ea5fa21cb894d1ef1d7e14c,echo provider,未登入)跑完
+> live probes + schema dump,§4 的 15 條懸問全部裁決(13 settled、2 partial),
+> 裁決與實證事實見 **§5 VERIFIED FACTS**;§1 內與實證矛盾的 9 處已就地修正並標
+> 「(實證修正 2026-12-12)」。仍待 auth 的殘項列在 §5.x。fixtures 與 probe driver
+> 入庫於 docs/muse-probe/。
 
 # MUSE (MSP) PROVIDER — PROTOCOL ARCHITECTURE REPORT
 Code grounding verified against the worktree copy at /Users/xcash/BuildLocal/hsb-muse (acp_rail.py, grok_sdk.py, gemini_provider.py:761 AntigravityClient, bridge.py:32057 _gm_normalize_options, bridge.py:27915-28015 _oc_approval_record/_oc_approval_upsert/_oc_approval_mark, bridge.py:27835 _OC_APPROVAL_LIST_METHODS reseed pattern, bridge.py:31165-31195 reseed-on-connect).
@@ -23,7 +26,7 @@ Code grounding verified against the worktree copy at /Users/xcash/BuildLocal/hsb
 ### 1.2 Handshake
 - initialize (request) → result contains at least `schema.fingerprint` and capabilities; then client sends `initialized` notification (the only client→server notification; no emittedAtMs). Until then, other calls get invalidRequest/notInitialized; initialize twice → alreadyInitialized.
 - Fingerprint check: compare initialize's schema.fingerprint against the fingerprint of the schema the implementation was built against (`muse schema generate-json-schema`); mismatch = log loudly + continue best-effort (do not hard-fail; open-set discipline).
-- Capability grants and notification OPT-OUTS happen only at handshake (exact field shape UNKNOWN — read it from the generated JSON schema, probe E2). capabilityRequired (-32010) mid-session ⇒ must reconnect (drop proc, respawn, re-handshake).
+- Capability grants and notification OPT-OUTS happen only at handshake — field shape now SETTLED (實證修正 2026-12-12): both live in initialize params as `capabilities.requestedCapabilities` (open registry of capability names; stable enum: userShell, sessionMcp, sessionListStream, feedback, computerUseSetup, computerUseHostSetup, sessionRename; unknown entries silently not granted) and `capabilities.optOutNotificationMethods` (array of EXACT notification method names, no wildcards; unknown names accepted+ignored; the §1.7 protected set cannot be opted out). capabilityRequired (-32010) mid-session ⇒ must reconnect (drop proc, respawn, re-handshake).
 - Gate: when the experimental SDK tier is off, `muse serve` exits with code 5 (same for `muse acp`, which prints "not available in this build" to stderr). Detect: proc dies during initialize with returncode 5 → translate to a dedicated "MSP gate closed" message, not a generic timeout.
 
 ### 1.3 Session lifecycle
@@ -36,9 +39,9 @@ Code grounding verified against the worktree copy at /Users/xcash/BuildLocal/hsb
 - session/list: read-only, never touches leases; cursor-paged; filter/limit(≤200)/updatedAfter/workspaceRoot. We don't need it for v1 (bridge keeps its own registry), but it's a cheap diagnostics call.
 
 ### 1.4 Turn state machine
-- turn/start {commandId, sessionId, input:TurnInputPart[] non-empty; optional displayText (transcript-only, never model-visible), ifBusy (default "queue"; also steer, replace), reasoningEffort, workspaceRoots} → ACK = ADMISSION ONLY (commandAcceptedResult: echoed commandId, commandAckStatus e.g. "accepted", disposition enum, and the turn id). The ack never means finished.
+- turn/start {commandId, sessionId, input:TurnInputPart[] non-empty; optional displayText (transcript-only, never model-visible), ifBusy (default "queue"; also steer, replace), reasoningEffort, workspaceRoots} → ACK = ADMISSION ONLY (TurnStartResult,全五欄皆 required: echoed `commandId`, `status`(實證修正 2026-12-12:wire 欄名是 `status`,不是舊稱 "commandAckStatus";CommandStatus 單值 open enum ["accepted"],只有 session/compact 可能回 "noop"), `disposition` (started|queued|steered, open), `startedNewTurn` (bool), `turnId`). The ack never means finished.
 - turnId derivation: fresh turn ⇒ turnId == commandId (ack, turn/started, item events all share it). QUEUED submit mints its turnId AT ADMISSION (may differ!) — so the ack's turn-id field is authoritative; commandId is only the a-priori guess. Steered submit's ack names the running turn that absorbed the input; steer NEVER emits turn/started.
-- Events: turn/started (fresh = immediately; queued = at launch boundary) → item/started → item/delta* → item/updated (revision-bumped non-terminal) → item/completed (terminal authoritative object) → turn/completed {state: completed | cancelled | failed — OPEN SET, treat unknown as failed-ish terminal}. failed carries TurnError{kind,message,retryable} (absent for host-death synth). Mid-turn failures arrive as the terminal EVENT, not as a JSON-RPC error.
+- Events: turn/started (fresh = immediately; queued = at launch boundary) → item/started → item/delta* → item/updated (revision-bumped non-terminal) → item/completed (terminal authoritative object) → turn/completed {`terminal`: completed | cancelled | failed — OPEN SET, treat unknown as failed-ish terminal}(實證修正 2026-12-12:終局欄位 wire 名是 **`terminal`**,不是 `state`;TurnCompletedParams.required = [sessionId, sourceRange, terminal, turnId, viewCursor],fixtures 全數實測 `terminal:"completed"`,`state` 欄位根本不存在)。failed carries TurnError{kind,message,retryable} (absent for host-death synth). Mid-turn failures arrive as the terminal EVENT, not as a JSON-RPC error.
 - turn/unqueued: terminal for a reclaimed queued turn — NO turn/completed follows. Any waiter that folds only turn/completed hangs. Our turn-waiter must fold BOTH.
 - A queued/replace follow-up whose launch fails at the terminal boundary ends with a failed turn/completed and NO preceding turn/started — never gate the waiter on seeing turn/started.
 - Stop lanes: turn/interrupt (priority lane, retract intent, user gesture) and turn/cancel (plain programmatic) — both fold the SAME `cancelled` terminal; acceptance of the stop command only means it was admitted; the turn is over only when its cancelled terminal folds. Neither kills background tasks; neither consumes an already-queued successor. Always pass explicit turnId (target-less forms re-resolve at a restarted host and can hit the wrong turn; stop commands have NO durable dedupe).
@@ -53,19 +56,20 @@ Code grounding verified against the worktree copy at /Users/xcash/BuildLocal/hsb
 
 ### 1.6 Approvals (durable — mandated model A2, openclaw-style)
 Wire names (all confirmed):
-- `approval/request` — SERVER-INITIATED JSON-RPC REQUEST to the subscribed connection. Payload: subject, correlation ids, server-minted choice menu (choiceId; client NEVER constructs choices). The reply is ONLY a presentation receipt — it changes no state, and there is no dismiss-without-deciding. Docs say "Answer the approval/request request, not the view event" — i.e. reply a receipt to the request frame (so the server knows it was presented) but decide via the command. Receipt result shape unknown; `{}` is the natural candidate (success result is "always a JSON object, possibly empty") — verify in probe E7.
+- `approval/request` — SERVER-INITIATED JSON-RPC REQUEST to the subscribed connection. Payload: subject, correlation ids, server-minted choice menu (choiceId; client NEVER constructs choices). The reply is ONLY a presentation receipt — it changes no state, and there is no dismiss-without-deciding. Docs say "Answer the approval/request request, not the view event" — i.e. reply a receipt to the request frame (so the server knows it was presented) but decide via the command. Receipt result shape CONFIRMED (實證修正 2026-12-12): result = RequestReceipt,一個 empty-properties object(`{}`),schema 原文 "acknowledges presentation only… changes no state";未送達的 request 會在下次 subscribe 重發(SS5.6)。
 - `approval/requested` — the view-stream NOTIFICATION with the same payload (unprotected; can be gapped; recoverable via view/page).
-- `approval/decide` — idempotent COMMAND: {commandId, sessionId, approvalId, requirementId, choiceId}. Errors: approvalAlreadyResolved(-32051) ⇒ treat as already-settled, reconcile record; approvalChoiceInvalid(-32052) ⇒ our menu is stale/wrong, refetch; approvalRequirementStale(-32053) ⇒ requirement changed, refetch via listPending and re-card; approvalResolving(-32059) ⇒ transient, short retry; approvalBrokerUnavailable(-32058)/approvalReviewerUnavailable(-32054) ⇒ retryable-ish, back off.
+- `approval/decide` — idempotent COMMAND: {commandId, sessionId, approvalId, requirementId, choiceId}(五欄全 required)。(實證修正 2026-12-12)`requirementId` 不是扁平 id 字串,是 OBJECT:ApprovalRequirementRef `{approvalId, sourceIndex}` 兩欄皆 required,必須等於 request 的 currentRequirementId,否則 -32053。decide result required = [approvalId, commandId, status, terminal];`terminal:false` = 多段(shell)approval 的一段滿足、同一 approvalId 下還會跟來更新版 approval/request —— 非終局 ack 不可關卡。Errors: approvalAlreadyResolved(-32051) ⇒ treat as already-settled, reconcile record; approvalChoiceInvalid(-32052) ⇒ our menu is stale/wrong, refetch; approvalRequirementStale(-32053) ⇒ requirement changed, refetch via listPending and re-card; approvalResolving(-32059) ⇒ transient, short retry; approvalBrokerUnavailable(-32058)/approvalReviewerUnavailable(-32054) ⇒ retryable-ish, back off.
 - `approval/resolved` — view event broadcast to EVERY connection (including the decider) after the terminal record is durable. This is the authoritative close signal (protected).
 - `approval/listPending` — exists in the methods index (params/result shape unknown; scope global vs per-session unknown — probe E7c). Also seen: approval/reviewing, approval/updated notifications.
 - Approvals NEVER expire in v1, park the turn, survive restarts; on session/resume the server re-issues pending requests on the new connection. Durable identity = approvalId (request ids are connection-scoped).
 
 ### 1.7 userInput
-- `userInput/requested` notification (unprotected) and a server-initiated request (the type comment mentions userInput/request; absent from methods list — consistent with server→client direction; confirm in probe E7). Params: userInputId, itemId (the waiting toolCall view item), toolCallId, toolName, turnId, sessionId, questions[1..3], autoResolutionMs per question, viewCursor, sourceRange?. Unanswered prompt settles as timedOut after autoResolutionMs × #questions (deadline recorded durably) — i.e. THE SERVER CLEANS UP BY ITSELF.
+- `userInput/requested` notification (unprotected) and a server-initiated request (the type comment mentions userInput/request; absent from methods list — consistent with server→client direction; confirm in probe E7). Params: userInputId, itemId (the waiting toolCall view item), toolCallId, toolName, turnId, sessionId, questions[1..3], autoResolutionMs, viewCursor, sourceRange?. (實證修正 2026-12-12)`autoResolutionMs` 是 UserInputRequestParams 的**單一 OPTIONAL top-level 欄位**,不是 per-question 欄位(不在 required = [itemId, questions, sessionId, toolCallId, toolName, turnId, userInputId, viewCursor] 之列,可能整個缺席);有效期限 = 值 × 問題數。Unanswered prompt settles as timedOut after autoResolutionMs × #questions (deadline recorded durably) — i.e. THE SERVER CLEANS UP BY ITSELF;§2.8 的卡片文案公式必須對缺席情況設防。
 - Answer via userInput/answer / cancel / clarify / interrupt (params unfetched); confirm via userInput/settled (protected) with the same userInputId.
 - v1 fail-safe (facade §2.8): receipt the request frame, surface a visible system card ("Muse 在等你回答…" + question text), do NOT auto-answer; let autoResolution settle it. Full userInput UI is phase 2.
 
 ### 1.8 Error table with retry policy
+(實證修正 2026-12-12)錯誤碼總數定案:**stable 表 = 39 條,experimental 表 = 54 條,stable 是嚴格子集**(共有列 byte-identical)。本 dossier 原「58 vs ~54」前提兩個數字都不是 dump 實況:「~54」正好是 experimental 表(代表 dossier 當初是對 experimental surface 組的),「58」兩邊都不存在(最合理假說 = 54 + 4 條 reserved register 列,僅為假說)。15 條 exp-only 碼:-32015, -32028, -32029, -32039, -32060..-32064, -32070..-32072, -32080..-32082 —— stable-surface client 防禦性處理即可,不得依賴。
 Code | Name | Policy
 -32700 parseError | our bug; no retry; id null
 -32600 invalidRequest (incl. notInitialized/alreadyInitialized) | no retry; if notInitialized → re-handshake (drop proc)
@@ -77,14 +81,14 @@ Code | Name | Policy
 -32010 capabilityRequired | reconnect (grants only at handshake); data.capability
 -32011 notFound | reason=missingAnchor ⇒ reopen without cursor
 -32013 interrupted / -32014 cancelled | request-level; authoritative outcome is the session-view terminal; not an error on our stop paths
--32015 startupPending | short retry with backoff
+-32015 startupPending | short retry with backoff(實證修正 2026-12-12:EXPERIMENTAL-only,不在 39 條 stable 表內;retryable:true)
 -32020 sessionNotFound | registry stale ⇒ session/start a new one, re-key acp_sid, bridge history untouched (grok reopen pattern)
 -32021 sessionInUse | NOT retryable; "session is open in another Muse client (e.g. the TUI) — close it there"; no takeover exists
 -32024 sessionNotLoaded | session/resume then retry the call once
--32029 workspaceNotTrusted | surface trust guidance; no retry
+-32029 workspaceNotTrusted | surface trust guidance; no retry(實證修正 2026-12-12:EXPERIMENTAL-only,不在 stable 表內;data.path)
 -32030 commandRejected | terminal; data.reason snake_case (command_id_conflict = our bug; "abandoned"-style after restart = settle as failed); unknown reasons are terminal
--32031 backpressured | docs conflict on formal retryability; OPERATIONAL POLICY: treat like overloaded (back off + jitter, same commandId), branch on data.kind
--32039 daemonDraining | drop proc, respawn, replay same commandId
+-32031 backpressured | (實證修正 2026-12-12)schema 已定案:**retryable:true**,stable+experimental 兩表 byte-identical(stable-tier),與 overloaded 相同;專屬 data 欄位是 **data.capacity**(integer,command-admission bound);沒有 retryAfterMs(那欄只屬 usageRefreshRateLimited,exp-tier)。POLICY 維持:treat like overloaded (back off + jitter, same commandId)
+-32039 daemonDraining | drop proc, respawn, replay same commandId(實證修正 2026-12-12:EXPERIMENTAL-only,不在 stable 表內;retryable:true,data.paths 指回 canonical socket)
 -32040 viewTruncated / -32042 boundaryPruned | re-anchor per §1.3
 -32041 outputUnavailable | no retry; show placeholder
 -32050..-32059 approval family | per §1.6
@@ -318,21 +322,112 @@ E10. Frame-size reality check: turn that cats a ~300 KB file; `awk '{print lengt
 E11. Opt-out + gap: if E2 revealed the handshake opt-out field, re-handshake opting out item/delta → verify deltas stop but item/completed still arrives; (hard) induce view/gap by not reading stdout for a while mid-turn, then confirm view/gap arrives and view/page recovers the hole incl. the turn terminal.
 
 ════════════════════════════════════════════
-## 4. OPEN QUESTIONS (undecidable from docs, ranked)
-1. initialize params/result exact shape + the notification opt-out mechanism — blocks the handshake line of code. (E2/E4)
-2. Do item/*, turn/* flow on the starting connection without view/subscribe (auto-subscribe sufficiency)? — blocks the event path. LIVE EXPERIMENT #1. (E5)
-3. Multi-session concurrency over the single v1 connection (addressing is documented; concurrent-turn behavior is not) — decides 1 process total vs 1 per conversation. LIVE EXPERIMENT #2. (E6)
-4. approval/request receipt: required-vs-optional reply, and its result shape — the docs self-contradict ("answer the request" vs "reply changes no state"). (E7b)
-5. TurnStartResult field names: turn-id + disposition enum — the waiter re-key rule depends on it. (E2/E4)
-6. Is turn/completed really gap-able (absent from the protected set)? Decides whether view/page catch-up is correctness-critical or belt-and-braces. (E11)
-7. TurnInputPart shape (text part type name; attachments story). (E2/E4)
-8. approval/listPending params scope (global vs per-session) + result shape. (E7c)
-9. exec --json JSONL event schema — prerequisite for the fallback engine; do NOT assume MSP names. (E9)
-10. Auth model for serve: login command/file location, behavior when logged out (authRequired appears in no error list read so far), subscription-vs-API-key source. (E1)
-11. backpressured: formal retryability + data field name (pages conflict; policy chosen: treat like overloaded). (E2)
-12. session/start optional client-supplied sessionId semantics — could simplify the registry; unconfirmed, not used in v1.
-13. UserInputQuestion + userInput/answer params — phase-2 userInput UI. (E2)
-14. Whether cancelling a turn parked on an approval also resolves/voids that approval, or leaves it pending forever (affects approval-center hygiene). (E7 variant)
-15. Error-code list completeness (summary said 58, assembled list ~54) — reconcile against the schema dump. (E2)
+## 4. OPEN QUESTIONS (undecidable from docs, ranked) — 2026-12-12 真機裁決,詳見 §5
+1. ✅ settled — initialize params/result exact shape + the notification opt-out mechanism — blocks the handshake line of code. (E2/E4)
+2. ✅ settled — Do item/*, turn/* flow on the starting connection without view/subscribe (auto-subscribe sufficiency)? — blocks the event path. LIVE EXPERIMENT #1. (E5)
+3. ✅ settled — Multi-session concurrency over the single v1 connection (addressing is documented; concurrent-turn behavior is not) — decides 1 process total vs 1 per conversation. LIVE EXPERIMENT #2. (E6;2026-12-12 overlap probe q3overlap-1797033604.ndjson:單常駐 serve 可同時跑跨 session 的 foreground turns,定案)
+4. ✅ settled — approval/request receipt: required-vs-optional reply, and its result shape — the docs self-contradict ("answer the request" vs "reply changes no state"). (E7b)
+5. ✅ settled — TurnStartResult field names: turn-id + disposition enum — the waiter re-key rule depends on it. (E2/E4)
+6. ◐ partial — Is turn/completed really gap-able (absent from the protected set)? Decides whether view/page catch-up is correctness-critical or belt-and-braces. (E11;schema 負空間推論指向 gap-able,工程決策照 gap-able 辦即安全)
+7. ✅ settled — TurnInputPart shape (text part type name; attachments story). (E2/E4)
+8. ✅ settled — approval/listPending params scope (global vs per-session) + result shape. (E7c)
+9. ✅ settled — exec --json JSONL event schema — prerequisite for the fallback engine; do NOT assume MSP names. (E9)
+10. ◐ partial(殘項 ⏳ auth-blocked)— Auth model for serve: login command/file location, behavior when logged out (authRequired appears in no error list read so far), subscription-vs-API-key source. (E1)
+11. ✅ settled — backpressured: formal retryability + data field name (pages conflict; policy chosen: treat like overloaded). (E2)
+12. ✅ settled — session/start optional client-supplied sessionId semantics — could simplify the registry; unconfirmed, not used in v1.
+13. ✅ settled — UserInputQuestion + userInput/answer params — phase-2 userInput UI. (E2)
+14. ◐ partial(live 半 ⏳ auth-blocked)— Whether cancelling a turn parked on an approval also resolves/voids that approval, or leaves it pending forever (affects approval-center hygiene). (E7 variant)
+15. ✅ settled — Error-code list completeness (summary said 58, assembled list ~54) — reconcile against the schema dump. (E2)
 
 Implementation-order recommendation: E0-E4 first session; land acp_rail additive hooks (_on_notification, _stream_limit — both default-preserving, grok/opencode untouched, gemini untouched) on a feat/* branch per CLAUDE.md red lines (no merge to main, no service restart); then MuseClient against E4-E7 findings; MuseExecClient after E9; consider the E8 "acp" third backend only if MSP gate (exit 5) blocks the account.
+
+════════════════════════════════════════════
+## 5. VERIFIED FACTS (2026-12-12 live probes + schema dump)
+
+驗證對象:muse-code **1.4.28**(build `6e0a20b82fdab9e08ea5fa21cb894d1ef1d7e14c`,echo provider,未登入)。
+證據:docs/muse-probe/fixtures/*.ndjson(live wire 捕捉)+ schema dump(stable/experimental 兩份 msp.schema.json,manifest 入庫於 docs/muse-probe/)。獨立稽核員逐條覆核四個偵查代理的答案後裁決。
+
+### 5.1 Q1–Q15 判決表
+
+**Q1 — ✅ settled — initialize 形狀 + 通知 opt-out 機制**
+InitializeParams 只 require `clientInfo` {name (pattern `^[a-z0-9_]+$`), version; title optional};optional `capabilities` = ClientCapabilities,恰四個成員:`experimentalApi` (bool)、`requestedCapabilities`(open registry;stable CapabilityName enum = userShell, sessionMcp, sessionListStream, feedback, computerUseSetup, computerUseHostSetup, sessionRename)、`optOutNotificationMethods`(精確 method 名,無 wildcard,SS1.7 protected set 不可 opt-out —— 這就是 opt-out 機制)、`userInputDialogs`。InitializeResult required: experimentalApi, grantedCapabilities, museHome, platformFamily, platformOs, schema {version, fingerprint required; SchemaInfo.required=[fingerprint,version]}, serverInfo, userAgent;optional sandboxAvailability, sandboxUnavailableReason, sessionDurability。live 實測:缺 clientInfo → -32602 "missing field `clientInfo`"。
+
+**Q2 — ✅ settled — 不送 view/subscribe,item/*、turn/* 會不會來(auto-subscribe 充分性)**
+會。六份 fixtures(basic/bigframe/multi/approval)全程沒送過 view/subscribe,item/delta、item/started/completed、turn/started、turn/foregroundCompleted、turn/completed 全部到達 session/start 的那條連線;p5b cancel run 佐證。Auto-subscribe 對 bridge 的 starter/resumer 模式充分。
+
+**Q3 — ✅ settled — 單連線多 session 併發(2026-12-12 overlap probe 補測定案)**
+兩個 session 共用一條 serve 連線,turn/start 不等前者完成同時送出:兩個 ack 皆 disposition="started"(無一 queued),事件流真正交錯(13 次 A/B 切換),兩邊都走到 turn/completed terminal="completed",零協定錯誤(無 sessionStreamMismatch、無 overloaded)。判決:**一個常駐 serve 行程可同時跑跨 session 的 concurrent foreground turns —— 單常駐行程架構definitively 成立**。證據:fixtures/q3overlap-1797033604.ndjson(probe:docs/muse-probe/q3_overlap.py)。
+
+**Q4 — ✅ settled — approval/request receipt 語意、choices 欄位、result 形狀、notification twin**
+Byte-level 驗證。approval/request 是 server-initiated must-answer request;params = ApprovalRequestParams(15 required:approvalId, availableChoices, currentRequirementId, itemId, judgeEscalated, protectedWrite, rawArgs, sessionId, sourceRange, subject, taskId, toolCallId, toolName, turnId, viewCursor;optional cuaCardFacts, reviewerReason, subagentOrigin)。Choices 元素 = ApprovalChoice,required [choiceId, decision, label, scope],optional [acceptsFeedback, rulePreview];decision = open enum [approved, approvedForSession, approvedPolicyAmendment, denied, deniedPolicyAmendment, timedOut, abort]。Receipt result = RequestReceipt = empty object:"acknowledges presentation only… changes no state";決定走 approval/decide;未送達的 request 下次 subscribe 重發。Notification twin `approval/requested` 存在,$ref 同一個 ApprovalRequestParams。dossier 自相矛盾解除:回 receipt(呈現確認),用 command 決定。
+
+**Q5 — ✅ settled — TurnStartResult 欄名 + disposition/status enum;queued turnId vs commandId**
+TurnStartResult.required = [commandId, disposition, startedNewTurn, status, turnId](五欄全 required)。TurnStartDisposition.enum = [started, queued, steered](open;experimental 相同)。CommandStatus.enum = [accepted](只有 session/compact 可能回 noop)。turnId == commandId 僅限 fresh turns(fixtures 實測 byte-identity,disposition=started、startedNewTurn=true);queued submit 的 turnId 在 admission 時 pre-mint,**可能不同** —— ack 的 turnId 是 authoritative,turn/unqueue 要對準 ack mint 的那個 id。Waiter 必須以 ack 的 turnId re-key。
+
+**Q6 — ◐ partial — turn/completed 可否被 gap(不在 protected set)**
+所有證據指向 gap-able;把 view/page catch-up 當 correctness-critical。覆核:只有 approval/resolved、userInput/settled、session/leaveCompleted 的描述帶 "protected",ViewGapParams 說 view/gap 走 protected reserved queue;turn/completed 的描述無 protected 標記。LastTurn({terminal, turnId},在 session/resume/read 重述,附 dedup-against-live 指引)正是漏接的恢復路徑。保留:schema 從未正面列舉 SS1.7 protected set,這是負空間推論 —— 但工程決策(view/gap → page (gap,head] + hard timeout)兩種情況下都安全。
+
+**Q7 — ✅ settled — TurnInputPart 形狀**
+TurnInputPartType 是 CLOSED enum [text, image, skill, video](experimental 相同;未知 type = invalidParams)。扁平 discriminated object,required [type];dependentRequired {width:[height], height:[width]}。image 要 base64Data + mediaType;skill 要 selector(未知 → -32032 skillNotFound),optional arguments + source(closed enum bundled|user|project|plugin);video 要 media/upload 回的 uploadId。檔案 mention 是 text part 裡的純 @path 文字 —— 結構化 mention part 是 reserved、會被拒。turn/start 的 input required 非空。
+
+**Q8 — ✅ settled — approval/listPending 範圍 + result;approval/decide params;approval/resolved payload**
+listPending 是 **PER-SESSION**:ApprovalListPendingParams 恰一個 property `sessionId`,required;result require `approvals`(ApprovalRequestParams[])+ `userInputs`(UserInputRequestParams[])兩者。approval/decide require 全五欄 [approvalId, choiceId, commandId, requirementId, sessionId];**requirementId 是 OBJECT**:ApprovalRequirementRef {approvalId, sourceIndex} 皆 required(stale → -32053,bad choice → -32052)。Decide result require [approvalId, commandId, status, terminal];terminal:false = 多段 approval 同一 approvalId 下仍 pending —— 不可關卡。approval/resolved require [approvalId, decision, itemId, policyResult, resolvedBy, sessionId, sourceRange, stageEvidence, turnId, viewCursor];以 approvalId 配對,絕不用 JSON-RPC id。
+
+**Q9 — ✅ settled — exec --json JSONL event schema**
+見 §5.3(完整 envelope/payload_type 詞彙表)。
+
+**Q10 — ◐ partial — serve 的 auth 模型**
+見 §5.4。已驗:login 指令語意、憑證目錄、logged-out 行為、echo 下 serve/exec/acp 全功能。未驗(⏳ auth):實際跑 device-code login、auth.json 形狀、訂閱帳號 vs META_API_KEY 實務行為。(稽核員修正:liveProbe 稱 settled 過頭 —— 憑證路徑是從 lock 檔推論,login flow 從未執行;`muse usage` exit 1 被 pipe 洗掉無法覆核。)
+
+**Q11 — ✅ settled — backpressured 正式 retryability + data 欄名**
+{code:-32031, kind:'backpressured', retryable:**true**} 在 stable 與 experimental 兩表 byte-identical(stable-tier)。專屬 data 欄位 = ErrorData.capacity(integer,"the configured command-admission bound, on backpressured errors",stable ErrorData 就有)。無 retryAfterMs(該欄只屬 usageRefreshRateLimited,exp)。Per-response ErrorData.retryable 可覆寫表預設。政策「比照 overloaded(-32001,亦 retryable:true),back off + jitter,同 commandId 重放」與 schema 一致。
+
+**Q12 — ✅ settled — session/start 可選 client 自帶 sessionId 語意**
+SessionStartParams.sessionId optional;描述原文:"Exact identity for this new root session. When omitted the server mints a UUIDv7. This field never selects an existing session: a retained or reserved id is rejected commandRejected with reason session_id_conflict (tdd SS2.5.1)."。SessionStartParams.required = [commandId] only。bridge 若自鑄 UUIDv7 可安全簡化 registry;撞 id = -32030 + data.reason='session_id_conflict'。
+
+**Q13 — ✅ settled — UserInputQuestion 形狀 + userInput/answer params + autoResolutionMs 位置**
+UserInputQuestion.required = [header, id, options, question, selection];UserInputOption.required = [label](answers 以 **EXACT LABEL** 選取,selectedLabel/selectedLabels,不是 option id);selection mode closed enum single|multiple。UserInputAnswerParams.required = [answers, commandId, sessionId, userInputId];每個 answer require questionId 加 selectedLabel|selectedLabels|freeText **恰一**;不符 → -32057。autoResolutionMs 是 UserInputRequestParams 單一 OPTIONAL top-level 欄位(不在 required = [itemId, questions, sessionId, toolCallId, toolName, turnId, userInputId, viewCursor]);timeout = 值 × 問題數 —— §2.8 卡片公式須防缺席。權威落定走 userInput/settled(protected)。
+
+**Q14 — ◐ partial — cancel 停在 approval 上的 turn,approval 會不會 resolve/void**
+Live 半仍開。Schema 推論(文字已驗):ApprovalDecision 含終值 abort 與 timedOut;ApprovalResolvedParams.abortReason = "Why an abort was NOT a cancel, when the host knows: lockEpochEnded | brokerUnavailable" —— 暗示普通 cancel 就是一般 abort 情境,經 protected approval/resolved{decision:'abort'} 送達;restartRecovered 與 exp host/shutdown park:true 佐證 abort-on-teardown 為預設。Live cancel 機制已由 fixture/probe 驗證:cancel ack {status:'accepted', turnId};終局是 turn/completed terminal:'cancelled' 帶 free-text reason;無 run 時 cancel → -32030 reason 'missing_run'。但 echo provider 開不出 approval,cancel-while-parked-on-approval 從未觀測 —— 需真 provider 重跑(⏳ auth)。
+
+**Q15 — ✅ settled — 錯誤碼清單完備性(58 vs ~54)**
+獨立重數:STABLE 表 = **39** 條,EXPERIMENTAL = **54**;stable 嚴格子集(stable-only = 空,共有列 byte-identical)。15 條 exp-only:-32015, -32028, -32029, -32039, -32060..-32064, -32070..-32072, -32080..-32082。retryable:true 列(exp):-32001 overloaded、-32015 startupPending、-32031 backpressured、-32039 daemonDraining、-32058 approvalBrokerUnavailable、-32080 usageRefreshRateLimited;-32013/-32014 無 retryable key;其餘皆 false。列欄位:{code, kind, retryable, overrideKinds?, x-msp-descriptor, x-msp-stability} —— **無 message 模板**(ErrorObject.message "never a branch point")。4 條 reserved 列:-32060..-32069、-32070..-32079、-32012(永不指派;command_id_conflict 是 commandRejected)、deprecationNotice。「58」調和:兩份 dump 都沒有 58;dossier 的 ~54 正好 = experimental 碼數;最合理假說 58 = 54 + 4 reserved 列,**仍是假說非證據**。Stable-surface client 對 15 條 exp-only 碼防禦性處理(見到要能接,絕不依賴)。
+稽核員另修正:errorsExec 的「兩份 dump 都無 authRequired error kind」只對 JSON-RPC 錯誤表成立 —— **TurnErrorKind**(turn/completed 的 error.kind enum)**確實含 authRequired**(已驗全列:[stepLimit, configError, projectionError, logError, workflowLaunchError, environmentError, modelError, launchError, authRequired, mcpLinkError, reasoningReplayRefused, contextOverflow])。Auth 失敗以 failed turn terminal 現身,不是 RPC error。
+
+### 5.2 關鍵數字與硬事實
+- 錯誤表:stable **39** 條 ⊂ experimental **54** 條(共有列 byte-identical);retryable:true 集 =(exp)-32001, -32015, -32031, -32039, -32058, -32080;-32013/-32014 無 retryable key。
+- Schema fingerprints(initialize 實測 = dump 一致):stable `sha256:ae5eb5f0dea7d3019da71f157f9e703120d4d43648fdd367bef9d15218e21ed5`;experimental `sha256:1ba3f8029685a56a7c39c2154bc03a19806cf2849b9bf3896c0257baaf134ba4`(compatibilityEpoch 0,schema version 1)。
+- initialize 必帶 clientInfo:name 須合 `^[a-z0-9_]+$`(probe 用 `studio_bridge_probe` 過關)。
+- commandId / sessionId 是 **UUIDv7-enforced**(server 自鑄 UUIDv7;client 鑄 v7 實測通過)。
+- 實測最大 rx frame = **67,696 bytes > 64 KiB**(bigframe fixture)—— 證明 acp_rail `_stream_limit` hook(§2.1 第 2 條)確為 LOAD-BEARING,asyncio 預設 64 KiB readline limit 必炸。
+- E5:**零 view/subscribe** 之下 item/delta 照常到達(auto-subscribe 確認)。
+- E6:兩個 session 一條連線 OK(multi fixture);E6b:第二個 serve resume 進行中 session → -32021 sessionInUse(kind/retryable/sessionId 在 error.data 下);host 退出即釋放 lease,resume 無需額外步驟。
+- Q3 overlap(2026-12-12 補測):跨 session 併發 foreground turns 於單連線成立,13 次事件交錯切換,零錯誤(fixtures/q3overlap-1797033604.ndjson)。
+
+### 5.3 exec --json JSONL 詞彙表(Q9 定案,fallback 引擎 _read_turn 依據)
+Envelope(每行):keys = [causation_id, durability, id, payload, payload_schema_version, payload_type, record_type, recorded_at, schema_version, sequence, stream];record_type ∈ {reconciliation, event, status};durability ∈ {durable, ephemeral};stream = {kind, id}。
+payload_type 詞彙(echo turn 實測順序):
+1. `runtime.command.accepted`
+2. `session.run.linked`
+3. `turn.input.user`
+4. `run.lifecycle.started`
+5. `task.stream.linked`
+6. `task.lifecycle.proposed` → `task.lifecycle.accepted` → `task.lifecycle.side_effect_intent` → `task.lifecycle.started` → `task.lifecycle.completed`(**出現兩輪:第二輪是 reminder-agent 噪音(reminder.agent.goal-reminder),_read_turn 必須過濾**)
+7. `run.output.delta`(payload.text 載串流文字)
+8. `run.usage`(stream kind = `exec.usage`,自己一條 stream)
+9. `run.terminal.completed`(payload 同時帶 terminal:'completed'(reason:null)**與完整 final text** —— 終局事件就有全文,毋需組裝 delta)
+硬規則:sessionId 只出現在 stream.id where stream.kind=='session';resume 旗標 = `--session-id <UUID>`;**sequence counter 每個 process 重啟**(resume 後從 2 起算、與前一輪重疊)—— 絕不可用於跨 run 排序;payload.kind 是 payload_type 的 snake_case 重複(run_terminal, run_output_delta);此詞彙與 MSP 名稱完全不相交(§2.52 警告證實)。稽核員 nit:exec1.jsonl 實為 19 行非 18 —— run.terminal.completed 在第 19 行、載 session-stream sequence 18(exec.usage 自有 stream 使行號與 seq 錯位),實質不受影響。
+
+### 5.4 Q10 auth 事實
+- `muse login` = **Meta 帳號 device-code flow**:"Log in with your Meta account: approve a code in your browser. **META_API_KEY always takes priority over the account login**"(env var 覆寫帳號登入)。
+- 憑證目錄 = `~/.config/muse/`:實測含 `.auth.json.lock`(0 bytes)+ settings.json ⇒ 憑證檔推論為 `~/.config/muse/auth.json`(未登入時本體缺席);`~/.muse` 不存在。
+- Logged-out:`muse usage` 印 "muse usage: not logged in: run \`muse login\` first"(LOGIN_GUIDANCE 文案來源)。
+- **serve / exec / acp 未登入全功能**,只要 `--provider echo`(本輪全部 probe 皆未登入跑完)。
+- **沒有 authRequired JSON-RPC error**(兩份錯誤表皆無);但 **TurnErrorKind 含 authRequired** —— 真 provider 的 auth 失敗會以 turn/completed terminal:'failed' + error.kind='authRequired' 現身。
+
+### 5.x 尚待 auth 的實驗(echo provider 搆不到的)
+1. **Q14 live 半**:在真 approval 上 park 的 turn 做 turn/cancel,觀測 approval/resolved{decision:'abort'} 是否到達(echo 開不出 approval;需 muse login 或 META_API_KEY)。
+2. **Q10 收尾**:實際執行 device-code login、確認 ~/.config/muse/auth.json 形狀/位置、實測訂閱帳號 vs META_API_KEY 優先序。
+3. **E7 family end-to-end**:真 approval/request 與 userInput/request 來回(receipt 回覆、decide 流程、多段 terminal:false 行為、protectedWrite 的 subscribed-connection 要求)。
+4. **真模型 turn fixtures**:turn/completed 的 usage 成員(echo fixtures 全缺)、真 item kinds(text/reasoning/toolCall)、TurnError payloads 含 error.kind='authRequired'。
