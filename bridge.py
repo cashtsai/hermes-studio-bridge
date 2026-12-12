@@ -72,6 +72,7 @@ import openclaw_provider
 from openclaw_push import PushOrigins
 import gemini_provider
 import grok_sdk
+import muse_sdk
 import opencode_sdk
 import orchestrator
 import live_update_event
@@ -822,6 +823,8 @@ def _media_session_cwd(session_id: str) -> str:
             return str((grok_sdk.get_session(rest) or {}).get("cwd") or "")
         if prov == "opencode":
             return str((opencode_sdk.get_session(rest) or {}).get("cwd") or "")
+        if prov == "muse":
+            return str((muse_sdk.get_session(rest) or {}).get("cwd") or "")
         if prov == "codex":
             return _CX_THREAD_CWD.get(rest, "")
         if prov in ("claude_code", "cc"):
@@ -24825,6 +24828,14 @@ async def v2_agents(request: Request):
          "auth": {"connected": True, "account": None},
          "can_create": True},
     ] if OPENCODE.configured() else []) + ([
+        # S8:muse 未登入也全功能(spec §5.4:serve/exec 零認證可跑;auth
+        # 失敗以 turn terminal 的 authRequired 呈現登入指引卡)→ connected
+        # 一律 True,照 opencode 的理由:報 False 會畫出一道不存在的登入牆。
+        {"provider": "muse", "name": "Muse", "kind": "code_agent",
+         "status": "ready",
+         "auth": {"connected": True, "account": None},
+         "can_create": True},
+    ] if MUSE.configured() else []) + ([
         # CC2 seam:旗標開才亮相(旗標關 = 對 app 完全不存在)。
         {"provider": "cc2", "name": "Claude Code (SDK)", "kind": "code_agent",
          "status": "ready", "auth": {"connected": True, "account": None}, "can_create": True},
@@ -24969,6 +24980,14 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
             _log_event("v2_opencode_list_failed", error=type(e).__name__,
                        error_message=str(e)[:160])
             degraded.append("opencode")
+    # S8:muse sessions(名錄制,同 S6/S7 —— 失敗就標 degraded,不無聲吞)。
+    if MUSE.configured():
+        try:
+            out.extend(await _muse_v2_rows())
+        except Exception as e:  # noqa: BLE001
+            _log_event("v2_muse_list_failed", error=type(e).__name__,
+                       error_message=str(e)[:160])
+            degraded.append("muse")
     # S4:openclaw sessions(SPEC §5)。未配置 → 整段缺席(零影響現有使用者);
     # 配置了但 gateway 掛 → 標 degraded,照 codex 同款不無聲吞錯。
     if OPENCLAW.configured():
@@ -25573,14 +25592,15 @@ async def v2_session_approve(session_id: str, request: Request):
         _cc2_approval_db_mark(aid, status)
         return {"ok": True, "session_id": session_id,
                 "approval_id": aid, "status": status}
-    if src[0] in ("gm", "gk", "oce"):
-        # S5/S6/S7:gemini/grok/opencode 的決議一律走統一 body
+    if src[0] in ("gm", "gk", "oce", "mu"):
+        # S5/S6/S7/S8:gemini/grok/opencode/muse 的決議一律走統一 body
         # ({approval_id, key}),
         # 上面 _approval_decide_core 已經收走。走到這裡 = 舊形狀 body 沒帶
         # approval_id —— 不准掉進下方 Codex fallback(拿 gemini/grok 的
         # key 當 thread id 去呼,壞得安靜又離奇;cc2 2026-10-29 同族事故)。
         raise http_err(400, "APPROVAL_ID_REQUIRED",
-                       f"{src[0]} 的審批決議要帶 approval_id")
+                       f"{src[0]} 的審批決議要帶 approval_id"
+                       "(approval 卡或 GET /app/v1/approvals)")
     approved, for_session = _codex_permission_choice(body)
     thread_id = src[1]
     client = _cx_client_for_thread(thread_id)
@@ -25639,6 +25659,8 @@ async def v2_session_input(session_id: str, request: Request):
         return await _gk_input_core(src[1], session_id, body)
     if src[0] == "oce":
         return await _oce_input_core(src[1], session_id, body)
+    if src[0] == "mu":
+        return await _mu_input_core(src[1], session_id, body)
     if src[0] == "cc2":
         # CC2 seam:忙碌 → 排隊(turn end 後 drain,同 CX pending_inputs
         # 語意);turn 本體/卡片流全在 cc_sdk.py,這裡只做驗證與轉發。
@@ -25960,6 +25982,15 @@ async def v2_session_interrupt(session_id: str, request: Request):
             raise http_err(409, "NO_ACTIVE_TURN", "no active opencode turn")
         await OPENCODE.cancel(src[1])
         _log_event("opencode_interrupt", session=src[1][:32])
+        return {"ok": True, "session_id": session_id, "interrupted": True}
+    if src[0] == "mu":
+        # S8:serve 引擎 = turn/cancel(帶明確 turnId,spec §2.9;ack 只是
+        # admitted,真正收束靠 cancelled 終局摺到 waiter);exec 引擎 = kill
+        # (exit 130/143 → cancelled)。契約同款:無活躍 turn 一律 409。
+        if not _mu_busy(src[1]):
+            raise http_err(409, "NO_ACTIVE_TURN", "no active muse turn")
+        await MUSE.cancel(src[1])
+        _log_event("muse_interrupt", session=src[1][:32])
         return {"ok": True, "session_id": session_id, "interrupted": True}
     if src[0] == "oc":
         # SPEC §4:chat.abort {sessionKey}。v2 契約「無活躍 turn 一律 409」,
@@ -26915,6 +26946,14 @@ def _v2_card_source(session_id: str) -> tuple:
                 raise http_err(404, "SESSION_NOT_FOUND",
                                "empty opencode session key")
             return ("oce", rest)
+        if prov == "muse":
+            # S8:未安裝 → 整個 id 空間不存在(404,照 gemini/grok 慣例)。
+            if not MUSE.configured():
+                raise http_err(404, "SESSION_NOT_FOUND", "muse not installed")
+            if not rest:
+                raise http_err(404, "SESSION_NOT_FOUND",
+                               "empty muse session key")
+            return ("mu", rest)
         if prov == "openclaw":
             # S4:rest = 完整 sessionKey(本身含冒號,如 agent:main:main),
             # partition 之後整段原樣保留。未配置 → 404(對外表現同不存在)。
@@ -28742,6 +28781,42 @@ async def _oce_op_config_write(rest: str, request: Request):
             "config": OPENCODE.current_config(acp_sid)}
 
 
+async def _mu_op_rename(rest: str, request: Request):
+    body = await _json_body(request)
+    new = str(body.get("name") or body.get("title") or "").strip()
+    if not new:
+        raise http_err(400, "NAME_REQUIRED", "name 必填")
+    row = await asyncio.to_thread(muse_sdk.rename_session, rest, new)
+    if row is None:
+        raise http_err(404, "SESSION_NOT_FOUND", f"找不到 muse session {rest}")
+    _log_event("muse_renamed", session=rest[:32], title=new[:60])
+    return {"ok": True, "session_id": f"muse:{rest}", "title": row.get("title")}
+
+
+async def _mu_op_archive(rest: str, request: Request):
+    body = await _json_body(request)
+    archived = bool(body.get("archived", True))
+    row = await asyncio.to_thread(muse_sdk.set_archived, rest, archived)
+    if row is None:
+        raise http_err(404, "SESSION_NOT_FOUND", f"找不到 muse session {rest}")
+    _log_event("muse_archived", session=rest[:32], archived=archived)
+    return {"ok": True, "session_id": f"muse:{rest}", "archived": archived}
+
+
+async def _mu_op_history(rest: str, request: Request):
+    """muse 歷史:分頁權威是 bridge 逐字稿(offset 語意與其他五家一致)。
+
+    原生補頁刻意**不做**:MSP 的歷史讀取面(view/page)params/result 從未
+    byte 驗證過(spec §1.5「unfetched」),盲呼叫違反 probe 紀律 ——
+    view/page 形狀 dump 下來之後再補那一格(S6 的 updates_tail 位置)。
+    """
+    q = request.query_params
+    limit = max(1, min(int(q.get("limit") or 40), 200))
+    offset = max(0, int(q.get("offset") or 0))
+    return await asyncio.to_thread(muse_sdk.transcript_page,
+                                   rest, limit, offset)
+
+
 #: 對齊矩陣。op → provider → handler(rest, request)。
 #: ⚠️ 改這張表(加 op / 加 provider / 挖格)必同步看
 #: tests/test_v2_session_ops.py 的 `_V2_OPS_KNOWN_GAPS` —— 守門會紅給你看。
@@ -28752,6 +28827,7 @@ _V2_SESSION_OPS: dict = {
         "gemini":      _gm_op_rename,
         "grok":        _gk_op_rename,
         "opencode":    _oce_op_rename,
+        "muse":        _mu_op_rename,
         # codex:app-server 沒有 thread rename API(thread 標題由內容生成)。
         # openclaw:session 身分在 OpenClaw 端,bridge 無權改名。
     },
@@ -28762,6 +28838,7 @@ _V2_SESSION_OPS: dict = {
         "gemini":      _gm_op_archive,
         "grok":        _gk_op_archive,
         "opencode":    _oce_op_archive,
+        "muse":        _mu_op_archive,
     },
     "history": {
         "claude_code": _cc_op_history,
@@ -28770,6 +28847,7 @@ _V2_SESSION_OPS: dict = {
         "gemini":      _gm_op_history,
         "grok":        _gk_op_history,
         "opencode":    _oce_op_history,
+        "muse":        _mu_op_history,
     },
     # config:統一控制面(SessionControlSheet)的讀/寫。codex 的實作在
     # `/app/v2/sessions/{id}/config` 的 inline 路徑(出貨已久,一個位元不動),
@@ -28875,6 +28953,28 @@ _PROVIDER_CAPS: dict = {
         "interrupt": True, "queued_messages": True, "streaming": "live",
         "terminal_status_quality": "strong", "approvals": True,
         "approval_callbacks_live_only": True, "native_id_strength": "weak",
+    },
+    "muse": {
+        # 2026-12-12 依 spec §5 VERIFIED FACTS 逐項宣告:
+        # interrupt=True:serve=turn/cancel(帶明確 turnId)、exec=kill
+        #   (exit 130/143 → cancelled)—— 兩引擎都真的收得掉回合。
+        # terminal_status_quality=strong:turn/completed 帶 `terminal`
+        #   欄位(byte 驗證),exec 的 run.terminal.* 同級。
+        # approvals:只有 serve 引擎有審批線;exec 一律 --disable-approval
+        #   (headless 無線可決)—— 宣告了就是死鈕,所以跟著 backend 走。
+        # approval_callbacks_live_only=False:審批真相在 muse server
+        #   (durable,approvals never expire、park turn、活過重啟;
+        #   decide 走 approval/decide,bridge 重啟後靠 listPending reseed
+        #   重建決議所需的 ref)—— openclaw 同款,不是記憶體 Future。
+        # native_id_strength=weak:v2 id 的 rest 是 bridge 名錄 key,
+        #   muse sessionId 蒸發(-32020/-32024/-32011)時換一顆續命
+        #   (同 gemini/grok/opencode 的解耦設計)。
+        # **沒宣告的**:compact(MSP 方法索引沒有 compact 面,未實證 ——
+        #   「管線存在≠端到端通」,何況連管線都沒看到)。
+        "interrupt": True, "queued_messages": True, "streaming": "live",
+        "terminal_status_quality": "strong",
+        "approvals": muse_sdk.backend() == "serve",
+        "approval_callbacks_live_only": False, "native_id_strength": "weak",
     },
     "openclaw": {
         "interrupt": False, "queued_messages": True, "streaming": "live",
@@ -29251,6 +29351,11 @@ def _guest_cards_feed(session_id: str, record: dict, resolved: str = "") -> None
                  else d.handle_approval(record))
         elif sid.startswith("opencode:"):
             d = _OCE_CARD_DIGESTS.get(sid.split(":", 1)[1])
+            if d:
+                (d.resolve_approval(record, resolved) if resolved
+                 else d.handle_approval(record))
+        elif sid.startswith("muse:"):
+            d = _MU_CARD_DIGESTS.get(sid.split(":", 1)[1])
             if d:
                 (d.resolve_approval(record, resolved) if resolved
                  else d.handle_approval(record))
@@ -30009,6 +30114,10 @@ def _failover_availability() -> dict:
         # opencode 沒有登入牆(零認證就能跑免費模型池)—— 報 False 會憑空
         # 造出一道登入牆,把一個本來能用的備援關掉。
         "opencode": {"installed": OPENCODE.configured(), "logged_in": True},
+        # muse 沒有登入牆(spec §5.4:未登入也全功能;auth 失敗以 turn
+        # terminal 的 authRequired 呈現)—— 報 False 會憑空造出登入牆,
+        # 同 opencode 的理由。
+        "muse": {"installed": MUSE.configured(), "logged_in": True},
         "openclaw": {"installed": OPENCLAW.configured(), "logged_in": True},
         "hermes": {"installed": True, "logged_in": True},
     }
@@ -33962,6 +34071,815 @@ async def opencode_config_put(request: Request):
             "model_scope": "session"}
 
 
+# ─────────── S8:Muse(muse-code,MSP 非 ACP)provider ──────────────────────
+# 傳輸層 muse_sdk.py(泵與 grok/opencode 共用 acp_rail,MSP 語意在 sdk);
+# 卡片 carddigest.MuseDigest。協定正典:docs/MUSE_PROVIDER_SPEC.md(§5 為
+# byte-level 實證)。與 S6/S7 的三個真實差異:
+#
+# 1. **update 方言不同**:muse_sdk 把 MSP 通知正規化成自家詞彙
+#    (turn_delta/turn_thought/turn_status/turn_terminal/approval_resolved/
+#    user_input/user_input_settled),不偽造 ACP sessionUpdate 幀。
+# 2. **審批是 durable(openclaw 模式)**:真相在 muse server(永不過期、
+#    park turn、活過重啟),決議走 approval/decide 指令 —— 沒有記憶體
+#    Future 等待者;bridge 重啟後靠 approval/listPending reseed 重建。
+# 3. **沒有登入牆**(spec §5.4):未登入也全功能;auth 失敗以 turn terminal
+#    的 authRequired 呈現 LOGIN_GUIDANCE。所以這裡**沒有** _require_login。
+#
+# 引擎雙軌:POCKET_MUSE_BACKEND=serve(預設,常駐 MSP)| exec(降級,
+# 每回合一顆 `muse exec --json --disable-approval` —— 無審批線)。
+# 未安裝 → 全部靜默缺席(APNs 金鑰缺席模式)。
+
+MUSE = muse_sdk.make_client(log=_log_event)
+_MU_CARD_DIGESTS: dict = {}
+_MU_TURNS: dict = {}     # sid -> {"cid","text","key"}(進行中 turn 的路由表)
+#: 忙碌時排隊的輸入(key -> [(content, blocks, turn_cid)]);收尾時 drain。
+_MU_INPUT_QUEUE: dict = {}
+#: 決議所需的 wire ref(aid -> {sid, approval_id, requirement, turn_id})。
+#: 刻意**不是**等待者 Future(S6/S7 的 live-only 模式)—— muse 審批 durable,
+#: 這張表只是省一趟 listPending;bridge 重啟後 `_mu_approval_meta` 會以
+#: approval/listPending 現場重建(openclaw 的 reseed 前例),所以不落 DB。
+_MU_APPROVAL_META: dict = {}
+
+#: 回合失敗分類 → 人話 + 下一步(spec §2.10 的表,機制同其他五家:
+#: 比對 needles、hint 要講出下一步)。auth 是 muse 最特殊的一條:沒有
+#: 登入牆,authRequired 只會以 turn terminal 出現(spec §5.4)。
+_MU_FAILURE_RULES = (
+    ("auth", ("authrequired", "not_logged_in", "unauthenticated", "401"),
+     muse_sdk.LOGIN_GUIDANCE),
+    ("gate", ("gate_off", "experimentalrequired", "exit 5"),
+     muse_sdk.GATE_MSG),
+    ("session_in_use", ("session_in_use", "-32021", "sessioninuse"),
+     "這條 Muse session 被另一個 Muse 客戶端(TUI)開著 —— 先在那邊關掉,"
+     "或換一條新對話。"),
+    ("too_large", ("-32002", "inputtoolarge"),
+     "訊息超過 Muse 的單回合上限 —— 縮短內容或拆小再送。"),
+    ("workspace", ("-32029", "workspacenottrusted"),
+     "Muse 不信任這個工作目錄 —— 在主機的 muse TUI 開一次該目錄並核可"
+     "信任後再試。"),
+    ("rejected", ("-32030", "commandrejected"),
+     "Muse 拒絕了這個指令(commandRejected)—— 重送一輪;持續發生請查 "
+     "muse 的 cli-stderr.log。"),
+    ("busy", ("-32001", "overloaded", "-32031", "backpressured",
+              "-32015", "startuppending"),
+     "Muse 正忙(overloaded/backpressured)—— bridge 已自動退避重試過,"
+     "稍等一下再送一次。"),
+    ("timeout", ("timeout", "timed out", "deadline"),
+     "Muse 這一回合等太久被中斷了。內容多的話可以拆小一點再試,"
+     "或用中斷按鈕收掉這回合。"),
+    ("unavailable", ("process_lost", "-32039", "daemondraining",
+                     "connection refused", "unavailable"),
+     "Muse 行程斷線或正在收攤 —— bridge 會自動重連,過一下再試。"),
+    ("no_binary", ("no_binary", "不在"),
+     "這台主機還沒安裝 Muse CLI(brew install --cask muse-code,"
+     "或設 POCKET_MUSE_BIN 指到執行檔)。"),
+)
+
+
+def _muse_failure_kind(exc: BaseException) -> str:
+    blob = f"{type(exc).__name__} {getattr(exc, 'code', '')} {exc}".lower()
+    for kind, needles, _ in _MU_FAILURE_RULES:
+        if any(n in blob for n in needles):
+            return kind
+    return "other"
+
+
+def _muse_failure_text(exc: BaseException) -> str:
+    """認得出 → 人話 + 下一步;認不出 → 照舊附原始訊息(不吞唯一線索)。"""
+    raw = str(exc)[:160]
+    blob = f"{type(exc).__name__} {getattr(exc, 'code', '')} {exc}".lower()
+    for _kind, needles, msg in _MU_FAILURE_RULES:
+        if any(n in blob for n in needles):
+            return msg
+    return f"Muse 回合失敗：{raw}"
+
+
+def _muse_key_from_session_id(session_id: str) -> str | None:
+    sid = str(session_id or "")
+    if not sid.startswith("muse:"):
+        return None
+    rest = sid.split(":", 1)[1].strip()
+    return rest or None
+
+
+def _mu_busy(key: str) -> bool:
+    return any(t.get("key") == key for t in _MU_TURNS.values())
+
+
+def _mu_turn_hold(key: str) -> str:
+    """在 create_task 之前把佔位鍵壓進 _MU_TURNS(見 _mu_run_turn docstring),
+    回佔位鍵。呼叫點:input 的非忙碌路、queue drain。"""
+    hold = f"mu-hold-{uuid.uuid4().hex[:8]}"
+    _MU_TURNS[hold] = {"cid": "", "text": "", "key": key}
+    return hold
+
+
+def _mu_key_for_sid(sid: str) -> str:
+    """update/request 幀的 sessionId → bridge key。進行中 turn 的路由表
+    優先(零 IO);沒有才查名錄(reseed/他端決議的幀)。"""
+    t = _MU_TURNS.get(sid)
+    if t and t.get("key"):
+        return str(t["key"])
+    return MUSE.acp_to_key(sid) or ""
+
+
+async def _mu_card_digest(key: str):
+    """取得(必要時建立+seed)該 key 的 digest。seed 來源 = 自家逐字稿
+    (session/resume 的重述刻意不用 —— 卡 id 要穩定,同 S5/S6/S7)。"""
+    d = _MU_CARD_DIGESTS.get(key)
+    if d is None:
+        d = _MU_CARD_DIGESTS[key] = carddigest.MuseDigest()
+        d.store.media_session_id = f"muse:{key}"
+    if not d.seeded:
+        d.seeded = True
+        try:
+            msgs = await asyncio.to_thread(muse_sdk.transcript_read, key)
+            d.seed_messages(msgs)
+            d._status()
+        except Exception as e:  # noqa: BLE001
+            d.seeded = False
+            _log_event("mu_card_seed_error", session=key[:48],
+                       error=str(e)[:200])
+            raise HTTPException(status_code=500, detail="muse card seed failed")
+    return d
+
+
+def _mu_on_update(sid: str, update: dict) -> None:
+    """muse_sdk 正規化 update → 進行中 turn 的卡片流。方言對照 spec §2.6:
+    turn_delta=正文、turn_thought/turn_status=狀態蓋章、turn_terminal 不在
+    這裡收尾(收尾權威是 call() 的返回,同 S6 的 session/prompt 模式)、
+    approval_resolved=他端決議的權威關卡、user_input*=fail-safe 系統卡。
+    沒有登記中的 turn(resume 重述)只處理審批/提問,正文一律忽略。"""
+    kind = str(update.get("type") or "")
+    t = _MU_TURNS.get(sid)
+    key = _mu_key_for_sid(sid)
+    if t:
+        # 錄製鉤(POCKET_RECORD_FIXTURE=目錄):方言是 muse 自家的,
+        # method 名如實標注,不冒充 ACP session/update。
+        _record_digest_fixture_frame(str(t["key"]), "muse/update", update)
+    d = _MU_CARD_DIGESTS.get(key) if key else None
+    if kind == "turn_delta":
+        if not t or d is None:
+            return
+        text = str(update.get("text") or "")
+        if text:
+            t["text"] += text
+            d.turn_delta(t["cid"], text)
+    elif kind == "turn_thought":
+        if d is not None and t:
+            d.turn_status("思考中")
+    elif kind == "turn_status":
+        if d is None or not t:
+            return
+        state = str(update.get("state") or "")
+        if update.get("tool"):
+            d.turn_status(f"使用工具:{str(update['tool'])[:40]}")
+        elif state == "turn_started":
+            d.turn_status("回覆中")
+        elif state == "degraded":
+            # view/gap:view/page 形狀未實證,不盲補頁(deviation 記錄在
+            # spec §1.5)—— 大聲標注,正確性由 turn 收尾兜底。
+            d.turn_status("事件流有缺口,內容可能不完整")
+    elif kind == "approval_resolved":
+        aid = str(update.get("approval_id") or "")
+        if aid:
+            _mu_schedule(_mu_approval_resolved_async(
+                key, aid, str(update.get("decision") or "")))
+    elif kind == "user_input":
+        if key:
+            _mu_user_input_card(key, update)
+    elif kind == "user_input_settled":
+        if key:
+            _mu_user_input_card(key, update, settled=True)
+    # turn_terminal:刻意不動卡片 —— waiter 收口後 _mu_run_turn 統一 turn_end。
+
+
+def _mu_schedule(coro) -> None:
+    """同步 update 掛鉤裡的非同步後續(DB 標記等)排回事件圈;
+    沒有 running loop(同步測試)就放掉並留痕 —— 不准靜默。"""
+    try:
+        t = asyncio.get_running_loop().create_task(coro)
+    except RuntimeError:
+        coro.close()
+        _log_event("mu_schedule_no_loop")
+        return
+    _BG_TASKS.add(t)
+    t.add_done_callback(_BG_TASKS.discard)
+
+
+#: 審批 DB 收尾:直接共用 openclaw 的 `_oc_approval_mark`(同一句 UPDATE +
+#: pending 競態守門 + resolved 廣播,aid 全域唯一)—— 同一句 SQL 不抄第三份
+#: (S6 對 gemini 的 review 教訓)。
+_mu_approval_mark = _oc_approval_mark
+
+
+def _mu_approval_upsert(record: dict, meta: dict) -> str:
+    """pending approval 落 canonical approvals 表(provider='muse')。
+
+    與 `_oc_approval_upsert` 的差別:muse 有**多段審批**(decide 回
+    terminal:false 後同一 approvalId 會跟來更新版 request,requirement/
+    choices 都可能換)—— 已存在且仍 pending 的列要**更新** options/detail,
+    不是略過;已決的 id 照樣不復活。審批永不過期(spec §1.6)→
+    expires_at=NULL,`_approvals_expire` 的 sweeper 天然跳過。
+    回 "new" / "updated" / ""(已決,不復活)。"""
+    import sqlite3
+    aid = record["id"]
+    con = sqlite3.connect(CANON_DB, timeout=30)
+    try:
+        row = con.execute("SELECT status FROM approvals WHERE id=?",
+                          (aid,)).fetchone()
+        if row and row[0] != "pending":
+            return ""
+        _MU_APPROVAL_META[aid] = meta
+        opts = json.dumps(record["options"], ensure_ascii=False)
+        if row:
+            con.execute("UPDATE approvals SET title=?, detail=?, options=? "
+                        "WHERE id=? AND status='pending'",
+                        (record["title"], record["detail"], opts, aid))
+            con.commit()
+            return "updated"
+        con.execute("INSERT INTO approvals"
+                    "(id,title,source,risk,detail,created_at,expires_at,status,"
+                    "decided_at,result,callback,session_id,provider,kind,options) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (aid, record["title"], record["source"], record["risk"],
+                     record["detail"], record["created_at"], None,
+                     "pending", None, None, None, record["session_id"],
+                     "muse", "permission", opts))
+        con.commit()
+        return "new"
+    except Exception as e:  # noqa: BLE001
+        _log_event("mu_approval_upsert_failed", approval_id=aid[:40],
+                   error=type(e).__name__, error_message=str(e)[:160])
+        return ""
+    finally:
+        con.close()
+
+
+def _mu_cards_feed_approval(key: str, record: dict, resolved: str = "") -> None:
+    """approval 建立/決議 → 對應 muse session 的 approval 卡(digest 不在 =
+    正常,審核中心照樣有;不為一張卡冷建)。"""
+    d = _MU_CARD_DIGESTS.get(key)
+    if d is None:
+        return
+    try:
+        if resolved:
+            d.resolve_approval(record, resolved)
+        else:
+            d.handle_approval(record)
+    except Exception as exc:                      # noqa: BLE001
+        _log_exc("mu_cards_feed_approval", exc, expected=False)
+
+
+def _mu_approval_record(key: str, params: dict) -> tuple[dict, dict]:
+    """approval/request params → (統一 approval 物件, 決議 wire ref)。
+
+    durable 身分 = approvalId(request id 是連線 scope 的,不用);
+    requirementId 必須回填 request 的 currentRequirementId **原物件**
+    (ApprovalRequirementRef {approvalId, sourceIndex},spec §1.6)。
+    subject 形狀未逐欄實證 → 防禦性取 title/名稱類欄位,取不到給通稱,
+    detail 保留原始 JSON 片段(不吞唯一線索)。"""
+    p = params or {}
+    raw_aid = str(p.get("approvalId") or "")
+    subject = p.get("subject") if isinstance(p.get("subject"), dict) else {}
+    tool = str(subject.get("title") or subject.get("name") or
+               subject.get("toolName") or p.get("toolName") or "工具")[:60]
+    t = _MU_TURNS.get(str(p.get("sessionId") or ""))
+    record = {
+        "id": f"mu-{raw_aid}",
+        "title": f"Muse 要使用「{tool}」",
+        "source": f"muse:{key}",
+        # MSP 的 choices 沒有風險語意;風險分級是 v2 的事,先誠實給 normal
+        # (S6 同款判斷)。
+        "risk": "normal",
+        "detail": json.dumps(subject or {k: p[k] for k in ("toolName",)
+                                         if p.get(k)},
+                             ensure_ascii=False)[:800],
+        "created_at": int(time.time()),
+        "expires_at": None,          # 審批永不過期(spec §1.6)
+        "session_id": f"muse:{key}",
+        "turn_id": ("turn-" + str(t["cid"])) if t and t.get("cid")
+                   else (f"turn-{p.get('turnId')}" if p.get("turnId") else ""),
+        # 正規化成契約形狀 {key,label,style}(_gm_normalize_options 同契約;
+        # choices 是 server-minted,client 絕不自造選項 —— label 永不留白)。
+        "options": muse_sdk._mu_normalize_choices(p.get("availableChoices")),
+    }
+    meta = {"sid": str(p.get("sessionId") or ""),
+            "approval_id": raw_aid,
+            "requirement": (p.get("currentRequirementId")
+                            if isinstance(p.get("currentRequirementId"), dict)
+                            else None),
+            "turn_id": str(p.get("turnId") or "")}
+    return record, meta
+
+
+def _mu_user_input_card(key: str, update: dict, settled: bool = False) -> None:
+    """userInput fail-safe 卡(spec §2.8):只呈現、不代答 —— server 會在
+    autoResolutionMs×題數後自己收束(timedOut);settled 時同卡收尾。
+    autoResolutionMs 可能整個缺席 → 文案要能說「不會自動結束」。"""
+    d = _MU_CARD_DIGESTS.get(key)
+    if d is None:
+        return
+    uid = str(update.get("user_input_id") or "")
+    if not uid:
+        return
+    cid = f"card-mu-ui-{uid}"
+    if settled:
+        text = "✅ Muse 的提問已收束(已回答或自動結束)。"
+    else:
+        tool = str(update.get("tool") or "工具")[:40]
+        qs = [q for q in (update.get("questions") or []) if q]
+        auto = update.get("auto_settle_s")
+        tail = (f"(約 {int(auto)} 秒後自動結束)" if auto
+                else "(不會自動結束,請到主機的 Muse TUI 回答)")
+        text = (f"🙋 Muse 在等你回答({tool}){tail}\n"
+                + "\n".join(f"‧ {q}" for q in qs[:3]))
+    d.store.upsert_card(carddigest.make_card(
+        cid, d.store.turn_id, "system", "text",
+        {"text": text, "fallback_text": text}))
+
+
+async def _mu_approval_resolved_async(key: str, raw_aid: str,
+                                      decision: str) -> None:
+    """approval/resolved(廣播,protected)→ 權威關卡:他端(muse TUI /
+    別的 client)決議也要讓 DB 與卡片收尾。本 bridge 自己決議時這裡的
+    mark 會因已非 pending 而 no-op —— 兩條路冪等。"""
+    aid = f"mu-{raw_aid}"
+    dec = decision.lower()
+    status = ("approved" if dec.startswith("approved")
+              else "expired" if dec == "timedout"
+              else "denied")
+    if not await asyncio.to_thread(_mu_approval_mark, aid, status, decision):
+        _MU_APPROVAL_META.pop(aid, None)
+        return
+    _MU_APPROVAL_META.pop(aid, None)
+    row = await asyncio.to_thread(_approval_get_row, aid)
+    if row and key:
+        _mu_cards_feed_approval(key, row, status)
+    _log_event("mu_approval_resolved_upstream", approval_id=aid[:40],
+               decision=decision[:30], status=status, session=key[:32])
+
+
+async def _mu_on_request(frame: dict):
+    """server→client 請求(approval/request、userInput/request;含 sdk 的
+    listPending reseed 合成幀 —— 同一條路,upsert 的 id-dedupe 讓現場請求與
+    reseed 安全相撞,openclaw 前例)。回覆只是 presentation receipt(`{}`,
+    spec §1.6:改不了任何狀態)—— turn 由 server 端 park,收尾只有
+    approval/decide 一條路。"""
+    method = str(frame.get("method") or "")
+    params = frame.get("params") or {}
+    if method == "approval/request":
+        if not str(params.get("approvalId") or ""):
+            _log_event("mu_approval_request_malformed",
+                       keys=",".join(sorted(params)[:8]))
+            return {}
+        note = getattr(MUSE, "note_approval_request", None)
+        if note:
+            note(params)   # parked 簿記(waiter 逾時續命靠它)
+        key = _mu_key_for_sid(str(params.get("sessionId") or ""))
+        if not key:
+            _log_event("mu_approval_unroutable",
+                       approval_id=str(params.get("approvalId"))[:40])
+            return {}
+        record, meta = _mu_approval_record(key, params)
+        got = await asyncio.to_thread(_mu_approval_upsert, record, meta)
+        if got:
+            # new 與 updated(多段換選單)都要重畫 pending 卡。
+            _mu_cards_feed_approval(key, record)
+            if got == "new":
+                _approval_push(record["id"], record["title"],
+                               record["detail"], record["session_id"])
+            _log_event("mu_approval_requested", approval_id=record["id"][:40],
+                       session=key[:32], stage=got,
+                       options=len(record["options"]))
+        return {}
+    if method in ("userInput/request", "userInput/requested"):
+        key = _mu_key_for_sid(str(params.get("sessionId") or ""))
+        if key:
+            _mu_user_input_card(key, {"type": "user_input",
+                                      **muse_sdk.user_input_card(params)})
+        return {}
+    return None   # 其他 server→client 請求交回泵的保守預設
+
+
+async def _mu_approval_meta_for(aid: str, row: dict) -> dict | None:
+    """決議所需 wire ref。記憶體命中直接回;miss(bridge 重啟過)→ 以
+    approval/listPending 現場重建(審批 durable,server 是真相)——
+    這就是 muse 版的「重啟後仍可答」,對應 caps 的 live_only=False。"""
+    meta = _MU_APPROVAL_META.get(aid)
+    if meta and meta.get("requirement") is not None:
+        return meta
+    key = _muse_key_from_session_id(str(row.get("session_id") or ""))
+    if not key:
+        return None
+    try:
+        sid = await MUSE.ensure_session(key)
+        res = await MUSE.msp("approval/listPending", {"sessionId": sid})
+    except Exception as e:  # noqa: BLE001 — 查不到就老實說,呼叫端給 409
+        _log_event("mu_approval_refetch_failed", approval_id=aid[:40],
+                   error=type(e).__name__, error_message=str(e)[:160])
+        return None
+    raw_aid = aid[3:] if aid.startswith("mu-") else aid
+    for ap in (res or {}).get("approvals") or []:
+        if isinstance(ap, dict) and str(ap.get("approvalId") or "") == raw_aid:
+            record, meta = _mu_approval_record(key, ap)
+            await asyncio.to_thread(_mu_approval_upsert, record, meta)
+            return meta
+    return None
+
+
+async def _mu_approval_decide(aid: str, row: dict, b: dict) -> dict:
+    """統一決議路由的 muse 分支:approval/decide 五欄全帶(approvalId/
+    choiceId/commandId/requirementId(OBJECT)/sessionId,spec §1.6)。
+    `{approve: bool}` 相容糖 → options 的 primary/deny 第一鍵。
+    decide 結果 `terminal:false` = 多段審批 —— **不關卡**,同 approvalId
+    會跟來更新版 request(_mu_on_request 的 upsert 會換選項)。"""
+    if muse_sdk.backend() != "serve":
+        raise http_err(409, "APPROVAL_NOT_PENDING",
+                       "muse exec 引擎沒有審批線(--disable-approval)——"
+                       "要用審批,改 POCKET_MUSE_BACKEND=serve")
+    options = row.get("options") or []
+    okeys = [str(o.get("key") or "") for o in options]
+    key = str(b.get("key") or "").strip()
+    if not key:
+        approve = _approval_bool_from_body(b)
+        want = "primary" if approve else "deny"
+        key = next((str(o.get("key")) for o in options
+                    if o.get("style") == want), "")
+        if not key:
+            raise http_err(409, "APPROVAL_CHANGED",
+                           "這筆審批沒有對應的放行/駁回選項 —— 重整後"
+                           "從卡片的選項裡挑一個")
+    if key not in okeys:
+        raise http_err(400, "UNKNOWN_KEY", f"key 必須是 {okeys} 之一")
+    meta = await _mu_approval_meta_for(aid, row)
+    if not meta or not meta.get("sid") or meta.get("requirement") is None:
+        await asyncio.to_thread(_mu_approval_mark, aid, "expired")
+        raise http_err(409, "APPROVAL_NOT_PENDING",
+                       "Muse 端已沒有這筆待審(可能已在 TUI 決議)——"
+                       "重整列表看最新狀態")
+    try:
+        res = await MUSE.decide_approval(meta["sid"], meta["approval_id"],
+                                         meta["requirement"], key)
+    except muse_sdk.MuseError as e:
+        code = str(getattr(e, "code", "") or "")
+        if code == "-32051":   # already resolved:讓 approval/resolved 對帳
+            raise http_err(409, "APPROVAL_NOT_PENDING",
+                           "Muse 這筆審批已在別處決議")
+        if code in ("-32052", "-32053"):   # 選單/段位過期 → 重抓重畫
+            _MU_APPROVAL_META.pop(aid, None)
+            fresh = await _mu_approval_meta_for(aid, row)
+            if fresh:
+                rec = await asyncio.to_thread(_approval_get_row, aid)
+                mkey = _muse_key_from_session_id(
+                    str(row.get("session_id") or "")) or ""
+                if rec and mkey:
+                    _mu_cards_feed_approval(mkey, rec)
+            raise http_err(409, "APPROVAL_CHANGED",
+                           "審批選項已更新 —— 請在重畫後的卡片重新選一次")
+        raise http_err(502, "PROVIDER_ERROR", _muse_failure_text(e))
+    mkey = _muse_key_from_session_id(str(row.get("session_id") or "")) or ""
+    if (res or {}).get("terminal") is False:
+        # 多段(shell)審批:這一段滿足了,卡片保持 pending 等更新版 request。
+        _log_event("mu_approval_stage_ok", approval_id=aid[:40], key=key)
+        _mu_cards_feed_approval(mkey, {**row, "title": str(row.get("title") or "")
+                                       + "(多段審批,還有下一段)"})
+        return {"id": aid, "status": "pending", "key": key, "terminal": False}
+    styles = {str(o.get("key") or ""): str(o.get("style") or "")
+              for o in options}
+    status = "approved" if styles.get(key) == "primary" else "denied"
+    if not await asyncio.to_thread(_mu_approval_mark, aid, status, key):
+        raise HTTPException(status_code=409, detail="already decided or expired")
+    _MU_APPROVAL_META.pop(aid, None)
+    _mu_cards_feed_approval(mkey, row, status)
+    _log_event("mu_approval_decision", approval_id=aid[:40], status=status,
+               key=key, session=mkey[:32])
+    return {"id": aid, "status": status, "key": key}
+
+
+MUSE.on_update = _mu_on_update
+MUSE.on_request = _mu_on_request
+
+
+def _mu_turn_end_push(key: str, digest, summary: str, ok: bool) -> None:
+    """回合收尾 → 沒人在看(無 SSE 訂閱者)就推播;失敗也推(⚠️)——
+    背景掛掉而使用者不知道,比成功不通知更糟(S5/S6 同款)。"""
+    try:
+        if getattr(digest.store, "_wakers", None):
+            return
+        row = muse_sdk.get_session(key) or {}
+        display = (row.get("title") or "").strip() or f"Muse {key[:8]}"
+        _turn_end_push(f"muse:{key}", display, summary,
+                       outcome="completed" if ok else "failed")
+    except Exception as exc:            # noqa: BLE001
+        _log_exc("mu_turn_end_push", exc, expected=True)
+
+
+async def _mu_run_turn(key: str, content: str,
+                       blocks: list | None = None,
+                       hold: str = "", turn_cid: str = "") -> None:
+    """`hold` = 呼叫端在 create_task 前先壓進 _MU_TURNS 的佔位鍵(S6 的
+    同款競態窗口:ensure_session 的 await 期間 busy 必須已為真,否則第二則
+    輸入會繞過排隊開第二輪)。finally 無條件收佔位 —— 半路炸掉也不准把
+    busy 卡死。回合逾時/審批 park 的續命都在 muse_sdk 的 waiter 裡。"""
+    d = await _mu_card_digest(key)
+    cid = turn_cid or uuid.uuid4().hex[:10]
+    sid = ""
+    d.turn_begin(cid, "已送達 Muse，回覆中。")
+    try:
+        sid = await MUSE.ensure_session(key)
+        _MU_TURNS[sid] = {"cid": cid, "text": "", "key": key}
+        if hold:
+            _MU_TURNS.pop(hold, None)
+        muse_sdk.touch_session(key, title_hint=content)
+        res = await MUSE.call(
+            "session/prompt",
+            {"sessionId": sid,
+             "prompt": ([{"type": "text", "text": content}] if content else [])
+                       + (blocks or [])})
+        full = _MU_TURNS.get(sid, {}).get("text", "")
+        mid = ""
+        if full:
+            mid = await asyncio.to_thread(
+                muse_sdk.transcript_append, key, "assistant", full)
+        d.turn_end(cid, full, reply_mid=mid)
+        _log_event("muse_turn_end", session=key[:32],
+                   stop=str((res or {}).get("stopReason") or ""),
+                   chars=len(full))
+        _mu_turn_end_push(key, d, full, ok=True)
+    except Exception as e:  # noqa: BLE001
+        partial = _MU_TURNS.get(sid, {}).get("text", "") if sid else ""
+        try:
+            d.turn_end(cid, partial, error=_muse_failure_text(e))
+        except Exception as e2:  # noqa: BLE001
+            _log_exc("mu_turn_end_error", e2, expected=True)
+        _log_event("muse_turn_failed", session=key[:32],
+                   error=type(e).__name__, error_message=str(e)[:160],
+                   kind=_muse_failure_kind(e))
+        _mu_turn_end_push(key, d, _muse_failure_text(e), ok=False)
+    finally:
+        if sid:
+            _MU_TURNS.pop(sid, None)
+        if hold:
+            _MU_TURNS.pop(hold, None)   # 半路炸掉也不准把 busy 卡死
+        # 回合收尾掃卡掛附件(與 CC/cc2/gemini/grok/opencode 同一支)。
+        _schedule_media_attach(d.store, _store_media_sid(d.store, f"muse:{key}"))
+        # C11 drain:失敗也 drain,否則後送的訊息永遠卡著(S5/S6 同款)。
+        pending = _MU_INPUT_QUEUE.get(key)
+        if pending:
+            nxt = pending.pop(0)
+            nxt_content, nxt_blocks = nxt[:2]
+            if not pending:
+                _MU_INPUT_QUEUE.pop(key, None)
+            _log_event("muse_queue_drain", session=key[:32],
+                       remaining=len(pending))
+            t2 = asyncio.create_task(
+                _mu_run_turn(key, nxt_content, nxt_blocks,
+                             hold=_mu_turn_hold(key),
+                             turn_cid=nxt[2] if len(nxt) > 2 else ""))
+            _BG_TASKS.add(t2)
+            t2.add_done_callback(_BG_TASKS.discard)
+
+
+async def _muse_v2_rows() -> list:
+    if not MUSE.configured():
+        return []
+    rows = await asyncio.to_thread(muse_sdk.list_sessions)
+    out = [muse_sdk.session_v2_row(r, busy=_mu_busy(str(r.get("id"))))
+           for r in rows[:20]]
+    if not out:
+        # 新裝也要有一個入口:第一則訊息送到 muse:default 才真正開 session。
+        out = [muse_sdk.session_v2_row({"id": "default", "title": "Muse"})]
+    # 待審表一次查完整個 provider 再逐列對(S6 同款,不在列表熱路徑逐列掃)。
+    try:
+        pend = await asyncio.to_thread(_muse_pending_by_session)
+    except Exception as exc:                      # noqa: BLE001
+        _log_exc("mu_pending_scan", exc, expected=True)
+        pend = {}
+    return [_mu_row_align(r, pend) for r in out]
+
+
+def _mu_row_align(row: dict, pend: dict) -> dict:
+    """對齊 v2 契約(S5/S6 的兩個教訓):last_event_at 要 ISO8601 UTC;
+    待審要在列表看得出來(muse 的審批**永不過期**,看不出來就是永遠掛著
+    一個隱形的「它在等你」)。`pend` 由呼叫端一次查好傳入。"""
+    row = dict(row)
+    row["last_event_at"] = _v2_iso_utc(row.get("last_event_at") or None)
+    hit = (pend or {}).get(str(row.get("id") or ""))
+    if hit:
+        row["status"] = "waiting_approval"
+        meta = dict(row.get("meta") or {})
+        meta["approval"] = hit
+        row["meta"] = meta
+    return row
+
+
+async def _mu_input_core(key: str, session_id: str, body: dict) -> dict:
+    """v2 統一 input(契約 §4.4)的 muse 分支:收下即回 ack,回覆走卡片
+    事件流。client_id 去重與 cc 共用同一套 TTL/鎖(S5/S6 同款)。"""
+    if not MUSE.configured():
+        raise http_err(404, "SESSION_NOT_FOUND", "muse not installed")
+    dedup, prior = await _mu_input_claim(key, body.get("client_id"))
+    if prior is not None:
+        return await _mu_input_wait_prior(prior)
+    try:
+        return await _mu_input_run(key, session_id, body, dedup)
+    except BaseException:
+        _cc_input_release(dedup)   # 失敗不留佔位,否則重試會被當成重複而卡住
+        raise
+
+
+async def _mu_input_claim(key: str, client_id):
+    return await _cc_input_claim(f"muse:{key}", client_id)
+
+
+async def _mu_input_wait_prior(prior) -> dict:
+    try:
+        await asyncio.wait_for(prior["event"].wait(), _CX_INPUT_INFLIGHT_WAIT)
+    except asyncio.TimeoutError:
+        _log_event("muse_input_dedup_wait_timeout")
+        return {"ok": True, "accepted": True, "deduplicated": True}
+    _log_event("muse_input_deduplicated")
+    return dict(prior.get("result") or
+                {"ok": True, "accepted": True, "deduplicated": True})
+
+
+async def _mu_input_run(key: str, session_id: str, body: dict,
+                        dedup) -> dict:
+    content = (body.get("content") or body.get("text") or "").strip()
+    attachments = body.get("attachments") or []
+    # 附件(S6 同款):影像 → TurnInputPart image(serve 引擎;spec Q7 的
+    # closed enum);**exec 引擎只吃文字**(spec §5.3)→ 影像降級為存檔附
+    # 路徑,不默吞(muse_sdk 的 _to_input_parts 會把認不出的 block 跳過,
+    # 但那是最後防線,不是投遞策略)。語音 → 轉寫;其他 → 存檔附路徑。
+    blocks: list = []
+    note_paths: list = []
+    voice_lines: list = []
+    att_meta: list = []
+    image_as_block = muse_sdk.backend() == "serve"
+    if attachments:
+        _att_guard(attachments)
+        stt_lang = str(body.get("stt_lang") or "").strip()
+        for a in attachments:
+            path = _save_attachment(a, (a or {}).get("filename") or "file")
+            if not path:
+                continue
+            att_meta.append({"kind": (a or {}).get("kind"),
+                             "filename": (a or {}).get("filename"),
+                             "mime": (a or {}).get("mime"),
+                             "path": path})
+            if (a or {}).get("kind") == "audio":
+                t = await asyncio.to_thread(_transcribe, path, "", stt_lang)
+                if t:
+                    voice_lines.append(t)
+                else:
+                    note_paths.append(path)
+            elif (a or {}).get("kind") == "image" and image_as_block:
+                mime = (a.get("mime") or mimetypes.guess_type(path)[0]
+                        or "image/png")
+                try:
+                    with open(path, "rb") as fh:
+                        blocks.append({"type": "image", "mimeType": mime,
+                                       "data": base64.b64encode(fh.read()).decode()})
+                except OSError as _exc:
+                    _log_exc("_mu_input_core.image", _exc, expected=True)
+                    note_paths.append(path)
+            else:
+                note_paths.append(path)
+        if voice_lines:
+            content = "\n".join(voice_lines + ([content] if content else [])).strip()
+        if note_paths:
+            content = (content + "\n\n[附件:" + " ".join(note_paths) + "]").strip()
+        _log_event("muse_attachments", session=key[:32],
+                   images=len(blocks), paths=len(note_paths),
+                   voice=len(voice_lines))
+    if not content and not blocks:
+        raise http_err(400, "EMPTY_CONTENT", "content required")
+    d = await _mu_card_digest(key)
+    mid = await asyncio.to_thread(
+        muse_sdk.transcript_append, key, "user", content)
+    if att_meta:
+        _schedule_media_capture(session_id,
+                                {"content": content, "attachments": att_meta})
+    d.message_card({"id": mid, "role": "user", "content": content,
+                    "attachments": att_meta, "ts": time.time()})
+    # 忙碌 → 排隊不 409(訊息比額度珍貴,S5/C11 同款;muse serve 底層其實
+    # 支援並發 turn,但 bridge 的卡片流是單回合敘事 —— 先排隊,並發是 v2)。
+    turn_cid = uuid.uuid4().hex[:10]
+    if _mu_busy(key):
+        _MU_INPUT_QUEUE.setdefault(key, []).append((content, blocks, turn_cid))
+        depth = len(_MU_INPUT_QUEUE[key])
+        _log_event("muse_input_queued", session=key[:32], depth=depth)
+        out = {"ok": True, "session_id": session_id, "accepted": True,
+               "queued": True, "queue_depth": depth, "message_id": mid,
+               "turn_id": f"turn-{turn_cid}"}
+        _cc_input_settle(dedup, out)
+        return out
+    task = asyncio.create_task(
+        _mu_run_turn(key, content, blocks, hold=_mu_turn_hold(key),
+                     turn_cid=turn_cid))
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+    out = {"ok": True, "session_id": session_id, "accepted": True,
+           "message_id": mid, "turn_id": f"turn-{turn_cid}"}
+    _cc_input_settle(dedup, out)
+    return out
+
+
+async def _muse_v1_post_message(body: dict, request: Request):
+    """OpenAI 相容入口(Open WebUI 線)的 muse 分支 —— 與 S5/S6/S7 同形:
+    收下即 ack,回覆走卡片事件流。"""
+    session_id = str(body.get("session") or "muse:default")
+    key = _muse_key_from_session_id(session_id)
+    if not key:
+        raise http_err(400, "SESSION_NOT_FOUND", "unknown muse session")
+    if not MUSE.configured():
+        raise http_err(404, "SESSION_NOT_FOUND", "muse not installed")
+    dry_run = bool(body.get("dry_run"))
+    cid = "mumsg-" + uuid.uuid4().hex[:20]
+    created = int(time.time())
+    if not dry_run:
+        await _mu_input_core(key, session_id, body)
+
+    def chunk(delta, finish=None, **extra):
+        payload = {"id": cid, "object": "chat.completion.chunk",
+                   "created": created, "model": session_id,
+                   "choices": [{"index": 0, "delta": delta,
+                                "finish_reason": finish}]}
+        payload.update(extra)
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    async def agen():
+        yield chunk({"role": "assistant", "content": ""})
+        yield chunk({}, None, status={"state": "accepted",
+                                      "label": "Muse 已收到，正在回覆。"},
+                    accepted=True, dry_run=dry_run)
+        yield chunk({}, "stop", accepted=True, dry_run=dry_run)
+        yield "data: [DONE]\n\n"
+
+    return StreamingResponse(
+        agen(), media_type="text/event-stream",
+        headers=SSE_HEADERS)
+
+
+@app.get("/app/v1/muse/config")
+async def muse_config_get(request: Request):
+    """App 設定面板的讀取端。installed / logged_in / key_set 分開報:
+    muse **沒有登入牆**(auth_required=False,spec §5.4)—— login_hint 只是
+    「想用真 provider 要登入」的指引,不是牆。backend 讓 app 能解釋能力差
+    (exec 引擎無審批線)。"""
+    _check_auth(request)
+    cfg = muse_sdk.load_config()
+    st = muse_sdk.auth_state()
+    return {"installed": MUSE.configured(),
+            "configured": MUSE.configured(),
+            "source": cfg["source"], "key_set": st["key_set"],
+            "logged_in": st["logged_in"], "auth_method": st["method"],
+            "auth_required": False,
+            "auth_used": MUSE.auth_used,
+            "login_hint": (None if (st["logged_in"] or st["key_set"])
+                           else muse_sdk.LOGIN_GUIDANCE),
+            "backend": muse_sdk.backend(),
+            # provider/model:spawn/session 參數,全域(provider 進 serve 的
+            # argv、model 進 session/start 的 modelId)。env 優先 → source
+            # 是 env 時 app 的選擇器要唯讀,不然會「改了沒反應」。
+            "provider": cfg["provider"],
+            "provider_source": cfg["provider_source"],
+            "model": cfg["model"], "model_source": cfg["model_source"],
+            "model_scope": "global"}
+
+
+@app.put("/app/v1/muse/config")
+async def muse_config_put(request: Request):
+    """寫入 META_API_KEY / model / provider(0600 落檔;env 仍優先;合併
+    寫入 —— 只帶一個欄位不可洗掉其他欄位)。改了是 spawn/session 參數 →
+    重新握手才生效(drop proc,同 gemini/grok 路徑)。"""
+    _check_auth(request)
+    body = await request.json()
+    has_key = "api_key" in body
+    has_model = "model" in body
+    has_provider = "provider" in body
+    if not has_key and not has_model and not has_provider:
+        raise http_err(400, "EMPTY", "api_key / model / provider 至少要帶一個")
+    cfg = muse_sdk.save_config(
+        str(body.get("api_key") or "") if has_key else None,
+        str(body.get("model") or "") if has_model else None,
+        str(body.get("provider") or "") if has_provider else None)
+    await MUSE._drop_proc()
+    _log_event("muse_config_updated", configured=MUSE.configured(),
+               source=cfg["source"],
+               provider=cfg["provider"] or "(cli-default)",
+               model=cfg["model"] or "(cli-default)",
+               changed=",".join(k for k, v in (("api_key", has_key),
+                                               ("model", has_model),
+                                               ("provider", has_provider)) if v))
+    return {"ok": True, "configured": MUSE.configured(),
+            "source": cfg["source"], "backend": muse_sdk.backend(),
+            "provider": cfg["provider"],
+            "provider_source": cfg["provider_source"],
+            "model": cfg["model"], "model_source": cfg["model_source"],
+            "model_scope": "global"}
+
+
 def _tg_any_target() -> bool:
     """任一人格解得出 TG 投遞目標嗎(= 這台主機真的接了 TG bot)。
 
@@ -34380,6 +35298,8 @@ async def _v2_card_store(session_id: str):
         return (await _gk_card_digest(src[1])).store
     if src[0] == "oce":
         return (await _oce_card_digest(src[1])).store
+    if src[0] == "mu":
+        return (await _mu_card_digest(src[1])).store
     if src[0] == "cc2":
         # digest 常駐於 session 物件(不像 tmux 要每次 seed + 跟隨器)。
         # 歷史:session 建立時 `_seed_history` 會從 ~/.claude 的 transcript
@@ -38512,6 +39432,8 @@ async def app_post_message(request: Request):
         return await _grok_v1_post_message(body, request)
     if _opencode_key_from_session_id(session):
         return await _opencode_v1_post_message(body, request)
+    if _muse_key_from_session_id(session):
+        return await _muse_v1_post_message(body, request)
     if session not in PERSONAS:
         raise http_err(400, "SESSION_NOT_FOUND", "unknown session")
     content = (body.get("content") or "").strip()
@@ -39057,6 +39979,30 @@ def _grok_pending_by_session() -> dict:
             con.close()
     except Exception as e:  # noqa: BLE001
         _log_event("grok_pending_scan_failed", error=str(e)[:160])
+    return out
+
+
+def _muse_pending_by_session() -> dict:
+    """muse 的 pending 待審(session_id='muse:{key}')→ 統一物件,每 session
+    取最早一筆(S5/S6 同款)。muse 審批 expires_at=NULL(永不過期,spec
+    §1.6)—— `_approvals_expire` 的 NULL 守門天然跳過,不會被掃成 expired。"""
+    import sqlite3
+    out = {}
+    try:
+        con = sqlite3.connect(CANON_DB, timeout=30)
+        try:
+            _approvals_expire(con)
+            con.commit()
+            rows = con.execute(
+                f"SELECT {_APPROVAL_COLS} FROM approvals WHERE status='pending'"
+                " AND session_id LIKE 'muse:%' ORDER BY created_at ASC").fetchall()
+            for r in rows:
+                d = _approval_row(r)
+                out.setdefault(d["session_id"], d)
+        finally:
+            con.close()
+    except Exception as e:  # noqa: BLE001
+        _log_event("muse_pending_scan_failed", error=str(e)[:160])
     return out
 
 
@@ -39632,6 +40578,10 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
         # "openclaw" 共享 "openc" 前綴,openclaw 那條用的是 startswith
         # ("openclaw") 所以不會誤收,但順序寫反會讓人以為可以。
         return _oce_approval_decide(aid, b)
+    if d and src.startswith("muse:"):
+        # S8:muse 審批 durable(真相在 muse server,openclaw 模式)——
+        # 先打 approval/decide,成功才改 DB;多段審批 terminal:false 不關卡。
+        return await _mu_approval_decide(aid, d, b)
     if d and src.startswith("openclaw"):
         # openclaw 的審批真相在 gateway 手上(bridge 只是鏡像)——一定要先
         # 打 `*.approval.resolve`,成功了才改 DB。反過來寫會出現「app 顯示

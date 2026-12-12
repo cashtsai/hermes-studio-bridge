@@ -91,6 +91,15 @@ _ENV_TMP_DEFAULTS = {
     "OPENCODE_AUTH_FILE":     os.path.join(_TMP, "opencode-auth.json"),
     "OPENCODE_WORKDIR":       os.path.join(_TMP, "opencode", "workspace"),
     "POCKET_OPENCODE_BIN":    os.path.join(_TMP, "no-opencode-bin"),
+    # muse_sdk.py(S8)—— 同款:config/state/workspace 全走 tmp;auth 檔
+    # 導開(auth_state() 不准讀開發機的 ~/.config/muse/auth.json);binary
+    # 指到不存在的路徑 → configured() False,測試機裝沒裝 muse 都一樣
+    # (要測「已安裝」的檔自己 monkeypatch muse_bin / 蓋 env)。
+    "MUSE_CONFIG_FILE":       os.path.join(_TMP, "muse.json"),
+    "MUSE_STATE_DIR":         os.path.join(_TMP, "muse"),
+    "MUSE_AUTH_FILE":         os.path.join(_TMP, "muse-auth.json"),
+    "MUSE_WORKDIR":           os.path.join(_TMP, "muse", "workspace"),
+    "POCKET_MUSE_BIN":        os.path.join(_TMP, "no-muse-bin"),
     # studio_memory_mcp.py
     "STUDIO_MEMORY_HOME":     os.path.join(_TMP, "studio-memory-home"),
     # bridge.py HOME_ROOT:persona home 一律指到 tmp。不導的話,測試打到的

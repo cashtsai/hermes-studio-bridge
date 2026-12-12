@@ -52,7 +52,7 @@ from sentinel import corpus_sentinel  # noqa: E402
 #: (例如未來的純文字 provider 可能上 session 操作而不上媒體)。
 #: 一份共用常數會讓「某家故意不上媒體」這個決定無處表達。
 _ALL_PROVIDERS = ("claude_code", "codex", "cc2", "gemini", "openclaw", "hermes",
-                  "grok", "opencode")
+                  "grok", "opencode", "muse")
 
 #: 已知且有理由的缺格。沒理由的缺格是債,不是決定。
 #: 格式:(hook, provider): "理由"

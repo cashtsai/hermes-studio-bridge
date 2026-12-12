@@ -2382,6 +2382,25 @@ class OpenCodeDigest(PersonaDigest):
     _card_prefix = "card-oce-"
 
 
+class MuseDigest(PersonaDigest):
+    """S8:Muse(MSP,非 ACP)session 的卡片 digest。
+
+    卡形與 PersonaDigest 完全同款;差異在**餵進來的方言**:muse_sdk 把 MSP
+    通知(item/delta、item/*、turn/*)正規化成 muse 自己的 update 詞彙
+    (turn_delta / turn_thought / turn_status / turn_terminal /
+    approval_resolved / user_input / user_input_settled),bridge 的
+    `_mu_on_update` 再對映到這裡的 turn_delta/turn_status —— 不偽造 ACP
+    sessionUpdate 幀(spec §2.6:one honest dialect)。
+    - seed:muse_sdk.transcript_read 的訊息(mid 穩定 → 卡 id)。
+    - live:turn_delta 累積同一張卡,session/prompt 門面回來時 turn_end。
+    - approval:MSP approval/request(durable,openclaw 模式)→
+      handle_approval(來源 "muse");決議/他端決議走 resolve_approval。
+    """
+    _appr_prefix = "card-mu-appr-"
+    _appr_source = "muse"
+    _card_prefix = "card-mu-"
+
+
 # ───────────────────────── S4:openclaw gateway 事件 → 卡片 ───────────────────
 # 契約依據 docs/OPENCLAW_PROVIDER_SPEC.md(§2/§3)。兩個來源,一個卡片庫:
 # - seed:chat.history messages(__openclaw.id 穩定 → 卡 id,重放同 id)。

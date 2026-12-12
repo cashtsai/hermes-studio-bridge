@@ -62,12 +62,19 @@ _V2_OPS_KNOWN_GAPS = {
     ("config_read", "grok"): "session/set_config_option 存在但未接線,"
                              "app 消費面排下一波;全域走 /app/v1/grok/config",
     ("config_write", "grok"): "同 config_read",
+    # muse(S8,2026-12-12):model 是 session/start 的 modelId、provider 是
+    # serve 的 spawn 參數 —— 都是**全域**偏好(/app/v1/muse/config),MSP 沒有
+    # byte 驗證過的 per-session 設定面(session/setConfig 類方法未在 §5 實證
+    # 清單)—— 不盲接未驗證的 wire 形狀(probe 紀律)。
+    ("config_read", "muse"): "MSP 無已實證的 per-session 設定面;"
+                             "全域走 /app/v1/muse/config",
+    ("config_write", "muse"): "同 config_read",
 }
 
 #: 表上該出現的 provider 全集 —— 新 provider 上線時加進來,守門會逼每個 op
 #: 都表態(支援或進 KNOWN_GAPS)。
 _ALL_PROVIDERS = ("claude_code", "codex", "cc2", "gemini", "openclaw", "hermes",
-                  "grok", "opencode")
+                  "grok", "opencode", "muse")
 
 
 class OpsMatrixCoverageTest(unittest.TestCase):

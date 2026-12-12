@@ -2,7 +2,10 @@
 
 A **provider** is one agent backend the phone can talk to. Four exist today:
 Hermes personas, Claude Code, Codex, OpenClaw — plus Gemini, which is implemented
-but hidden in the shipping app.
+but hidden in the shipping app. Later additions that followed this document:
+Grok (S6), OpenCode (S7) and Muse (S8, `muse_sdk.py` — the first non-ACP wire
+protocol on the shared `acp_rail` pump, and the second durable-approval
+provider after OpenClaw).
 
 **This is the contribution with the clearest boundary.** It is additive, it has four
 worked examples, and it cannot reach into the parts of the bridge that matter for
