@@ -11,7 +11,8 @@
   launchd 對不同 label 也不會序列化 —— 2026-12-13 審查修正)。
 
   安裝會**取代**既有同 label 的 ~/bin 版 job(門檻/路徑已分岔):
-  先 bootout 再 cp + bootstrap,步驟見 media-archive-watermark.sh 檔頭。
+  先 bootout,再 sed 填 __TOKEN__ 佔位進 ~/Library/LaunchAgents/,再
+  bootstrap —— 完整步驟見 media-archive-watermark.sh 檔頭。
 -->
 <plist version="1.0">
 <dict>
@@ -19,12 +20,12 @@
 	<string>com.cashcamp.pocket-media-archive.watermark</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Users/xcash/apps/hermes-openwebui-bridge/deploy/media-archive-watermark.sh</string>
+		<string>__POCKET_BRIDGE_ROOT__/deploy/media-archive-watermark.sh</string>
 	</array>
 	<key>StandardErrorPath</key>
-	<string>/Users/xcash/Library/Logs/pocket-media-archive/watermark.error.log</string>
+	<string>__HOME__/Library/Logs/pocket-media-archive/watermark.error.log</string>
 	<key>StandardOutPath</key>
-	<string>/Users/xcash/Library/Logs/pocket-media-archive/watermark.out.log</string>
+	<string>__HOME__/Library/Logs/pocket-media-archive/watermark.out.log</string>
 	<!-- 30 分鐘。機器睡著時 launchd 會在醒來後補跑一次,不會整段漏掉。 -->
 	<key>StartInterval</key>
 	<integer>1800</integer>
@@ -39,6 +40,6 @@
 	<key>Nice</key>
 	<integer>5</integer>
 	<key>WorkingDirectory</key>
-	<string>/Users/xcash</string>
+	<string>__HOME__</string>
 </dict>
 </plist>

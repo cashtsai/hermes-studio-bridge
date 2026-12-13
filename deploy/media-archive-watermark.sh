@@ -52,8 +52,14 @@
 #
 # ## 安裝(會**取代**既有的同 label job:~/bin 版門檻/路徑已與本檔分岔)
 #
+# plist 用 __TOKEN__ 佔位(公開 repo 不帶私有路徑,同 ai.studio.hermes-bridge.plist
+# 慣例),安裝時 sed 填值:
+#
 #   launchctl bootout gui/$(id -u)/com.cashcamp.pocket-media-archive.watermark 2>/dev/null
-#   cp deploy/com.cashcamp.pocket-media-archive.watermark.plist ~/Library/LaunchAgents/
+#   sed -e "s|__POCKET_BRIDGE_ROOT__|$HOME/apps/hermes-openwebui-bridge|g" \
+#       -e "s|__HOME__|$HOME|g" \
+#       deploy/com.cashcamp.pocket-media-archive.watermark.plist \
+#       > ~/Library/LaunchAgents/com.cashcamp.pocket-media-archive.watermark.plist
 #   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.cashcamp.pocket-media-archive.watermark.plist
 #
 # 離開碼:0 = 水位健康(什麼都沒做)或清理後回到門檻之上;
