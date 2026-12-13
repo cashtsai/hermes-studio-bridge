@@ -658,7 +658,10 @@ class MediaArtifactStore:
         if available and stored_relpath and not (self.root / stored_relpath).exists():
             try:
                 self._snapshot_file(local_path)
-            except OSError:
+            except (OSError, OverflowError):
+                # OverflowError:來源檔在兩次快照之間長過 max_bytes
+                # (_snapshot_file 是邊讀邊算,事前 getsize 擋不住)——
+                # 列已入庫,這裡炸出去會把成功的 capture 回報成失敗。
                 pass
         return self.public_item(self._row_item(row))
 

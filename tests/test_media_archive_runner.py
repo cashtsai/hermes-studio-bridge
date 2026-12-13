@@ -355,10 +355,10 @@ class ReconcileTests(unittest.TestCase):
                 ("m-orph", "blobs/ab/orphaned"),         # orphans/<date>/ 找得到
                 ("m-gone", "blobs/ab/vanished"),         # 哪裡都沒有
             ])
-            probe = ("blobs/ab/archived\tblobs/ab/archived\n"
-                     "blobs/ab/rescued\trescue/2026-12-13/blobs/ab/rescued\n"
-                     "blobs/ab/orphaned\torphans/2026-12-13/blobs/ab/orphaned\n"
-                     "blobs/ab/vanished\t\n")
+            probe = ("blobs/ab/archived\tblobs/ab/archived\t0\n"
+                     "blobs/ab/rescued\trescue/2026-12-13/blobs/ab/rescued\t0\n"
+                     "blobs/ab/orphaned\torphans/2026-12-13/blobs/ab/orphaned\t0\n"
+                     "blobs/ab/vanished\t\t\n")
             with patch.object(archive, "ROOT", root), \
                     patch.object(archive, "INDEX", db), \
                     patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
@@ -376,6 +376,39 @@ class ReconcileTests(unittest.TestCase):
             self.assertEqual(rows["m-orph"][0], 0)   # 孤兒刀的副本也要找得到
             self.assertIn("orphans/2026-12-13/", rows["m-orph"][1])
             self.assertEqual(rows["m-gone"], (0, "missing:blob-gone"))
+
+    def test_truncated_partial_leftovers_are_not_counted_as_copies(self):
+        """第四輪:rescue/orphans 目錄是可中斷的 rsync --partial 寫的,失敗輪
+        的截斷殘檔以最終檔名滯留舊日期目錄。大小對不上就不是副本;多個對得
+        上時取最新日期,不准讓最舊的截斷檔壓過後來驗證過的好檔。"""
+        import sqlite3 as sq
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self._index(root, [
+                ("m-good", "blobs/ab/goodcopy"),
+                ("m-trunc", "blobs/ab/onlytrunc"),
+            ])
+            with sq.connect(db) as conn:   # 索引記得各 blob 的真實大小
+                conn.execute("UPDATE artifacts SET byte_size = 10"
+                             " WHERE media_id = 'm-good'")
+                conn.execute("UPDATE artifacts SET byte_size = 8"
+                             " WHERE media_id = 'm-trunc'")
+            probe = (
+                # 舊日期 = 截斷殘檔(4 bytes),新日期 = 完好副本(10)
+                "blobs/ab/goodcopy\torphans/2026-12-14/blobs/ab/goodcopy\t4\n"
+                "blobs/ab/goodcopy\torphans/2026-12-15/blobs/ab/goodcopy\t10\n"
+                # 只有截斷殘檔(3 ≠ 8)→ 不是副本
+                "blobs/ab/onlytrunc\torphans/2026-12-14/blobs/ab/onlytrunc\t3\n")
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", db), \
+                    patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    patch.object(archive, "run_command", return_value=subprocess.CompletedProcess([], 0, probe, "")), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(archive.reconcile_missing(apply=True), 0)
+            rows = self._rows(db)
+            self.assertEqual(rows["m-good"][0], 0)
+            self.assertIn("orphans/2026-12-15/", rows["m-good"][1])   # 挑新的好檔
+            self.assertEqual(rows["m-trunc"], (0, "missing:blob-gone"))
 
     def test_nas_offline_marks_nothing(self):
         """NAS 離線 ≠ 檔案不見:一列都不准標,回非 0 要告警。"""

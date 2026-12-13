@@ -546,26 +546,26 @@ def reconcile_missing(apply: bool) -> int:
     with sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
-            "SELECT media_id, stored_relpath FROM artifacts"
+            "SELECT media_id, stored_relpath, byte_size FROM artifacts"
             " WHERE available = 1 AND stored_relpath IS NOT NULL").fetchall()
-    missing: dict[str, list] = {}   # rel -> [media_id, ...]
+    missing: dict[str, dict] = {}   # rel -> {"ids": [...], "size": byte_size}
     present: set[str] = set()       # 多列共用同一 blob,一個 rel 只 stat 一次
     for r in rows:
         rel = r["stored_relpath"]
         if rel in present:
             continue
         if rel in missing:
-            missing[rel].append(r["media_id"])
+            missing[rel]["ids"].append(r["media_id"])
             continue
         if (ROOT / rel).exists():
             present.add(rel)
         else:
-            missing[rel] = [r["media_id"]]
+            missing[rel] = {"ids": [r["media_id"]], "size": r["byte_size"]}
     if not missing:
         print("reconcile:沒有失蹤的 blob —— 索引與磁碟一致")
         return 0
     print(f"reconcile:{len(missing)} 個 blob 失蹤"
-          f"(共 {sum(len(v) for v in missing.values())} 列指向)")
+          f"(共 {sum(len(v['ids']) for v in missing.values())} 列指向)")
     if not apply:
         print("(dry-run。加 --apply 才會改索引)")
         return 0
@@ -573,14 +573,22 @@ def reconcile_missing(apply: bool) -> int:
         print(f"連不上 {NAS_HOST} —— NAS 離線 ≠ 檔案不見,一列都不標",
               file=sys.stderr)
         return 1
-    # 一條 ssh 批次找:先問正常歸檔位,沒有再問 rescue/*/。BusyBox 相容
-    # (while read + stat -c;blob 路徑無空白,但仍用 tab 分隔保險)。
+    # 一條 ssh 批次找:每個候選位置(正常歸檔位 → rescue/*/ → orphans/*/)
+    # 都回「路徑 + 位元組數」,**選哪個由本機比大小決定**(第四輪:rescue/
+    # orphans 目錄是可中斷的 `rsync --partial` 寫的,失敗輪的截斷殘檔會以
+    # 最終檔名滯留在舊日期目錄;只驗存在會把半個檔標成 archived 終態,
+    # 而且 glob 字典序升冪 = 最舊的截斷檔壓過最新的好檔)。BusyBox 相容
+    # (while read + for + stat -c;blob 路徑無空白,仍用 tab 分隔保險)。
     remote_cmd = (
         f"cd {shlex.quote(NAS_BASE)} && while IFS= read -r f; do "
-        f"if stat -c %s \"$f\" >/dev/null 2>&1; then "
-        f"printf '%s\\t%s\\n' \"$f\" \"$f\"; continue; fi; "
-        f"hit=$(ls -d rescue/*/\"$f\" orphans/*/\"$f\" 2>/dev/null | head -1); "
-        f"printf '%s\\t%s\\n' \"$f\" \"$hit\"; done")
+        f"found=0; "
+        f"if s=$(stat -c %s \"$f\" 2>/dev/null); then "
+        f"printf '%s\\t%s\\t%s\\n' \"$f\" \"$f\" \"$s\"; found=1; fi; "
+        f"if [ \"$found\" = 0 ]; then "
+        f"for h in rescue/*/\"$f\" orphans/*/\"$f\"; do "
+        f"if s=$(stat -c %s \"$h\" 2>/dev/null); then "
+        f"printf '%s\\t%s\\t%s\\n' \"$f\" \"$h\" \"$s\"; found=1; fi; done; fi; "
+        f"[ \"$found\" = 0 ] && printf '%s\\t\\t\\n' \"$f\"; done; true")
     probe = run_command(
         ["ssh", f"{NAS_USER}@{NAS_HOST}", remote_cmd],
         input="\n".join(missing) + "\n",
@@ -588,18 +596,38 @@ def reconcile_missing(apply: bool) -> int:
     if probe.returncode != 0:
         print("reconcile:遠端查詢失敗 —— 一列都不標", file=sys.stderr)
         return 1
-    located = {}
+    candidates_by_rel: dict[str, list] = {}
+    answered: set[str] = set()
     for line in probe.stdout.splitlines():
-        rel, _, hit = line.partition("\t")
-        if rel in missing:
-            located[rel] = hit.strip()
+        rel, _, rest = line.partition("\t")
+        if rel not in missing:
+            continue
+        answered.add(rel)
+        hit, _, s = rest.partition("\t")
+        if hit:
+            candidates_by_rel.setdefault(rel, []).append(
+                (hit, int(s) if s.strip().isdigit() else -1))
     now = time.time()
     archived = gone = 0
     with sqlite3.connect(INDEX) as conn:
-        for rel, ids in missing.items():
-            if rel not in located:
+        for rel, ent in missing.items():
+            ids = ent["ids"]
+            if rel not in answered:
                 continue   # 遠端沒回這一行(輸出被截/異常)→ 這輪不動它
-            hit = located[rel]
+            expected = ent["size"]
+            cands = candidates_by_rel.get(rel, [])
+            if expected is not None:
+                # 大小對得上的才算副本;正常歸檔位優先,再來取**最新**日期
+                # (max:日期目錄字典序 = 時間序)。全是截斷殘檔 → 誠實
+                # 標 blob-gone,不准把半個檔當成歸檔成功。
+                good = [h for h, s in cands if s == expected]
+            else:
+                # 索引沒記大小(舊列):退回存在判斷,仍取最新。
+                good = [h for h, _ in cands]
+            if good:
+                hit = rel if rel in good else max(good)
+            else:
+                hit = ""
             reason = (f"archived:cashbox:{NAS_BASE}/{hit}" if hit
                       else "missing:blob-gone")
             # WHERE 帶 stored_relpath 與 available 守衛(覆核 TOCTOU):
