@@ -58,21 +58,35 @@
      `--target-free-gb`**(刪越少,下面那個取捨的代價越小)。
 
 第 2 刀沒有索引可查,所以可能刪到還被引用的 blob —— 那會變成死連結。
-收尾交給 `media-gc-orphans.py --reconcile --apply`:把「列說 available、
-檔案卻不在」的列標成不可用,卡片仍看得到檔名大小、只是不給會 404 的
-連結。這是**刻意的取捨**:碟滿會讓這台機器上每個服務一起死,一條誠實的
-降級連結比那個便宜太多。有索引可查的正常路徑永遠優先,rescue 只在水位
-已經低於門檻時才會動手。
+收尾是本腳本的 `--reconcile`:把「列說 available、檔案卻不在」的列,
+去 cashbox(正常歸檔位 + `rescue/<date>/`)找到的標成
+`archived:cashbox:<實際路徑>`、真的不見的標 `missing:blob-gone` —— 卡片仍
+看得到檔名大小、只是不給會 404 的連結。這是**刻意的取捨**:碟滿會讓這台
+機器上每個服務一起死,一條誠實的降級連結比那個便宜太多。有索引可查的
+正常路徑永遠優先,rescue 只在水位已經低於門檻時才會動手。
 
 而且 `--apply` 的正常路徑撞到 sqlite 錯誤時,只要水位真的在門檻以下,
-會**自動先跑一次 rescue 再重試一次** —— 死結在程式裡就解開,不等人。
+會**自動先跑一次 rescue 再重試一次,成功後自動跑 reconcile 收尾** ——
+死結與死連結都在程式裡解,不等人(2026-12-13 審查:收尾只印一句「請人來跑」
+等於永遠沒人跑)。
+
+## 併發(2026-12-13 審查補)
+
+weekly(禮拜一 04:10)與 watermark(每 30 分鐘)兩個 launchd job 都會走到
+這支;它們之間**沒有任何 launchd 層的互斥**(label 不同)。兩個 `--apply`
+同時跑會:rsync 同目的地互蓋(timeout 殺掉的那隻留下截斷檔蓋掉驗過的好檔)、
+sqlite 互撞再被誤判成碟滿。所以**本腳本自己拿 flock**(`--apply`/rescue 才拿;
+鎖被別人持有= 另一實例在清,本輪讓路回 0)。鎖檔開不出來(碟滿到極限)時
+無鎖續跑 —— rescue 不准被鎖機制擋死,寧可冒撞的險也要能急救。
 
 ## 離開碼(wrapper 靠它告警,不要亂改語意)
 
-0 = 做完了,**或**「本來就沒有東西要搬」(不是失敗,不該告警);
+0 = 做完了,**或**「本來就沒有東西要搬」(不是失敗,不該告警),
+    **或**「另一實例持鎖中,計畫性讓路」;
 1 = 真的失敗(連不上 cashbox、rsync/對帳失敗、索引開不起來)。
 """
 import argparse
+import fcntl
 import os
 import shlex
 import shutil
@@ -94,6 +108,38 @@ NAS_HOST = os.environ.get("NAS_HOST", "cashbox.local")
 #: 跟 ~/bin/backup-to-cashbox 同一個命名空間,不要自己另開一棵樹。
 NAS_BASE = os.environ.get(
     "NAS_BASE", "/share/archive/studio/CashCamp") + "/hermes/media-artifacts"
+
+
+#: 進程鎖:weekly 與 watermark 兩個 launchd job 的唯一互斥點(理由見檔頭
+#: 「併發」節)。放 log 目錄不放 ROOT:媒體庫裡的雜物會被孤兒掃描當垃圾。
+LOCK_PATH = Path(os.environ.get(
+    "POCKET_MEDIA_ARCHIVE_LOCK",
+    os.path.expanduser("~/Library/Logs/pocket-media-archive/archive.lock")))
+
+_LOCK_FD = None   # 持住到進程結束;OS 會自己收
+
+
+def acquire_lock():
+    """拿整個清理的進程鎖。回 True=拿到(或無鎖硬跑),False=別人持有。
+
+    鎖檔開不出來(碟滿到 O_CREAT 都失敗)→ **無鎖續跑**:rescue 是碟滿時
+    唯一的退路,不准被鎖機制自己擋死。鎖檔建好之後 flock 不再吃磁碟空間,
+    所以這個退路只會在第一次、而且碟已經滿到極限時走到。
+    """
+    global _LOCK_FD
+    try:
+        LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError as exc:
+        print(f"⚠ 鎖檔開不出來({LOCK_PATH}: {exc})—— 無鎖續跑", file=sys.stderr)
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return False
+    _LOCK_FD = fd
+    return True
 
 
 def human(n: float) -> str:
@@ -146,7 +192,13 @@ def send_and_verify(items, dest: str, *, op: str,
     import tempfile
     listing = Path(tempfile.gettempdir()) / f"pocket-archive-{op}.{os.getpid()}"
     rels = [str(p.relative_to(ROOT)) for p, _ in items]
-    listing.write_text("\n".join(rels) + "\n", encoding="utf-8")
+    try:
+        listing.write_text("\n".join(rels) + "\n", encoding="utf-8")
+    except OSError as exc:
+        # 碟滿到連 tmp 都寫不進去(rescue 的目標情境之一)。炸 traceback 會
+        # 穿過 with_db_rescue 的重試設計 —— 當成整體傳輸失敗:不刪任何東西。
+        print(f"清單寫不進 {listing}({exc})—— 本機不動任何東西", file=sys.stderr)
+        return None
     try:
         if ssh(f"mkdir -p {shlex.quote(dest)}").returncode != 0:
             print(f"遠端建目錄失敗({dest})—— 本機不動任何東西", file=sys.stderr)
@@ -290,7 +342,9 @@ def archive_orphans(args) -> int:
 # 預設門檻 8 GB。選這個數字的理由:bridge + hermes + Xcode build 同時在跑時
 # 幾 GB 的臨時檔是常態,而 sqlite 只要幾十 MB 就開得起來 —— 8 GB 是「還有
 # 從容的空間做正常清理」,不是「剛好不死」。
-DEFAULT_TARGET_FREE_GB = 8.0
+# 單一來源:watermark.sh 的門檻也讀同一個 env(2026-12-13 審查:之前
+# sh 與 py 各寫死一份,改其中一邊另一邊不會跟)。
+DEFAULT_TARGET_FREE_GB = float(os.environ.get("POCKET_MEDIA_MIN_FREE_GB", "8"))
 
 #: `.incoming.*` 殘渣的年齡護欄。正在寫的那一個長得一模一樣,所以不准拿掉。
 PARTIAL_AGE_HOURS = 6
@@ -444,20 +498,121 @@ def rescue(args) -> int:
     after = free_bytes()
     print(f"救援完成:刪 {deleted} 檔、共釋出 {human(freed)},可用 {human(after)}")
     if deleted:
+        # rescue 自己刻意不碰 sqlite,所以收尾不在這裡做;自動鏈路
+        # (with_db_rescue)在重試成功後會自動跑 reconcile_missing()。
+        # 手動跑 `--rescue` 的人才需要看到這一句。
         print("⚠ 第二刀沒有索引可查,可能刪到仍被引用的 blob → "
-              "請接著跑 `media-gc-orphans.py --reconcile --apply` 收尾")
+              "請接著跑本腳本 `--reconcile --apply` 收尾(自動鏈路會自己跑)")
     if after < target:
         print(f"⚠ 仍低於門檻 {human(target)}", file=sys.stderr)
         return 1
     return 0
 
 
+def reconcile_missing(apply: bool) -> int:
+    """自癒:把「索引說 available、本機檔案卻不在」的列收尾。
+
+    兩種來源(2026-12-13 審查確認兩條都真實存在,且之前**沒有任何自動
+    執行者**,死連結永不自癒):
+
+      1. rescue 第二刀沒索引可查,刪到仍被引用的 blob(檔案在 cashbox 的
+         `rescue/<date>/` 下)。
+      2. retention 的 unlink 成功但索引 UPDATE 被例外整批 rollback
+         (檔案在 cashbox 的正常歸檔位,因為刪之前逐檔對帳過)。
+
+    對每個失蹤的 rel 去 cashbox 找:正常歸檔位 → `rescue/*/` → 都沒有。
+    找到的標 `archived:cashbox:<實際路徑>`(跟 retention 正常路徑同格式,
+    取回流程一致);真的不見的標 `missing:blob-gone`。cashbox 連不上就
+    **什麼都不標**(NAS 離線 ≠ 檔案不見)、回非 0。冪等,可重複跑。
+    """
+    if not INDEX.exists():
+        print(f"找不到索引:{INDEX}", file=sys.stderr)
+        return 1
+    with sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT media_id, stored_relpath FROM artifacts"
+            " WHERE available = 1 AND stored_relpath IS NOT NULL").fetchall()
+    missing: dict[str, list] = {}   # rel -> [media_id, ...]
+    present: set[str] = set()       # 多列共用同一 blob,一個 rel 只 stat 一次
+    for r in rows:
+        rel = r["stored_relpath"]
+        if rel in present:
+            continue
+        if rel in missing:
+            missing[rel].append(r["media_id"])
+            continue
+        if (ROOT / rel).exists():
+            present.add(rel)
+        else:
+            missing[rel] = [r["media_id"]]
+    if not missing:
+        print("reconcile:沒有失蹤的 blob —— 索引與磁碟一致")
+        return 0
+    print(f"reconcile:{len(missing)} 個 blob 失蹤"
+          f"(共 {sum(len(v) for v in missing.values())} 列指向)")
+    if not apply:
+        print("(dry-run。加 --apply 才會改索引)")
+        return 0
+    if ssh("true").returncode != 0:
+        print(f"連不上 {NAS_HOST} —— NAS 離線 ≠ 檔案不見,一列都不標",
+              file=sys.stderr)
+        return 1
+    # 一條 ssh 批次找:先問正常歸檔位,沒有再問 rescue/*/。BusyBox 相容
+    # (while read + stat -c;blob 路徑無空白,但仍用 tab 分隔保險)。
+    remote_cmd = (
+        f"cd {shlex.quote(NAS_BASE)} && while IFS= read -r f; do "
+        f"if stat -c %s \"$f\" >/dev/null 2>&1; then "
+        f"printf '%s\\t%s\\n' \"$f\" \"$f\"; continue; fi; "
+        f"hit=$(ls -d rescue/*/\"$f\" 2>/dev/null | head -1); "
+        f"printf '%s\\t%s\\n' \"$f\" \"$hit\"; done")
+    probe = run_command(
+        ["ssh", f"{NAS_USER}@{NAS_HOST}", remote_cmd],
+        input="\n".join(missing) + "\n",
+        operation="archive.reconcile.probe", timeout=1200)
+    if probe.returncode != 0:
+        print("reconcile:遠端查詢失敗 —— 一列都不標", file=sys.stderr)
+        return 1
+    located = {}
+    for line in probe.stdout.splitlines():
+        rel, _, hit = line.partition("\t")
+        if rel in missing:
+            located[rel] = hit.strip()
+    now = time.time()
+    archived = gone = 0
+    with sqlite3.connect(INDEX) as conn:
+        for rel, ids in missing.items():
+            if rel not in located:
+                continue   # 遠端沒回這一行(輸出被截/異常)→ 這輪不動它
+            hit = located[rel]
+            reason = (f"archived:cashbox:{NAS_BASE}/{hit}" if hit
+                      else "missing:blob-gone")
+            conn.executemany(
+                "UPDATE artifacts SET available = 0, unavailable_reason = ?,"
+                "       updated_at = ? WHERE media_id = ?",
+                [(reason, now, mid) for mid in ids])
+            conn.commit()
+            if hit:
+                archived += 1
+            else:
+                gone += 1
+    print(f"reconcile 完成:標 archived {archived} 個 blob、blob-gone {gone} 個")
+    return 0
+
+
 def with_db_rescue(args, work):
-    """跑 `work()`;撞到 sqlite 錯誤且**水位真的低**就先 rescue、再重試一次。
+    """跑 `work()`;撞到 sqlite 錯誤且**水位真的低**就先 rescue、再重試一次,
+    重試成功後自動跑 reconcile 收尾。
 
     這是解開死結的那一段:碟滿 → sqlite 開不了 → 清不了 → 碟繼續滿。
     判斷「是不是碟滿造成的」不靠解析錯誤字串(`disk I/O error` 也可能是
     硬碟壞了),而是直接看水位 —— 水位健康時這個例外是別的病,不准亂刪檔。
+
+    為什麼重試成功還要 reconcile(2026-12-13 審查):
+    (1) rescue 第二刀可能刪了仍被引用的 blob;(2) 第一輪 work() 若是在
+    unlink 之後、commit 之前炸的,UPDATE 整批 rollback,重試輪對已刪檔
+    stat-fail 直接跳過 —— 兩種都留下「available=1 但檔案不在」的列,
+    而離開碼是 0,沒有任何告警會促使人來跑。所以這裡自己跑。
     """
     try:
         return work()
@@ -481,11 +636,18 @@ def with_db_rescue(args, work):
             print("rescue 沒把水位救回門檻,但索引可能已經開得起來 —— 仍重試一次",
                   file=sys.stderr)
         try:
-            return work()
+            rc = work()
         except sqlite3.Error as exc2:
             print(f"rescue 之後索引還是開不起來:{type(exc2).__name__}: {exc2}",
                   file=sys.stderr)
             return 1
+        try:
+            rec = reconcile_missing(apply=True)
+        except Exception as exc3:  # noqa: BLE001 — 收尾失敗不准掩蓋主工作結果
+            print(f"reconcile 收尾炸了:{type(exc3).__name__}: {exc3}",
+                  file=sys.stderr)
+            rec = 1
+        return rc or rec
 
 
 def archive_retention(args) -> int:
@@ -587,6 +749,14 @@ def archive_retention(args) -> int:
 
     # blob 對上就刪一次,並把**所有**指向它的列一起標 unavailable ——
     # 一個 blob 多列共用,漏改任何一列就是一條指向已刪檔的死連結。
+    # 順序與交易粒度(2026-12-13 審查改):**先標索引、逐 blob commit、才刪檔**。
+    # 舊順序(unlink → UPDATE,整圈一個交易)有一扇 rollback 窗:第 N 個
+    # blob 的 UPDATE 撞例外(碟滿時 journal 寫入正是會炸的那種)→ 前面
+    # N-1 個的標記整批 rollback,但檔案已經 unlink 了 —— N-1 條
+    # available=1 指向不存在的檔,而 with_db_rescue 的重試會把這一切洗成
+    # exit 0。反過來「標了才刪」最壞只是:commit 之後 unlink 失敗,列標成
+    # archived 但檔案還在 —— NAS 副本這時已逐檔對帳過,reason 裡的路徑
+    # 是真的,沒有死連結,只是本機多佔一個 blob 的空間。
     moved = freed = skipped = 0
     now = time.time()
     with sqlite3.connect(INDEX) as conn:
@@ -594,17 +764,18 @@ def archive_retention(args) -> int:
             if got.get(rel) != size:        # 沒對上 → 不刪、不改索引
                 skipped += 1
                 continue
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass                        # 已經不在 → 仍要把索引列標掉
-            except OSError:
-                skipped += 1
-                continue
             conn.executemany(
                 "UPDATE artifacts SET available = 0, unavailable_reason = ?,"
                 "       updated_at = ? WHERE media_id = ?",
                 [(f"archived:cashbox:{NAS_BASE}/{rel}", now, mid) for mid in ids])
+            conn.commit()                   # 一個 blob 一個交易,不留 rollback 窗
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass                        # 已經不在 → 標掉本來就對
+            except OSError:
+                skipped += 1               # 檔案留著,但 NAS 有驗過的副本,無害
+                continue
             moved += 1
             freed += size
 
@@ -626,6 +797,9 @@ def main() -> int:
                     help="水位救援:**完全不碰 sqlite**,碟滿時唯一跑得動的清理(見檔頭)")
     ap.add_argument("--partials-only", action="store_true",
                     help="rescue 只清 `.incoming.*` 殘渣(不碰 blob、不需要 cashbox)")
+    ap.add_argument("--reconcile", action="store_true",
+                    help="自癒:available=1 但本機檔不在的列,去 cashbox 找到就標"
+                         " archived、真不見標 blob-gone(見 reconcile_missing)")
     ap.add_argument("--target-free-gb", type=float, default=DEFAULT_TARGET_FREE_GB,
                     help=f"水位門檻 GB(預設 {DEFAULT_TARGET_FREE_GB})")
     ap.add_argument("--only-if-free-below", type=float, default=None, metavar="GB",
@@ -644,6 +818,14 @@ def main() -> int:
         print(f"可用 {human(free)} 已低於門檻 "
               f"{human(args.only_if_free_below * (1024 ** 3))} —— 開始清理")
 
+    # 進程鎖:只有會動東西的跑法才拿(dry-run 唯讀,隨便並行)。
+    # 水位閘門之後、開索引/連 cashbox 之前 —— 讓路那條路徑也要便宜。
+    if args.apply and not acquire_lock():
+        print("另一個清理實例持鎖中 —— 這輪讓路(不是失敗;它正在做同一件事)")
+        return 0
+
+    if args.reconcile:
+        return reconcile_missing(apply=args.apply)
     if args.rescue:
         return rescue(args)        # 刻意不包 with_db_rescue:它就是那條退路
     if args.orphans:

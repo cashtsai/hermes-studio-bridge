@@ -6,8 +6,12 @@
   launchd 沒有那種觸發器,理由寫在 deploy/media-archive-watermark.sh 檔頭。
 
   跟 com.cashcamp.pocket-media-archive.weekly 並存:那隻是日曆(禮拜一 04:10),
-  這隻是水位(每 30 分鐘問一次 df,健康就立刻走人)。兩隻叫的是同一個 wrapper,
-  wrapper 自己拿鎖,所以不會互踩。
+  這隻是水位(每 30 分鐘問一次 df,健康就立刻走人)。兩隻殊途同歸都走到
+  media-archive-to-cashbox.py,互斥靠**它自己的 flock**(wrapper 沒有鎖,
+  launchd 對不同 label 也不會序列化 —— 2026-12-13 審查修正)。
+
+  安裝會**取代**既有同 label 的 ~/bin 版 job(門檻/路徑已分岔):
+  先 bootout 再 cp + bootstrap,步驟見 media-archive-watermark.sh 檔頭。
 -->
 <plist version="1.0">
 <dict>
