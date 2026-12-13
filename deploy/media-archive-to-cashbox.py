@@ -252,10 +252,14 @@ def orphan_blobs(min_age_hours: int = 24) -> list[tuple[Path, int]]:
     在跑 —— 剛落盤還沒入列的檔案長得跟孤兒一模一樣,沒護欄就會刪到
     正在產生的成品。
     """
+    # 只有 available=1 的列算「引用」(覆核):available=0 的列代表 NAS 上
+    # 已有驗過的副本(archived:…)或 blob 已確認不見 —— 本機若還留著那顆
+    # blob(retention「標了才刪」的 unlink 失敗殘留),沒有任何活列需要它,
+    # 讓孤兒刀照正常年齡護欄回收,否則它永遠沒人收。
     with sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True) as conn:
         refs = {r[0] for r in conn.execute(
             "SELECT DISTINCT stored_relpath FROM artifacts"
-            " WHERE stored_relpath IS NOT NULL")}
+            " WHERE stored_relpath IS NOT NULL AND available = 1")}
     cutoff = time.time() - min_age_hours * 3600
     out: list[tuple[Path, int]] = []
     for path in (ROOT / "blobs").rglob("*"):
@@ -315,7 +319,7 @@ def archive_orphans(args) -> int:
     with sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True) as conn:
         refs_now = {r[0] for r in conn.execute(
             "SELECT DISTINCT stored_relpath FROM artifacts"
-            " WHERE stored_relpath IS NOT NULL")}
+            " WHERE stored_relpath IS NOT NULL AND available = 1")}
     deleted = freed = kept = 0
     for path, size in items:
         rel = str(path.relative_to(ROOT))
@@ -343,8 +347,12 @@ def archive_orphans(args) -> int:
 # 幾 GB 的臨時檔是常態,而 sqlite 只要幾十 MB 就開得起來 —— 8 GB 是「還有
 # 從容的空間做正常清理」,不是「剛好不死」。
 # 單一來源:watermark.sh 的門檻也讀同一個 env(2026-12-13 審查:之前
-# sh 與 py 各寫死一份,改其中一邊另一邊不會跟)。
-DEFAULT_TARGET_FREE_GB = float(os.environ.get("POCKET_MEDIA_MIN_FREE_GB", "8"))
+# sh 與 py 各寫死一份,改其中一邊另一邊不會跟)。值壞掉就退回 8:
+# 門檻是清理的生死線,不能因為 env 打錯字整支炸在 import。
+try:
+    DEFAULT_TARGET_FREE_GB = float(os.environ.get("POCKET_MEDIA_MIN_FREE_GB", "8"))
+except ValueError:
+    DEFAULT_TARGET_FREE_GB = 8.0
 
 #: `.incoming.*` 殘渣的年齡護欄。正在寫的那一個長得一模一樣,所以不准拿掉。
 PARTIAL_AGE_HOURS = 6
@@ -587,10 +595,14 @@ def reconcile_missing(apply: bool) -> int:
             hit = located[rel]
             reason = (f"archived:cashbox:{NAS_BASE}/{hit}" if hit
                       else "missing:blob-gone")
+            # WHERE 帶 stored_relpath 與 available 守衛(覆核 TOCTOU):
+            # SELECT 到 UPDATE 之間,同 media_id 可能被重新捕獲(換了新 blob、
+            # 新檔案好端端在)—— 只准標「還指著那個失蹤 blob」的列。
             conn.executemany(
                 "UPDATE artifacts SET available = 0, unavailable_reason = ?,"
-                "       updated_at = ? WHERE media_id = ?",
-                [(reason, now, mid) for mid in ids])
+                "       updated_at = ?"
+                " WHERE media_id = ? AND stored_relpath = ? AND available = 1",
+                [(reason, now, mid, rel) for mid in ids])
             conn.commit()
             if hit:
                 archived += 1
@@ -713,9 +725,15 @@ def archive_retention(args) -> int:
     # 相對路徑在遠端建目錄(-R / --files-from 的相對結構),不必逐檔 mkdir。
     import tempfile
     listing = Path(tempfile.gettempdir()) / f"pocket-retention-archive.{os.getpid()}"
-    listing.write_text(
-        "\n".join(rel for rel, _, _, _ in present) + "\n",
-        encoding="utf-8")
+    try:
+        listing.write_text(
+            "\n".join(rel for rel, _, _, _ in present) + "\n",
+            encoding="utf-8")
+    except OSError as exc:
+        # 同 send_and_verify 的護欄(覆核:retention 這份 inline 重複碼漏了)。
+        # tmp 所在卷滿時 OSError 不是 sqlite3.Error,會炸穿 with_db_rescue。
+        print(f"清單寫不進 {listing}({exc})—— 本機不動任何東西", file=sys.stderr)
+        return 1
     try:
         send = run_command(
             ["rsync", "-a", "--partial", "--files-from", str(listing),
@@ -820,7 +838,14 @@ def main() -> int:
 
     # 進程鎖:只有會動東西的跑法才拿(dry-run 唯讀,隨便並行)。
     # 水位閘門之後、開索引/連 cashbox 之前 —— 讓路那條路徑也要便宜。
-    if args.apply and not acquire_lock():
+    #
+    # **殘渣刀(--rescue --partials-only)豁免**(覆核):它只 unlink
+    # `.incoming.*`,而其他每條路徑都刻意跳過 .incoming.*(orphan_blobs、
+    # blobs_by_age 都濾掉,retention 的清單來自索引列),零衝突;它又是
+    # watermark 在 NAS 離線/wrapper 失效時的最後一招 —— weekly 的 retention
+    # rsync 一持鎖就是幾小時,把這一刀也擋住等於碟滿急救被鎖餓死。
+    exempt = args.rescue and args.partials_only
+    if args.apply and not exempt and not acquire_lock():
         print("另一個清理實例持鎖中 —— 這輪讓路(不是失敗;它正在做同一件事)")
         return 0
 
@@ -828,9 +853,24 @@ def main() -> int:
         return reconcile_missing(apply=args.apply)
     if args.rescue:
         return rescue(args)        # 刻意不包 with_db_rescue:它就是那條退路
+
+    def heal(rc: int) -> int:
+        """健康路徑的收尾自癒(覆核:reconcile 只掛在 with_db_rescue 的
+        「重試成功」一條路,錯過一次死連結就永不自癒 —— 所以每次 --apply
+        的正常清理尾巴都跑一次;沒有失蹤 blob 時一毛錢都不花)。"""
+        if not args.apply:
+            return rc
+        try:
+            rec = reconcile_missing(apply=True)
+        except Exception as exc:  # noqa: BLE001 — 收尾失敗不准掩蓋主工作結果
+            print(f"reconcile 收尾炸了:{type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+            rec = 1
+        return rc or rec
+
     if args.orphans:
-        return with_db_rescue(args, lambda: archive_orphans(args))
-    return with_db_rescue(args, lambda: archive_retention(args))
+        return heal(with_db_rescue(args, lambda: archive_orphans(args)))
+    return heal(with_db_rescue(args, lambda: archive_retention(args)))
 
 
 if __name__ == "__main__":

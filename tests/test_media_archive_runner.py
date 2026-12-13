@@ -68,6 +68,7 @@ class ArchiveFailureTests(unittest.TestCase):
                     patch.object(archive, "ssh") as ssh, \
                     patch.object(archive, "run_command") as run, \
                     patch.object(archive, "candidates", return_value=[]), \
+                    patch.object(archive, "reconcile_missing", return_value=0), \
                     patch.object(sys, "argv", ["archive", "--apply"]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(archive.main(), 0)
@@ -267,6 +268,56 @@ class LockTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertTrue(archive.acquire_lock())
 
+    def test_partials_knife_is_exempt_from_the_lock(self):
+        """殘渣刀只動 `.incoming.*`、與所有路徑零衝突,是 NAS 離線時的最後
+        一招 —— weekly 持鎖幾小時也不准把它餓死(覆核抓到的回歸)。"""
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "blobs").mkdir(parents=True)
+            partial = root / "blobs/.incoming.9.9.9"
+            partial.write_bytes(b"p" * 10)
+            stale = time.time() - 30 * 86400
+            os.utime(partial, (stale, stale))
+            lock = root / "archive.lock"
+            holder = os.open(lock, os.O_CREAT | os.O_RDWR)
+            try:
+                fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with patch.object(archive, "ROOT", root), \
+                        patch.object(archive, "INDEX", root / "index.sqlite3"), \
+                        patch.object(archive, "LOCK_PATH", lock), \
+                        patch.object(archive, "free_bytes", return_value=0), \
+                        patch.object(archive, "ssh") as ssh, \
+                        patch.object(sys, "argv",
+                                     ["archive", "--rescue", "--partials-only",
+                                      "--apply"]), \
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = archive.main()
+                self.assertEqual(rc, 1)              # 水位還低 → 誠實告警
+                self.assertFalse(partial.exists())   # 但殘渣**真的清了**
+                ssh.assert_not_called()
+            finally:
+                os.close(holder)
+
+    def test_healthy_apply_runs_reconcile_tail(self):
+        """每次 --apply 的正常清理尾巴都要自癒 —— 覆核:reconcile 只掛在
+        rescue 重試成功那一條幸運路徑上,錯過一次死連結就永不收尾。"""
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.db").touch()
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", root / "index.db"), \
+                    patch.object(archive, "LOCK_PATH", root / "test.lock"), \
+                    patch.object(archive, "candidates", return_value=[]), \
+                    patch.object(archive, "reconcile_missing",
+                                 side_effect=lambda apply: calls.append(apply) or 0), \
+                    patch.object(sys, "argv", ["archive", "--apply"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(archive.main(), 0)
+        self.assertEqual(calls, [True])
+
 
 class ReconcileTests(unittest.TestCase):
     """rescue 盲刪與 rollback 洗白留下的「available=1 但檔案不在」要能自癒。"""
@@ -359,6 +410,234 @@ class ReconcileTests(unittest.TestCase):
             self.assertEqual(archive.with_db_rescue(args, work), 0)
         self.assertEqual(len(attempts), 2)
         self.assertEqual(calls, [True])
+
+
+class RetentionOrderingTests(unittest.TestCase):
+    """「先標、逐 blob commit、才刪」—— 順序與交易粒度是病 4 的修法本體,
+    沒測試釘住的話下個人重構回「unlink→UPDATE 一大包」不會有任何紅燈。"""
+
+    def _library(self, root, blobs):
+        import sqlite3 as sq
+        (root / "blobs/ab").mkdir(parents=True)
+        db = root / "index.sqlite3"
+        old = time.time() - 30 * 86400
+        with sq.connect(db) as conn:
+            conn.execute(
+                "CREATE TABLE artifacts (media_id TEXT PRIMARY KEY,"
+                " stored_relpath TEXT, filename TEXT, byte_size INTEGER,"
+                " created_at REAL, available INTEGER DEFAULT 1,"
+                " unavailable_reason TEXT, updated_at REAL)")
+            for i, (name, content) in enumerate(blobs):
+                p = root / "blobs/ab" / name
+                p.write_bytes(content)
+                conn.execute(
+                    "INSERT INTO artifacts (media_id, stored_relpath,"
+                    " byte_size, created_at, available) VALUES (?, ?, ?, ?, 1)",
+                    (f"m-{name}", f"blobs/ab/{name}", len(content), old + i))
+        return db
+
+    def _rows(self, db):
+        import sqlite3 as sq
+        with sq.connect(db) as conn:
+            return {r[0]: (r[1], r[2]) for r in conn.execute(
+                "SELECT media_id, available, unavailable_reason FROM artifacts")}
+
+    @staticmethod
+    def _transfer_ok(root, rels_sizes):
+        """copy 成功 + 對帳全對的 run_command side effects。"""
+        stdout = "".join(f"{rel} {size}\n" for rel, size in rels_sizes)
+        return [subprocess.CompletedProcess([], 0, "", ""),
+                subprocess.CompletedProcess([], 0, stdout, "")]
+
+    def test_index_is_marked_before_the_file_is_deleted(self):
+        """unlink 失敗 → 列已標 archived(NAS 副本驗過,reason 是真的)、
+        檔案留在原地、整體仍回 0 —— 不准有「檔刪了標沒上」的反向狀態。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self._library(root, [("blobby", b"x" * 7)])
+            real_unlink = Path.unlink
+
+            def deny(self, *a, **k):
+                if self.name == "blobby":
+                    raise OSError(13, "denied")
+                return real_unlink(self, *a, **k)
+
+            args = SimpleNamespace(days=7, apply=True, limit=0)
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", db), \
+                    patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    patch.object(archive, "run_command", side_effect=self._transfer_ok(root, [("blobs/ab/blobby", 7)])), \
+                    patch.object(Path, "unlink", deny), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = archive.archive_retention(args)
+            self.assertEqual(rc, 0)
+            self.assertTrue((root / "blobs/ab/blobby").exists())
+            avail, reason = self._rows(db)["m-blobby"]
+            self.assertEqual(avail, 0)
+            self.assertIn("archived:cashbox:", reason)
+
+    def test_per_blob_commit_survives_a_mid_loop_failure(self):
+        """第二個 blob 的 UPDATE 炸掉(碟滿時 journal 寫入正是會炸的那種)→
+        第一個 blob 的標記**必須已經 commit**,不准整批 rollback 留下
+        「檔已刪、列還說 available」的洗白狀態。"""
+        import sqlite3 as sq
+
+        class Proxy:
+            def __init__(self, conn):
+                self._conn = conn
+                self._n = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._conn.__exit__(*exc)
+
+            def executemany(self, *a, **k):
+                self._n += 1
+                if self._n >= 2:
+                    raise sq.OperationalError("database or disk is full")
+                return self._conn.executemany(*a, **k)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self._library(root, [("aa", b"a" * 3), ("bb", b"b" * 5)])
+            real_connect = sq.connect
+            n = {"v": 0}
+
+            def fake_connect(*a, **k):
+                conn = real_connect(*a, **k)
+                n["v"] += 1
+                return Proxy(conn) if n["v"] == 2 else conn
+
+            args = SimpleNamespace(days=7, apply=True, limit=0)
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", db), \
+                    patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    patch.object(archive, "run_command", side_effect=self._transfer_ok(
+                        root, [("blobs/ab/aa", 3), ("blobs/ab/bb", 5)])), \
+                    patch.object(archive.sqlite3, "connect", fake_connect), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(sq.OperationalError):
+                    archive.archive_retention(args)
+            rows = self._rows(db)
+            self.assertEqual(rows["m-aa"][0], 0)                  # 第一顆:標記活下來
+            self.assertFalse((root / "blobs/ab/aa").exists())     # 檔也真的刪了
+            self.assertEqual(rows["m-bb"], (1, None))             # 第二顆:原封不動
+            self.assertTrue((root / "blobs/ab/bb").exists())
+
+    def test_listing_write_failure_keeps_everything(self):
+        """tmp 所在卷滿 → 清單寫不出去:回 1、不碰任何檔、不炸 traceback
+        (OSError 不是 sqlite3.Error,炸了會穿過 with_db_rescue)。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self._library(root, [("cc", b"c" * 4)])
+            args = SimpleNamespace(days=7, apply=True, limit=0)
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", db), \
+                    patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    patch.object(archive, "run_command") as run, \
+                    patch("tempfile.gettempdir", return_value="/nonexistent-dir-9z"), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(archive.archive_retention(args), 1)
+            run.assert_not_called()
+            self.assertTrue((root / "blobs/ab/cc").exists())
+            self.assertEqual(self._rows(db)["m-cc"], (1, None))
+
+    def test_send_and_verify_listing_write_failure_returns_none(self):
+        """orphans/rescue 共用的那份也一樣:清單寫不出去 = 整體傳輸失敗,
+        回 None,呼叫端一個檔都不准刪。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p = root / "blobs/x"
+            p.parent.mkdir(parents=True)
+            p.write_bytes(b"z")
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "run_command") as run, \
+                    patch("tempfile.gettempdir", return_value="/nonexistent-dir-9z"), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                out = archive.send_and_verify([(p, 1)], "dest/x", op="t",
+                                              copy_timeout=1, verify_timeout=1)
+            self.assertIsNone(out)
+            run.assert_not_called()
+            self.assertTrue(p.exists())
+
+
+class WatermarkScriptTests(unittest.TestCase):
+    """watermark.sh 的收尾(覆核:修法本體零測試):不信 wrapper 的離開碼,
+    自己量水位;殘渣刀是最後一招;救不回來 exit 2。"""
+
+    SCRIPT = Path(__file__).resolve().parents[1] / "deploy/media-archive-watermark.sh"
+
+    def _run(self, tmp, free_start, wrapper_sets=None, knife_sets=None,
+             wrapper_rc=0):
+        root = Path(tmp)
+        state = root / "free.txt"
+        state.write_text(str(free_start))
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "df").write_text(
+            "#!/bin/sh\necho header\n"
+            f"echo \"fs 1 1 $(cat {state}) 1\"\n")
+        wrapper = root / "wrapper"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            + (f"echo {wrapper_sets} > {state}\n" if wrapper_sets is not None else "")
+            + f"exit {wrapper_rc}\n")
+        py = root / "fakepy"
+        py.write_text(
+            "#!/bin/sh\n"
+            f"touch {root}/knife-ran\n"
+            + (f"echo {knife_sets} > {state}\n" if knife_sets is not None else "")
+            + "exit 0\n")
+        for f in (bin_dir / "df", wrapper, py):
+            f.chmod(0o755)
+        media = root / "media"
+        media.mkdir()
+        env = dict(os.environ,
+                   PATH=f"{bin_dir}:{os.environ['PATH']}",
+                   POCKET_MEDIA_MIN_FREE_GB="8",
+                   POCKET_MEDIA_DIR=str(media),
+                   POCKET_MEDIA_ARCHIVE_WRAPPER=str(wrapper),
+                   POCKET_ARCHIVE_PY=str(py),
+                   POCKET_ARCHIVE_SCRIPT=str(self.SCRIPT),  # 只需存在,不會被執行
+                   POCKET_MEDIA_ARCHIVE_LOG=str(root / "wm.log"))
+        proc = subprocess.run(["/bin/sh", str(self.SCRIPT)], env=env,
+                              capture_output=True, text=True, timeout=30)
+        return proc, (root / "knife-ran").exists()
+
+    def test_healthy_water_is_a_cheap_no_op(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, knife = self._run(tmp, free_start=20)
+            self.assertEqual(proc.returncode, 0)
+            self.assertFalse(knife)
+            self.assertFalse((Path(tmp) / "wm.log").exists())   # 常態不寫 log
+
+    def test_wrapper_restoring_water_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, knife = self._run(tmp, free_start=2, wrapper_sets=20)
+            self.assertEqual(proc.returncode, 0)
+            self.assertFalse(knife)                             # 不必動殘渣刀
+
+    def test_wrapper_lying_with_exit_zero_still_triggers_the_knife_and_alarm(self):
+        """wrapper「NAS 不在→exit 0」不准被照單全收:水位沒回來就要補刀,
+        補完還低就 exit 2 —— 病 2 的修法本體。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, knife = self._run(tmp, free_start=2, wrapper_sets=None,
+                                    wrapper_rc=0)
+            self.assertEqual(proc.returncode, 2)
+            self.assertTrue(knife)                              # 殘渣刀真的出手了
+
+    def test_knife_restoring_water_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, knife = self._run(tmp, free_start=2, wrapper_sets=None,
+                                    knife_sets=20)
+            self.assertEqual(proc.returncode, 0)
+            self.assertTrue(knife)
 
 
 if __name__ == "__main__":

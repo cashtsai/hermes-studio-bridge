@@ -62,6 +62,7 @@
 set -u
 
 MIN_FREE_GB=${POCKET_MEDIA_MIN_FREE_GB:-8}
+case "$MIN_FREE_GB" in ''|*[!0-9]*) MIN_FREE_GB=8;; esac   # 門檻打壞字 → 退回 8,不准炸
 export POCKET_MEDIA_MIN_FREE_GB="$MIN_FREE_GB"   # python 端門檻同源(單一來源)
 MEDIA_DIR=${POCKET_MEDIA_DIR:-$HOME/.pocket/media-artifacts}
 WRAPPER=${POCKET_MEDIA_ARCHIVE_WRAPPER:-$HOME/bin/pocket-media-archive-weekly}
