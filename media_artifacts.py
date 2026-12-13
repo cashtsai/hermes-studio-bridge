@@ -650,6 +650,16 @@ class MediaArtifactStore:
                 "SELECT rowid AS cursor, * FROM artifacts WHERE media_id = ?",
                 (media_id,),
             ).fetchone()
+        # 復驗補寫(2026-12-13):content-addressed 去重會「blob 在就跳寫」,
+        # 但清理器(孤兒/retention 刀)跟這裡沒有鎖 —— 快照的 exists() 之後、
+        # 索引列 commit 之前,它可能剛把這顆 blob 收走(它查引用時這條列還
+        # 看不見)。來源檔案此刻通常還在,重新快照補回;失敗(來源也沒了/
+        # 碟滿)不丟例外 —— 列已入庫,之後 reconcile 會誠實標記。
+        if available and stored_relpath and not (self.root / stored_relpath).exists():
+            try:
+                self._snapshot_file(local_path)
+            except OSError:
+                pass
         return self.public_item(self._row_item(row))
 
     def capture_bytes(
@@ -733,6 +743,21 @@ class MediaArtifactStore:
                 "SELECT rowid AS cursor, * FROM artifacts WHERE media_id = ?",
                 (media_id,),
             ).fetchone()
+        # 復驗補寫(2026-12-13,同 capture_path):去重跳寫與清理器的競態。
+        # 位元組還在手上,補寫回去 —— 同雜湊同路徑,重寫永遠安全;清理端
+        # unlink 前也會重查活列,兩邊互補把窗關到微秒級。
+        if not destination.exists():
+            temporary = self.blob_root / (
+                f".incoming.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}"
+            )
+            try:
+                with open(temporary, "xb") as target:
+                    target.write(data)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, destination)
+                os.chmod(destination, 0o600)
+            except OSError:
+                pass   # 碟滿等:列已入庫,之後 reconcile 會誠實標記
         return self.public_item(self._row_item(row))
 
     def capture_url(

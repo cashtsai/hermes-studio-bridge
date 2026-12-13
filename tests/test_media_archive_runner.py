@@ -352,10 +352,12 @@ class ReconcileTests(unittest.TestCase):
                 ("m-arch", "blobs/ab/archived"),         # cashbox 正常位找得到
                 ("m-arch2", "blobs/ab/archived"),        # 同 blob 第二列也要標
                 ("m-resc", "blobs/ab/rescued"),          # rescue/<date>/ 找得到
+                ("m-orph", "blobs/ab/orphaned"),         # orphans/<date>/ 找得到
                 ("m-gone", "blobs/ab/vanished"),         # 哪裡都沒有
             ])
             probe = ("blobs/ab/archived\tblobs/ab/archived\n"
                      "blobs/ab/rescued\trescue/2026-12-13/blobs/ab/rescued\n"
+                     "blobs/ab/orphaned\torphans/2026-12-13/blobs/ab/orphaned\n"
                      "blobs/ab/vanished\t\n")
             with patch.object(archive, "ROOT", root), \
                     patch.object(archive, "INDEX", db), \
@@ -371,6 +373,8 @@ class ReconcileTests(unittest.TestCase):
             self.assertEqual(rows["m-arch2"], rows["m-arch"])   # 多列齊標
             self.assertEqual(rows["m-resc"][0], 0)
             self.assertIn("rescue/2026-12-13/", rows["m-resc"][1])
+            self.assertEqual(rows["m-orph"][0], 0)   # 孤兒刀的副本也要找得到
+            self.assertIn("orphans/2026-12-13/", rows["m-orph"][1])
             self.assertEqual(rows["m-gone"], (0, "missing:blob-gone"))
 
     def test_nas_offline_marks_nothing(self):
@@ -565,6 +569,154 @@ class RetentionOrderingTests(unittest.TestCase):
             self.assertIsNone(out)
             run.assert_not_called()
             self.assertTrue(p.exists())
+
+
+class RetentionSharedBlobTests(RetentionOrderingTests):
+    """blob 內容定址、跨列共用 —— 第三輪:窗內活列還指著的 blob 不准刪。"""
+
+    def test_blob_shared_with_in_window_row_is_marked_but_not_deleted(self):
+        import sqlite3 as sq
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self._library(root, [("shared", b"s" * 6)])
+            with sq.connect(db) as conn:   # 昨天的新列,指同一顆 blob
+                conn.execute(
+                    "INSERT INTO artifacts (media_id, stored_relpath,"
+                    " byte_size, created_at, available) VALUES (?, ?, ?, ?, 1)",
+                    ("m-fresh", "blobs/ab/shared", 6, time.time() - 3600))
+            args = SimpleNamespace(days=7, apply=True, limit=0)
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", db), \
+                    patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    patch.object(archive, "run_command", side_effect=self._transfer_ok(
+                        root, [("blobs/ab/shared", 6)])), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(archive.archive_retention(args), 0)
+            rows = self._rows(db)
+            self.assertEqual(rows["m-shared"][0], 0)              # 過期列:標了
+            self.assertEqual(rows["m-fresh"], (1, None))          # 窗內列:不准動
+            self.assertTrue((root / "blobs/ab/shared").exists())  # blob 留給活列
+
+    def test_recaptured_row_is_not_killed_by_stale_candidate(self):
+        """candidates 到標記之間隔著數小時 rsync:列若已改指新 blob,
+        無守衛的 UPDATE 會把活列殺掉、reason 還指著 NAS 上的舊版。"""
+        import sqlite3 as sq
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = self._library(root, [("oldblob", b"o" * 9)])
+            (root / "blobs/ab/newblob").write_bytes(b"n" * 4)
+
+            probe = subprocess.CompletedProcess([], 0, "blobs/ab/oldblob 9\n", "")
+            calls = {"n": 0}
+
+            def run_side(*a, **k):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    # rsync 那一刻:模擬使用者重新捕獲,列改指新 blob。
+                    with sq.connect(db) as conn:
+                        conn.execute(
+                            "UPDATE artifacts SET stored_relpath ="
+                            " 'blobs/ab/newblob' WHERE media_id = 'm-oldblob'")
+                    return subprocess.CompletedProcess([], 0, "", "")
+                return probe
+
+            args = SimpleNamespace(days=7, apply=True, limit=0)
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", db), \
+                    patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    patch.object(archive, "run_command", side_effect=run_side), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(archive.archive_retention(args), 0)
+            avail, reason = self._rows(db)["m-oldblob"]
+            self.assertEqual(avail, 1)            # 活列沒被殺
+            self.assertIsNone(reason)             # reason 也沒被塞舊版路徑
+            # 舊 blob 本身沒有活列引用,刪掉無妨(NAS 有驗過副本)。
+            self.assertFalse((root / "blobs/ab/oldblob").exists())
+
+
+class OrphanLiveRecheckTests(unittest.TestCase):
+    """孤兒刀 unlink 前一刻要重查活列 —— 快照式 refs 蓋不住迴圈期間的認領。"""
+
+    def test_blob_claimed_after_scan_is_kept(self):
+        import sqlite3 as sq
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "blobs/ab").mkdir(parents=True)
+            blob = root / "blobs/ab/claimed"
+            blob.write_bytes(b"c" * 5)
+            db = root / "index.sqlite3"
+            with sq.connect(db) as conn:
+                conn.execute(
+                    "CREATE TABLE artifacts (media_id TEXT PRIMARY KEY,"
+                    " stored_relpath TEXT, filename TEXT, byte_size INTEGER,"
+                    " created_at REAL, available INTEGER DEFAULT 1,"
+                    " unavailable_reason TEXT, updated_at REAL)")
+                # 掃描(orphan_blobs mock)之後、刪除之前被認領:
+                conn.execute(
+                    "INSERT INTO artifacts (media_id, stored_relpath, available)"
+                    " VALUES ('m-c', 'blobs/ab/claimed', 1)")
+            with patch.object(archive, "ROOT", root), \
+                    patch.object(archive, "INDEX", db), \
+                    patch.object(archive, "orphan_blobs", return_value=[(blob, 5)]), \
+                    patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                    patch.object(archive, "send_and_verify",
+                                 return_value={"blobs/ab/claimed": 5}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                rc = archive.archive_orphans(SimpleNamespace(apply=True))
+            self.assertEqual(rc, 0)
+            self.assertTrue(blob.exists())        # 被認領 → 不准刪
+
+
+class CaptureRaceTests(unittest.TestCase):
+    """bridge 端的另一半:content-addressed 去重「blob 在就跳寫」,但清理器
+    可能在索引列落地前把 blob 收走 —— 列寫完要復驗補寫。"""
+
+    def _steal_on_second_connect(self, store, dest):
+        real_connect = store._connect
+        n = {"v": 0}
+
+        def stealing():
+            n["v"] += 1
+            if n["v"] == 2 and dest.exists():   # 第 2 次 = 主 upsert 那一次
+                dest.unlink()                   # 清理器在列落地前收走 blob
+            return real_connect()
+
+        return stealing
+
+    def test_capture_bytes_rewrites_blob_stolen_during_upsert(self):
+        import hashlib
+        import media_artifacts
+        with tempfile.TemporaryDirectory() as tmp:
+            store = media_artifacts.MediaArtifactStore(tmp)
+            data = b"race-me-bytes"
+            sha = hashlib.sha256(data).hexdigest()
+            dest = Path(tmp) / "blobs" / sha[:2] / sha
+            store.capture_bytes("s1", data, filename="a.bin")
+            self.assertTrue(dest.exists())
+            with patch.object(store, "_connect",
+                              self._steal_on_second_connect(store, dest)):
+                item = store.capture_bytes("s2", data, filename="b.bin")
+            self.assertTrue(item["available"])
+            self.assertTrue(dest.exists())        # 復驗把它寫回來了
+            self.assertEqual(dest.read_bytes(), data)
+
+    def test_capture_path_resnapshots_blob_stolen_during_upsert(self):
+        import hashlib
+        import media_artifacts
+        with tempfile.TemporaryDirectory() as tmp:
+            store = media_artifacts.MediaArtifactStore(tmp, safe_roots=[tmp])
+            src = Path(tmp) / "report.txt"
+            src.write_bytes(b"race-me-path")
+            sha = hashlib.sha256(b"race-me-path").hexdigest()
+            dest = Path(tmp) / "blobs" / sha[:2] / sha
+            store.capture_path("s1", str(src))
+            self.assertTrue(dest.exists())
+            with patch.object(store, "_connect",
+                              self._steal_on_second_connect(store, dest)):
+                item = store.capture_path("s2", str(src))
+            self.assertTrue(item["available"])
+            self.assertTrue(dest.exists())
+            self.assertEqual(dest.read_bytes(), b"race-me-path")
 
 
 class WatermarkScriptTests(unittest.TestCase):

@@ -316,25 +316,28 @@ def archive_orphans(args) -> int:
     if remote_size is None:
         return 1
 
-    with sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True) as conn:
-        refs_now = {r[0] for r in conn.execute(
-            "SELECT DISTINCT stored_relpath FROM artifacts"
-            " WHERE stored_relpath IS NOT NULL AND available = 1")}
+    # 逐檔、在 unlink **前一刻**重查活列(第三輪:bridge 的 content-addressed
+    # 去重會「exists() 就跳寫、只落索引列」—— 快照式的 refs_now 查完之後,
+    # 整個刪除迴圈期間都可能有新列認領這顆 blob。查詢到 unlink 之間的殘餘
+    # 窗縮到微秒級,配合 bridge 端「列落地後復驗補寫」(media_artifacts),
+    # 兩邊互補把競態關死)。
     deleted = freed = kept = 0
-    for path, size in items:
-        rel = str(path.relative_to(ROOT))
-        if rel in refs_now:
-            kept += 1                      # 傳輸期間被索引認領了 → 放過
-            continue
-        if remote_size.get(rel) != size:   # 這一個檔沒對上 → 不刪它
-            kept += 1
-            continue
-        try:
-            path.unlink()
-        except OSError:
-            continue
-        deleted += 1
-        freed += size
+    with sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True) as conn:
+        for path, size in items:
+            rel = str(path.relative_to(ROOT))
+            if conn.execute("SELECT 1 FROM artifacts WHERE stored_relpath = ?"
+                            " AND available = 1 LIMIT 1", (rel,)).fetchone():
+                kept += 1                  # 傳輸期間被索引認領了 → 放過
+                continue
+            if remote_size.get(rel) != size:   # 這一個檔沒對上 → 不刪它
+                kept += 1
+                continue
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            deleted += 1
+            freed += size
     if kept:
         print(f"（{kept} 個未通過逐檔對帳或已被重新認領,保留不刪）")
     print(f"本機刪除 {deleted} 檔,釋出 {human(freed)}")
@@ -527,8 +530,12 @@ def reconcile_missing(apply: bool) -> int:
          `rescue/<date>/` 下)。
       2. retention 的 unlink 成功但索引 UPDATE 被例外整批 rollback
          (檔案在 cashbox 的正常歸檔位,因為刪之前逐檔對帳過)。
+      3. 孤兒刀刪了、之後才有新列認領的 blob(檔案在 cashbox 的
+         `orphans/<date>/` 下 —— 第三輪:漏搜這裡會把有驗過副本的 blob
+         永久誤標 blob-gone,而 blob-gone 列不再被重審)。
 
-    對每個失蹤的 rel 去 cashbox 找:正常歸檔位 → `rescue/*/` → 都沒有。
+    對每個失蹤的 rel 去 cashbox 找:正常歸檔位 → `rescue/*/` →
+    `orphans/*/` → 都沒有。
     找到的標 `archived:cashbox:<實際路徑>`(跟 retention 正常路徑同格式,
     取回流程一致);真的不見的標 `missing:blob-gone`。cashbox 連不上就
     **什麼都不標**(NAS 離線 ≠ 檔案不見)、回非 0。冪等,可重複跑。
@@ -572,7 +579,7 @@ def reconcile_missing(apply: bool) -> int:
         f"cd {shlex.quote(NAS_BASE)} && while IFS= read -r f; do "
         f"if stat -c %s \"$f\" >/dev/null 2>&1; then "
         f"printf '%s\\t%s\\n' \"$f\" \"$f\"; continue; fi; "
-        f"hit=$(ls -d rescue/*/\"$f\" 2>/dev/null | head -1); "
+        f"hit=$(ls -d rescue/*/\"$f\" orphans/*/\"$f\" 2>/dev/null | head -1); "
         f"printf '%s\\t%s\\n' \"$f\" \"$hit\"; done")
     probe = run_command(
         ["ssh", f"{NAS_USER}@{NAS_HOST}", remote_cmd],
@@ -775,18 +782,32 @@ def archive_retention(args) -> int:
     # exit 0。反過來「標了才刪」最壞只是:commit 之後 unlink 失敗,列標成
     # archived 但檔案還在 —— NAS 副本這時已逐檔對帳過,reason 裡的路徑
     # 是真的,沒有死連結,只是本機多佔一個 blob 的空間。
-    moved = freed = skipped = 0
+    moved = freed = skipped = kept_live = 0
     now = time.time()
     with sqlite3.connect(INDEX) as conn:
         for rel, path, size, ids in present:
             if got.get(rel) != size:        # 沒對上 → 不刪、不改索引
                 skipped += 1
                 continue
+            # WHERE 帶 stored_relpath/available 守衛(第三輪:candidates 到
+            # 這裡隔著最長 4 小時的 rsync,期間列可能被重新捕獲改指新 blob
+            # —— 無守衛會把那條活列殺掉,reason 還指著 NAS 上的舊版)。
             conn.executemany(
                 "UPDATE artifacts SET available = 0, unavailable_reason = ?,"
-                "       updated_at = ? WHERE media_id = ?",
-                [(f"archived:cashbox:{NAS_BASE}/{rel}", now, mid) for mid in ids])
+                "       updated_at = ?"
+                " WHERE media_id = ? AND stored_relpath = ? AND available = 1",
+                [(f"archived:cashbox:{NAS_BASE}/{rel}", now, mid, rel)
+                 for mid in ids])
             conn.commit()                   # 一個 blob 一個交易,不留 rollback 窗
+            # 標完查活列才准刪(第三輪):blob 內容定址、跨列共用 —— 窗內
+            # (created_at >= cutoff)的新列、或剛被重新捕獲的列可能還指著
+            # 它。candidates 只撈過期列,這些活列根本不在 ids 裡;刪了就是
+            # 把保留期內的成品拔掉下載連結。有活列 → 只標過期列、檔案留著,
+            # 等活列自己過期的那一週再刪(NAS 這次已有驗過副本,重送是冪等)。
+            if conn.execute("SELECT 1 FROM artifacts WHERE stored_relpath = ?"
+                            " AND available = 1 LIMIT 1", (rel,)).fetchone():
+                kept_live += 1
+                continue
             try:
                 path.unlink()
             except FileNotFoundError:
