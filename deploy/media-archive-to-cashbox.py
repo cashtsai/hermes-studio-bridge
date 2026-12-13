@@ -579,16 +579,21 @@ def reconcile_missing(apply: bool) -> int:
     # 最終檔名滯留在舊日期目錄;只驗存在會把半個檔標成 archived 終態,
     # 而且 glob 字典序升冪 = 最舊的截斷檔壓過最新的好檔)。BusyBox 相容
     # (while read + for + stat -c;blob 路徑無空白,仍用 tab 分隔保險)。
+    # 三個位置**一律都列舉**,不短路(第五輪:正常歸檔位本身也是
+    # `rsync --partial` 寫的,截斷殘檔若佔住正常位又短路,rescue/orphans
+    # 的完整副本就永遠不進候選集 → 假 blob-gone 終態)。哨兵用 if/fi 而非
+    # `&&`,否則最後一輪 found=1 時整條命令以非零收尾;也**不准**在外層補
+    # `; true` —— 那會把 cd 失敗(卷離線/共享改名)也洗成 exit 0,遠端查詢
+    # 失敗從「報錯回 1」變成「靜默回 0 報成功」。
     remote_cmd = (
         f"cd {shlex.quote(NAS_BASE)} && while IFS= read -r f; do "
         f"found=0; "
         f"if s=$(stat -c %s \"$f\" 2>/dev/null); then "
         f"printf '%s\\t%s\\t%s\\n' \"$f\" \"$f\" \"$s\"; found=1; fi; "
-        f"if [ \"$found\" = 0 ]; then "
         f"for h in rescue/*/\"$f\" orphans/*/\"$f\"; do "
         f"if s=$(stat -c %s \"$h\" 2>/dev/null); then "
-        f"printf '%s\\t%s\\t%s\\n' \"$f\" \"$h\" \"$s\"; found=1; fi; done; fi; "
-        f"[ \"$found\" = 0 ] && printf '%s\\t\\t\\n' \"$f\"; done; true")
+        f"printf '%s\\t%s\\t%s\\n' \"$f\" \"$h\" \"$s\"; found=1; fi; done; "
+        f"if [ \"$found\" = 0 ]; then printf '%s\\t\\t\\n' \"$f\"; fi; done")
     probe = run_command(
         ["ssh", f"{NAS_USER}@{NAS_HOST}", remote_cmd],
         input="\n".join(missing) + "\n",

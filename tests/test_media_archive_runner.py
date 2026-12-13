@@ -387,18 +387,25 @@ class ReconcileTests(unittest.TestCase):
             db = self._index(root, [
                 ("m-good", "blobs/ab/goodcopy"),
                 ("m-trunc", "blobs/ab/onlytrunc"),
+                ("m-shadow", "blobs/ab/shadowed"),
             ])
             with sq.connect(db) as conn:   # 索引記得各 blob 的真實大小
                 conn.execute("UPDATE artifacts SET byte_size = 10"
                              " WHERE media_id = 'm-good'")
                 conn.execute("UPDATE artifacts SET byte_size = 8"
                              " WHERE media_id = 'm-trunc'")
+                conn.execute("UPDATE artifacts SET byte_size = 6"
+                             " WHERE media_id = 'm-shadow'")
             probe = (
                 # 舊日期 = 截斷殘檔(4 bytes),新日期 = 完好副本(10)
                 "blobs/ab/goodcopy\torphans/2026-12-14/blobs/ab/goodcopy\t4\n"
                 "blobs/ab/goodcopy\torphans/2026-12-15/blobs/ab/goodcopy\t10\n"
                 # 只有截斷殘檔(3 ≠ 8)→ 不是副本
-                "blobs/ab/onlytrunc\torphans/2026-12-14/blobs/ab/onlytrunc\t3\n")
+                "blobs/ab/onlytrunc\torphans/2026-12-14/blobs/ab/onlytrunc\t3\n"
+                # 第五輪:正常位被截斷殘檔佔住(2 ≠ 6),rescue 有好檔 ——
+                # 不准短路成 blob-gone。
+                "blobs/ab/shadowed\tblobs/ab/shadowed\t2\n"
+                "blobs/ab/shadowed\trescue/2026-12-12/blobs/ab/shadowed\t6\n")
             with patch.object(archive, "ROOT", root), \
                     patch.object(archive, "INDEX", db), \
                     patch.object(archive, "ssh", return_value=subprocess.CompletedProcess([], 0, "", "")), \
@@ -409,6 +416,8 @@ class ReconcileTests(unittest.TestCase):
             self.assertEqual(rows["m-good"][0], 0)
             self.assertIn("orphans/2026-12-15/", rows["m-good"][1])   # 挑新的好檔
             self.assertEqual(rows["m-trunc"], (0, "missing:blob-gone"))
+            self.assertEqual(rows["m-shadow"][0], 0)
+            self.assertIn("rescue/2026-12-12/", rows["m-shadow"][1])  # 殘檔擋不住好檔
 
     def test_nas_offline_marks_nothing(self):
         """NAS 離線 ≠ 檔案不見:一列都不准標,回非 0 要告警。"""
