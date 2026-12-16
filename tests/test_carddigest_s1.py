@@ -53,6 +53,44 @@ for tag in cd.PLUMBING_TAGS:
 else:
     check("管線訊息不出卡(PLUMBING_TAGS 全數)", True)
 
+# 2b. 壓縮交接包不出卡(2026-12-16 回歸)
+#     context 滿了 → CC 把前段摘要成一包,當「第一則 user 訊息」塞回新視窗。
+#     它不是善彰打的字,卻**每次壓縮都漏成一顆紅泡泡**:PLUMBING_TAGS 只嗅前
+#     80 字,而這包開頭是 "This session is being continued...",
+#     `<system-reminder>` 要到第 153 字才出現,整個落在窗外。
+#     根治靠 CC 自己寫的旗標,不靠字串比對。
+_COMPACT_HEAD = ("This session is being continued from a previous conversation "
+                 "that ran out of context. The summary below covers the earlier "
+                 "portion of the conversation.\n\n<system-reminder>\n"
+                 "<tools-used-before-summary>Bash, Read</tools-used-before-summary>\n"
+                 "</system-reminder>\n\nSummary:\n1. Primary Request and Intent:\n")
+check("前提:交接包的標籤真的落在 80 字窗外(沒有這條,下面兩檢查沒有意義)",
+      not any(tag in _COMPACT_HEAD.lstrip()[:80] for tag in cd.PLUMBING_TAGS))
+ev = {"type": "user", "timestamp": "2026-12-16T03:00:00Z",
+      "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
+      "message": {"content": _COMPACT_HEAD}}
+check("壓縮交接包不出卡(isCompactSummary)",
+      cd.cc_event_to_cards(ev, uid="c1", turn_id="t1") == [])
+# 開頭換成那支 artifact 標籤(善彰 2026-12-16 截圖的那一包)照樣要擋掉
+ev2 = {"type": "user", "isCompactSummary": True,
+       "message": {"content": "<artifact-content-authored-by-others/>\n"
+                              "The summarized conversation included Artifact "
+                              "content written by people other than you.\n"
+                              + _COMPACT_HEAD}}
+check("壓縮交接包不出卡(開頭是 artifact 標籤的變體)",
+      cd.cc_event_to_cards(ev2, uid="c2") == [])
+# 旗標只擋 user:assistant 的輸出不准因為旗標被靜默吃掉
+ev3 = {"type": "assistant", "isVisibleInTranscriptOnly": True,
+       "message": {"content": [{"type": "text", "text": "這句要留著"}]}}
+check("旗標不吃 assistant 輸出",
+      len(cd.cc_event_to_cards(ev3, uid="c3")) == 1)
+# 沒旗標的真人輸入不受影響(就算他真的打了這句話)
+ev4 = {"type": "user", "message": {"content": _COMPACT_HEAD}}
+check("沒旗標 = 照舊當成人打的字(不誤殺)",
+      len(cd.cc_event_to_cards(ev4, uid="c4")) == 1)
+check("is_harness_event 對非 dict 不炸",
+      cd.is_harness_event(None) is False and cd.is_harness_event("x") is False)
+
 # 3. assistant 三種 block → markdown / 💭text / tool_call
 ev = {"type": "assistant", "message": {"content": [
     {"type": "text", "text": "都綠了"},

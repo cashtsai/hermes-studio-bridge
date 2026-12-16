@@ -523,6 +523,9 @@ def _seed_row(d):
     msg = d.get("message") if isinstance(d.get("message"), dict) else {}
     ts = carddigest._epoch(d.get("timestamp"))
     if t == "user":
+        # 旗標先行,理由同 carddigest(壓縮交接包的標籤落在 80 字窗外)。
+        if carddigest.is_harness_event(d):
+            return None
         content = msg.get("content")
         if not isinstance(content, str) or not content.strip():
             return None            # list = tool_result 水管,不是打字輸入

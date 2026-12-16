@@ -19695,6 +19695,11 @@ def _fmt_cc_event(d: dict) -> str:
     t = d.get("type")
     msg = d.get("message") or {}
     if t == "user":
+        # 旗標先行:CC 自己標的 isCompactSummary / isVisibleInTranscriptOnly。
+        # 下面那串字串比對只嗅前 80 字,壓縮交接包的 <system-reminder> 落在第
+        # 153 字,嗅不到(2026-12-16 修;詳見 carddigest.HARNESS_EVENT_FLAGS)。
+        if carddigest.is_harness_event(d):
+            return ""
         content = msg.get("content")
         if isinstance(content, str):
             head = content.lstrip()[:80]
@@ -21273,7 +21278,8 @@ def _cchist_meta(path: str):
                     continue
                 if not cwd and d.get("cwd"):
                     cwd = d["cwd"]
-                if not title and d.get("type") == "user":
+                if not title and d.get("type") == "user" \
+                        and not carddigest.is_harness_event(d):
                     c = (d.get("message") or {}).get("content")
                     if isinstance(c, list):
                         c = next((x.get("text") for x in c
