@@ -253,6 +253,43 @@ class TestTrajectoryFromCcJsonl(unittest.TestCase):
                               session_id="s")
         self.assertEqual(len(out), 2)
 
+    def test_壓縮交接包不開假_turn(self):
+        """context 滿了,CC 把前段摘要當「第一則 user 訊息」塞回新視窗。
+
+        `_PLUMBING_PREFIXES` 擋不住它 —— 開頭是 "This session is being
+        continued...",任何一個前綴都對不上。不擋的話蒸餾會拿摘要本身當成
+        一則使用者輸入去學(2026-12-16 回歸)。
+        """
+        compact = ("This session is being continued from a previous "
+                   "conversation that ran out of context. The summary below "
+                   "covers the earlier portion of the conversation.\n\n"
+                   "Summary:\n1. Primary Request and Intent:\n 請跑測試")
+        self.assertFalse(                      # 前提:舊的前綴比對真的擋不住
+            any(compact.startswith(p) for p in T._PLUMBING_PREFIXES))
+        rows = CC_JSONL[:1] + [
+            {"type": "user", "uuid": "compact",
+             "timestamp": "2026-12-16T03:00:00Z",
+             "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
+             "message": {"content": compact}},
+        ] + CC_JSONL[1:]
+        out = T.from_cc_jsonl(rows, session_id="s")
+        self.assertEqual([t["turn_id"] for t in out], ["u1", "u2"])
+        self.assertNotIn("ran out of context", json.dumps(out, ensure_ascii=False))
+
+    def test_沒旗標的同一句話照舊開_turn(self):
+        """旗標是唯一判準 —— 人真的打了這句話就該留著,不靠字串比對誤殺。
+
+        (turn 要有兩步以上才會留下,所以補一則 assistant;見 from_cc_jsonl
+        結尾的 `len(steps) > 1` 過濾。)
+        """
+        rows = [{"type": "user", "uuid": "u", "timestamp": "2026-12-16T03:00:00Z",
+                 "message": {"content": "This session is being continued 之類的"}},
+                {"type": "assistant", "uuid": "a",
+                 "timestamp": "2026-12-16T03:00:01Z",
+                 "message": {"content": [{"type": "text", "text": "收到"}]}}]
+        out = T.from_cc_jsonl(rows, session_id="s")
+        self.assertEqual([t["turn_id"] for t in out], ["u"])
+
     def test_秘密不漏(self):
         rows = [{"type": "user", "uuid": "u", "timestamp": "2026-08-11T00:00:00Z",
                  "message": {"content": "用這把 " + FAKE_SECRETS[0]}},

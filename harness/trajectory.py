@@ -305,6 +305,18 @@ _PLUMBING_PREFIXES = ("<command-name>", "<local-command", "<system-reminder>",
                       "Caveat: The messages below", "<bash-input>",
                       "<bash-stdout>", "<user-prompt-submit-hook>")
 
+# 旗標判定(與 carddigest.HARNESS_EVENT_FLAGS 同一份語義,本套件刻意不 import
+# 上層模組所以各留一份)。前綴比對擋不住壓縮交接包 —— 它開頭是
+# "This session is being continued from a previous conversation...",
+# 任何一個前綴都對不上,整包會被當成一則真實使用者輸入而開出一個假 turn,
+# 蒸餾就會拿摘要本身去學(2026-12-16 修)。
+_HARNESS_FLAGS = ("isCompactSummary", "isVisibleInTranscriptOnly")
+
+
+def _is_harness_event(d: dict) -> bool:
+    """這行 CC jsonl 事件是框架塞的,不是使用者打的字 → 不開新 turn。"""
+    return any(bool(d.get(k)) for k in _HARNESS_FLAGS)
+
 
 def from_cc_jsonl(lines, *, session_id: str, provider: str = "claude_code",
                   purpose: str = "", node_config=None,
@@ -335,6 +347,8 @@ def from_cc_jsonl(lines, *, session_id: str, provider: str = "claude_code",
         msg = d.get("message") or {}
         ts = _epoch(d.get("timestamp"))
         if t == "user":
+            if _is_harness_event(d):
+                continue
             content = msg.get("content")
             if isinstance(content, str):
                 head = content.lstrip()

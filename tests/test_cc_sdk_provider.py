@@ -587,6 +587,13 @@ class TestStateRoundTrip(CC2Base):
 
 # ───────────────────────── 歷史種子(gap #1)─────────────────────────
 
+_COMPACT_SUMMARY_TEXT = (
+    "This session is being continued from a previous conversation that ran "
+    "out of context. The summary below covers the earlier portion of the "
+    "conversation.\n\n<system-reminder>\n<tools-used-before-summary>Bash"
+    "</tools-used-before-summary>\n</system-reminder>\n\nSummary:\n請跑測試\n")
+
+
 class TestHistorySeed(CC2Base):
     """transcript jsonl → 種子卡:角色/順序/原 ts、final:true、水管訊息與
     壞行過濾、上限截尾、缺檔安靜跳過、種子先於 live 事件。"""
@@ -609,6 +616,14 @@ class TestHistorySeed(CC2Base):
             "content": [{"type": "tool_result", "content": "ok"}]}}),
         json.dumps({"type": "user", "message": {
             "content": "<system-reminder>plumbing</system-reminder>"}}),
+        # 壓縮交接包(2026-12-16 加):context 滿了,CC 把前段摘要當「第一則
+        # user 訊息」塞回去。PLUMBING_TAGS 只嗅前 80 字,這包的 tag 在第 153
+        # 字 —— 字串比對擋不住,靠 CC 自己標的 isCompactSummary。沒擋就會在
+        # 進場歷史裡冒出一顆假的「善彰說」泡泡,而且每次壓縮都來一次。
+        json.dumps({"type": "user", "isCompactSummary": True,
+                    "isVisibleInTranscriptOnly": True,
+                    "message": {"content": _COMPACT_SUMMARY_TEXT}},
+                   ensure_ascii=False),
         json.dumps({"type": "assistant", "message": {
             "content": [{"type": "tool_use", "name": "Bash", "input": {}}]}}),
         "{not json",
@@ -666,6 +681,21 @@ class TestHistorySeed(CC2Base):
         self.assertAlmostEqual(cards[-1]["ts"],
                                carddigest._epoch("2026-08-16T01:01:05Z"),
                                places=3)
+
+    def test_壓縮交接包不進進場歷史(self):
+        """上面那條順序斷言已經涵蓋,但失敗時只會說「多了一張卡」。
+
+        這條直接指名道姓 —— 紅的時候一眼看得出是交接包漏出來了。
+        """
+        self.assertFalse(                      # 前提:字串比對真的擋不住
+            any(tag in _COMPACT_SUMMARY_TEXT.lstrip()[:80]
+                for tag in carddigest.PLUMBING_TAGS))
+        self._write_jsonl("sdk-hc", self.FIXTURE)
+        sess = self._restore("hc", "sdk-hc")
+        store = sess.digest.store
+        blob = json.dumps([store.cards[i] for i in store.order],
+                          ensure_ascii=False)
+        self.assertNotIn("ran out of context", blob)
 
     def test_seed_limit_takes_last_n(self):
         self._write_jsonl("sdk-h2", self.FIXTURE)

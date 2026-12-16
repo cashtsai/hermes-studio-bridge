@@ -539,6 +539,21 @@ PLUMBING_TAGS = ("<task-notification>", "<system-reminder>", "[Internal",
                  # 不是使用者打的,不該出成紅泡泡(2026-08-02 回報)。
                  "[Your previous response")
 
+# CC 自己在 jsonl 上就標了「這行不是人打的」,比字串比對可靠:
+#   isCompactSummary        壓縮交接包(context 滿了,摘要當第一則 user 訊息塞回去)
+#   isVisibleInTranscriptOnly  只給 transcript 看的框架訊息
+# 旗標判定必須擺在 PLUMBING_TAGS 之前 —— PLUMBING_TAGS 只嗅 content 的前 80 字,
+# 而壓縮交接包開頭是 "This session is being continued from a previous
+# conversation...",`<system-reminder>` 要到第 153 字才出現,整個落在窗外。
+# 結果是**每次壓縮都漏成一顆紅泡泡**(2026-12-16 善彰回報「常常都會跑出來」)。
+# 旗標是 CC 自己寫的欄位,它日後改文案也不會再失效。
+HARNESS_EVENT_FLAGS = ("isCompactSummary", "isVisibleInTranscriptOnly")
+
+
+def is_harness_event(d: dict) -> bool:
+    """這行 CC transcript jsonl 事件是框架塞的,不是使用者打的字。"""
+    return isinstance(d, dict) and any(bool(d.get(k)) for k in HARNESS_EVENT_FLAGS)
+
 _TOOL_RESULT_MAX = 2000       # tool_result 卡上限（fallback 再截一半）
 _THINKING_MAX = 2000
 _CMD_MAX = 500                # 工具 cmd/路徑截斷上限 — 140 會把深路徑攔腰砍斷，
@@ -704,6 +719,11 @@ def cc_event_to_cards(d: dict, uid: str, turn_id: str = "",
         return f"card-cc-{uid}-{i}"
 
     if t == "user":
+        # 旗標先行(見 HARNESS_EVENT_FLAGS):壓縮交接包不管 content 是字串還是
+        # block 列,整則都不是善彰打的,一張卡都不出。只擋 user —— assistant 的
+        # 輸出不會因為旗標被靜默吃掉。
+        if is_harness_event(d):
+            return []
         content = msg.get("content")
         if isinstance(content, str):
             head = content.lstrip()[:80]
