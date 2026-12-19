@@ -639,6 +639,27 @@ def _strip_attachment_note(text: str) -> str:
     return _ATT_NOTE_RE.sub("", str(text or "")).strip()
 
 
+# CC TUI 的貼上包裝(<pasted_content id="N">…</pasted_content id="N">)——長文
+# 經 tmux 貼進 CLI 時 harness 自己包的導航標記,不是善彰打的字。transcript 回
+# 顯若原樣出卡:app 端泡泡露出標籤,且文字與 input-accepted 卡對不上 → 去重
+# 失效、同一則訊息畫兩份(機主 2026-12-19 截圖回報,FLiPER session 回覆引用)。
+# display 一律拆包裝、只留內文;id 有無/是否成對都容錯。
+_PASTED_WRAP_RE = re.compile(
+    r'<pasted_content\b[^>]*\bid="([^"]+)"[^>]*>\n?(.*?)\n?'
+    r'</pasted_content\s+id="\1"\s*>', re.DOTALL)
+_PASTED_WRAP_NOID_RE = re.compile(
+    r'<pasted_content\b[^>]*>\n?(.*?)\n?</pasted_content\s*>', re.DOTALL)
+
+
+def _unwrap_pasted_content(text: str) -> str:
+    s = str(text or "")
+    if "<pasted_content" not in s:
+        return s
+    s = _PASTED_WRAP_RE.sub(lambda m: m.group(2), s)
+    s = _PASTED_WRAP_NOID_RE.sub(lambda m: m.group(1), s)
+    return s.strip()
+
+
 class CCNativeAncestry:
     """Bounded links through non-rendered transcript metadata, never user turns."""
     def __init__(self, limit: int = 4096):
@@ -688,6 +709,9 @@ def cc_event_to_cards(d: dict, uid: str, turn_id: str = "",
             head = content.lstrip()[:80]
             if any(tag in head for tag in PLUMBING_TAGS):
                 return []
+            # 拆包裝放在水管判定之後:判定看原始開頭(包裝本身不是水管標記),
+            # 拆完才輪到座標/附件註記剝除,避免包裝擋住後兩道清理。
+            content = _unwrap_pasted_content(content)
             content = _strip_image_caveat(content)
             content = _strip_attachment_note(content)
             if not content:            # 整則只有座標/附件註記 → 不出卡
