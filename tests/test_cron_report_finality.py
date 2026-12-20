@@ -195,6 +195,65 @@ class TestCronReportFinality(unittest.TestCase):
             bridge.PERSONA_REPORTS.pop(persona, None)
             bridge.PERSONAS.pop(persona, None)
 
+    def test_v107_local_sha_session_resolved_by_title(self):
+        # hermes v1.0.7 起 cron session id 是 `local-<sha256>`(job id 不再進
+        # id),job name 改寫在 sessions.title(`<name> · Dec 20 06:46`)。
+        # 2026-12-19 cutover 後四人格晨卦/晨報全斷流的根因 —— id 正則對不上
+        # 就該退回 title 解析(live shuijing db 實錄形狀)。
+        home = os.path.join(_TMP, "home-v107")
+        os.makedirs(os.path.join(home, "cron"), exist_ok=True)
+        with open(os.path.join(home, "cron", "jobs.json"), "w", encoding="utf-8") as f:
+            json.dump({"jobs": [{"id": "dfca156065ac", "name": "sunrise-oracle-test"}]}, f)
+
+        db_path = os.path.join(home, "state.db")
+        con = sqlite3.connect(db_path)
+        con.executescript(
+            """
+            CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT NOT NULL, title TEXT);
+            CREATE TABLE messages(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                timestamp REAL NOT NULL,
+                finish_reason TEXT
+            );
+            """
+        )
+        sid = "local-" + "b9" * 32
+        con.execute("INSERT INTO sessions VALUES(?,'cron',?)",
+                    (sid, "sunrise-oracle-test · Dec 20 06:46"))
+        con.execute(
+            "INSERT INTO messages(session_id,role,content,timestamp,finish_reason) "
+            "VALUES(?,?,?,?,?)",
+            (sid, "assistant", "**水鏡晨卦**\n正式卦文", time.time(), "stop"),
+        )
+        # title 不在 jobs.json 名單的 cron session(內部雜務)→ 照舊跳過。
+        sid2 = "local-" + "c0" * 32
+        con.execute("INSERT INTO sessions VALUES(?,'cron',?)",
+                    (sid2, "internal-heartbeat · Dec 20 06:50"))
+        con.execute(
+            "INSERT INTO messages(session_id,role,content,timestamp,finish_reason) "
+            "VALUES(?,?,?,?,?)",
+            (sid2, "assistant", "內部雜務輸出", time.time(), "stop"),
+        )
+        con.commit()
+        con.close()
+
+        persona = "cron-finality-v107"
+        bridge.PERSONAS[persona] = ("測試人格", home)
+        bridge.PERSONA_REPORTS[persona] = {"sunrise-oracle-test": "晨卦"}
+        try:
+            reports = bridge._persona_reports(persona, 20)
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["name"], "sunrise-oracle-test")
+            self.assertEqual(reports[0]["label"], "晨卦")
+            self.assertIn("正式卦文", reports[0]["content"])
+            self.assertIn(sid, reports[0]["external_id"])
+        finally:
+            bridge.PERSONA_REPORTS.pop(persona, None)
+            bridge.PERSONAS.pop(persona, None)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

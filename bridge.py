@@ -35855,6 +35855,39 @@ def _final_assistant_row(con, sid):
             base + "ORDER BY timestamp DESC LIMIT 1", (sid,)).fetchone()
 
 
+def _cron_title_job_name(title) -> str:
+    """從 cron session 的 title 解回 job name。
+
+    hermes v1.0.7 起 cron session id 改成 `local-<sha256>`(v0.22 是
+    `cron_<jobid>_<ts>`),job id 不再進 id —— 靠 id 正則的兩條讀取路
+    (`_reports`/`_persona_reports`)自 2026-12-19 cutover 起全數靜默跳過,
+    四人格的晨卦/晨報卡斷流(2026-12-20 機主回報)。v1.0.7 把 job name 寫進
+    sessions.title(實測形狀:`shuijing-sunrise-oracle · Dec 20 06:46`),
+    取「 · 」前綴即 name;解出的 name 仍要對回 jobs.json 的名單
+    (呼叫端 byname/idname.values()),不認得的 title 照舊跳過。"""
+    if not title:
+        return ""
+    return str(title).split(" · ", 1)[0].strip()
+
+
+def _cron_session_rows(con, limit: int):
+    """cron session 的 (session_id, max_ts, title) 列,新到舊。老 schema /
+    測試夾具的 sessions 沒有 title 欄 → 退回無 title 查詢(title=None);
+    寧可舊行為,不可整表炸空(原則同 _final_assistant_row)。"""
+    import sqlite3
+    base = ("FROM messages m JOIN sessions s ON s.id = m.session_id "
+            "WHERE s.source='cron' GROUP BY m.session_id "
+            "ORDER BY ts DESC LIMIT ?")
+    try:
+        return con.execute(
+            "SELECT m.session_id, MAX(m.timestamp) ts, s.title " + base,
+            (limit,)).fetchall()
+    except sqlite3.OperationalError:
+        return [(sid, ts, None) for sid, ts in con.execute(
+            "SELECT m.session_id, MAX(m.timestamp) ts " + base,
+            (limit,)).fetchall()]
+
+
 def _reports(limit: int = 20):
     """Latest delivered report per recent cron run (the session's final assistant
     message), newest first — only the user-facing notification jobs."""
@@ -35865,14 +35898,14 @@ def _reports(limit: int = 20):
     try:
         con = sqlite3.connect(f"file:{STATE_DB}?mode=ro", uri=True, timeout=5)
         try:
-            sids = con.execute(
-                "SELECT m.session_id, MAX(m.timestamp) ts FROM messages m "
-                "JOIN sessions s ON s.id = m.session_id WHERE s.source='cron' "
-                "GROUP BY m.session_id ORDER BY ts DESC LIMIT ?", (limit * 3,)).fetchall()
+            sids = _cron_session_rows(con, limit * 3)
+            byname = {j.get("name"): j for j in jobs.values() if j.get("name")}
             out = []
-            for sid, _ts in sids:
+            for sid, _ts, s_title in sids:
                 mobj = re.search(r"cron_([0-9a-f]+)_", str(sid))
                 job = jobs.get(mobj.group(1)) if mobj else None
+                if job is None:
+                    job = byname.get(_cron_title_job_name(s_title))
                 if not (job and job.get("notify")):
                     continue                       # skip internal / unknown jobs
                 last = _final_assistant_row(con, sid)
@@ -35919,14 +35952,16 @@ def _persona_reports(persona: str, limit: int = 20):
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
-            sids = con.execute(
-                "SELECT m.session_id, MAX(m.timestamp) ts FROM messages m "
-                "JOIN sessions s ON s.id = m.session_id WHERE s.source='cron' "
-                "GROUP BY m.session_id ORDER BY ts DESC LIMIT ?", (limit * 3,)).fetchall()
+            sids = _cron_session_rows(con, limit * 3)
+            known_names = set(idname.values())
             out = []
-            for sid, _ts in sids:
+            for sid, _ts, s_title in sids:
                 mobj = re.search(r"cron_([0-9a-f]+)_", str(sid))
                 name = idname.get(mobj.group(1)) if mobj else None
+                if name is None:
+                    cand = _cron_title_job_name(s_title)
+                    if cand in known_names:
+                        name = cand
                 label = labels.get(name)
                 if not label:
                     continue                       # not a user-facing daily job
