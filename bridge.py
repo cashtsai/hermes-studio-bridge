@@ -17948,6 +17948,15 @@ _TG_VISION_IMAGE = re.compile(
 _TG_VISION_IMAGE_FAIL = re.compile(
     r"\[The user sent an image but (?s:.*?)vision_analyze using image_url: "
     r"([^\]\s]+)\]")
+# hermes v1.0.7 起,TG 使用者照片的 durable 列改存 `@image:<path>` 引用行
+# (gateway/run_inbound_media.py::durable_user_text:vision 描述只進 API 面
+# sidecar,落 state.db / mirror hook 的 persist_user_message 是這個形狀)。
+# 路徑含空白等特殊字元時會被 format_reference_value 以 `/"/''' 包裹
+# (agent/context_references.py:179),讀法對齊 hermes 自家
+# tui_gateway/session_history.py::_IMAGE_REF_RE:整行獨佔才算
+# (durable 列的真實形狀是逐 ref 一行),行中引用原字串不誤傷。
+_TG_IMAGE_REF = re.compile(
+    r"^@image:(?P<path>`[^`\n]+`|\"[^\"\n]+\"|'[^'\n]+'|\S+)$", re.M)
 # 人格在 TG 端直接回媒體:state.db 的 assistant 列存「原話+遞送標記
 # `MEDIA:<path>`」(hermes tools/send_message_tool 語法;實例:live db row
 # 9591 的 HR 表單 PDF)。副檔名集合抄 hermes gateway/platforms/base.py
@@ -18264,9 +18273,18 @@ def _tg_extract_attachments(content: str, *, persist: bool = False):
         return _att_for(path, os.path.basename(path),
                         "audio" if mime.startswith("audio/") else "file")
 
+    def _repl_image_ref(m):
+        # v1.0.7 `@image:<path>` durable 引用行 → image 附件(檔案不在 →
+        # 人話占位帶檔名)。引號/反引號包裹先剝(對齊 _repl_media_tag)。
+        path = m.group("path").strip()
+        if len(path) >= 2 and path[0] == path[-1] and path[0] in "`\"'":
+            path = path[1:-1].strip()
+        return _img_att(os.path.expanduser(path))
+
     text = _TG_IMAGE_MARKER.sub(_repl, content or "")
     text = _TG_VISION_IMAGE.sub(_repl_vision, text)
     text = _TG_VISION_IMAGE_FAIL.sub(_repl_vision, text)
+    text = _TG_IMAGE_REF.sub(_repl_image_ref, text)
     text = _TG_REPLIED_MEDIA.sub(_repl_replied, text)
     text = _TG_TEXTDOC_NOTE.sub(_repl_textdoc, text)
     text = _TG_FILE_NOTE.sub(_repl_file, text)

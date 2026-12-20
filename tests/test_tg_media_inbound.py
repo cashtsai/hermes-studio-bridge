@@ -114,6 +114,28 @@ text, atts = X("[The user sent an image~ Here's what I can see:\nblah]\n"
                "image_url: /nonexistent/lost.jpg ~]")
 check("vision 塊檔案不在: 占位帶檔名", not atts and "lost.jpg" in text)
 
+# ── 2b. v1.0.7 @image:<path> durable 引用行 ────────────────────────────
+# hermes v1.0.7 起 TG 使用者照片的 durable 列是這個形狀(gateway/
+# run_inbound_media.py::durable_user_text;2026-12-20 shuijing 活體戳測
+# 實錄:canonical tgm-af9348a6… 整列只有一行 @image:<cache path>)。
+text, atts = X(f"你看這張\n@image:{IMG}")
+check("@image 引用: image 附件", len(atts) == 1 and atts[0]["kind"] == "image"
+      and atts[0]["path"] == IMG and atts[0]["mime"] == "image/jpeg")
+check("@image 引用: 正文乾淨", text == "你看這張")
+
+text, atts = X(f"@image:`{SPACED}`")
+check("@image 引用反引號+空白路徑", len(atts) == 1 and atts[0]["path"] == SPACED)
+
+text, atts = X(f"@image:{IMG}\n@image:`{SPACED}`")
+check("@image 多行逐檔萃取", len(atts) == 2 and text == "")
+
+text, atts = X("@image:/nonexistent/gone_ref.jpg")
+check("@image 檔案不在: 占位帶檔名",
+      not atts and "gone_ref.jpg" in text and "已失效" in text)
+
+text, atts = X(f"我剛打了 @image:{IMG} 這串字在句中")
+check("@image 僅整行匹配", not atts and text == f"我剛打了 @image:{IMG} 這串字在句中")
+
 # ── 3. assistant MEDIA:<path> 遞送標記 ─────────────────────────────────
 text, atts = X(f"善彰,表格已做好:A4 PDF,3 頁。\n\nMEDIA:{PDF}")
 check("MEDIA 標記: file 附件", len(atts) == 1 and atts[0]["kind"] == "file"
