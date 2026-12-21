@@ -207,7 +207,7 @@ class ConfigTest(unittest.TestCase):
             pass
 
     def test_default_is_suggest_not_auto(self):
-        """house precedent(orchestrator.py):搬動工作要明確批准。"""
+        """house precedent:搬動工作要明確批准。"""
         cfg = usage_limits.load_config()
         self.assertEqual(cfg["mode"], "suggest")
         self.assertEqual(cfg["mode_source"], "default")

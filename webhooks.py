@@ -5,7 +5,7 @@ HMAC-SHA256 簽章驗證(**不走 bearer**,因為送方是 GitHub/CI,不可能�
 device token);通過後依序走 去重 → 速率 → filters → coalesce → 觸發,每一步
 都落庫並記在 deliveries 供事後排查。
 
-這個模組**不 import bridge**(避免循環;同 capacity_lease/orchestrator 的分工)。
+這個模組**不 import bridge**(避免循環;同 capacity_lease 的分工)。
 它只負責:資料庫、純邏輯(簽章/filters/去重/coalesce/速率/硬化/模板),以及把
 「要不要觸發、觸發要送什麼 prompt」算清楚回給 bridge。真正「開 session 送
 prompt」的動作由 bridge 注入一個 async callback 執行 —— provider 怎麼起、cwd
