@@ -19,6 +19,7 @@ import json
 import os
 import time
 import uuid
+import telegram_scope
 
 # ── bridge 注入面(照 cc_sdk.configure 同款)──────────────────────────────
 # acp_client 不 import bridge(避免循環),觀測掛鉤由 bridge 開機時注入。
@@ -103,8 +104,11 @@ def workspace_cwd_for(key: str, home: str) -> str:
 
 
 def canonical_telegram_entry(home: str):
-    """The sessions.json entry the TG gateway is CURRENTLY driving for this
-    persona, as ``(session_key, entry)`` — or None when the map is missing/empty.
+    """The current eligible TG entry, as ``(session_key, entry)``, or None.
+
+    When POCKET_TELEGRAM_OWNER_ID is configured, only that owner's private
+    chat is eligible. A map containing only other users falls back to the
+    owner's state.db entry; it must never redirect Pocket to another user.
 
     sessions.json is the gateway's own session_key → session_id map, updated
     every time it rotates (auto-reset / new day). It beats any state.db
@@ -123,6 +127,8 @@ def canonical_telegram_entry(home: str):
         best = None
         for key, ent in (data or {}).items():
             if not isinstance(ent, dict):
+                continue
+            if not telegram_scope.allows_session_key(key):
                 continue
             if (ent.get("platform") or "") != "telegram" and ":telegram:" not in key:
                 continue
@@ -156,10 +162,12 @@ def _telegram_entry_from_statedb(home: str):
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
+            scope, params = telegram_scope.session_filter(con)
             row = con.execute(
-                "SELECT session_key, id, COALESCE(last_activity_at, started_at) "
-                "FROM sessions WHERE session_key LIKE '%:telegram:%' "
-                "ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 1"
+                "SELECT s.session_key, s.id, COALESCE(s.last_activity_at, s.started_at) "
+                "FROM sessions s WHERE s.session_key LIKE '%:telegram:%' "
+                f"AND {scope} "
+                "ORDER BY COALESCE(s.last_activity_at, s.started_at) DESC LIMIT 1", params
             ).fetchone()
         finally:
             con.close()
@@ -236,11 +244,15 @@ def canonical_telegram_session(home: str):
         return None
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-        row = con.execute(
-            "SELECT source, archived, model FROM sessions WHERE id = ? LIMIT 1",
-            (sid,),
-        ).fetchone()
-        con.close()
+        try:
+            scope, params = telegram_scope.session_filter(con)
+            row = con.execute(
+                "SELECT s.source, s.archived, s.model FROM sessions s "
+                f"WHERE s.id = ? AND {scope} LIMIT 1",
+                (sid, *params),
+            ).fetchone()
+        finally:
+            con.close()
         if not row or row[0] != "telegram" or row[1]:
             return None
         model = (row[2] or "").lower()
@@ -361,7 +373,7 @@ class ACPSession:
 
     def _latest_telegram_session(self):
         # The gateway's own mapping is authoritative — the state.db heuristics
-        # below are reachable only when sessions.json is missing (fresh home).
+        # below are reachable when no usable mapped owner session exists.
         sid = canonical_telegram_session(self.home)
         if sid:
             return sid
@@ -376,14 +388,17 @@ class ACPSession:
             # can pin Pocket to an exhausted Claude credential. If no safe
             # session exists, the caller creates a fresh session using the
             # persona's current default model.
-            cur = con.execute(
-                "SELECT id FROM sessions "
-                "WHERE message_count > 5 AND source = 'telegram' "
-                "AND archived = 0 "
-                "AND (model IS NULL OR lower(model) NOT LIKE 'claude%') "
-                "ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 1")
-            row = cur.fetchone()
-            con.close()
+            try:
+                scope, params = telegram_scope.session_filter(con)
+                row = con.execute(
+                    "SELECT s.id FROM sessions s "
+                    "WHERE s.message_count > 5 AND s.source = 'telegram' "
+                    f"AND {scope} AND s.archived = 0 "
+                    "AND (s.model IS NULL OR lower(s.model) NOT LIKE 'claude%') "
+                    "ORDER BY COALESCE(s.ended_at, s.started_at) DESC LIMIT 1",
+                    params).fetchone()
+            finally:
+                con.close()
             return row[0] if row else None
         except Exception:
             return None

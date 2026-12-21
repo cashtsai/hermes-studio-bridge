@@ -94,6 +94,7 @@ from starlette.websockets import WebSocketState
 
 import acp_client
 from acp_client import ACPPool, canonical_telegram_session
+import telegram_scope
 
 # Persistent warm ACP process per persona — removes the ~5s `hermes -z`
 # cold start per message and streams output live. Cold `hermes -z` stays as a
@@ -5542,6 +5543,7 @@ def _persona_tool_error_reports(persona: str, limit: int = 20) -> list[dict]:
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
+            tg_scope, tg_params = telegram_scope.session_filter(con)
             rows = con.execute(
                 "SELECT m.id, m.session_id, m.tool_name, m.content, m.timestamp, "
                 "(SELECT u.content FROM messages u WHERE u.session_id=m.session_id "
@@ -5550,9 +5552,10 @@ def _persona_tool_error_reports(persona: str, limit: int = 20) -> list[dict]:
                 " ORDER BY u.timestamp DESC LIMIT 1) AS user_context "
                 "FROM messages m JOIN sessions s ON s.id=m.session_id "
                 "WHERE s.source IN ('telegram','cron') AND m.role='tool' "
+                f"AND (s.source='cron' OR {tg_scope}) "
                 "AND m.content IS NOT NULL AND m.content!='' "
                 "AND m.timestamp >= ? ORDER BY m.timestamp DESC LIMIT ?",
-                (min_ts, scan_limit)).fetchall()
+                (*tg_params, min_ts, scan_limit)).fetchall()
             con.close()
         finally:
             con.close()
@@ -17773,12 +17776,14 @@ def _persona_preview_tg(home: str):
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
+            tg_scope, tg_params = telegram_scope.session_filter(con)
             cur = con.execute(
                 "SELECT m.role, m.content, m.timestamp FROM messages m "
                 "JOIN sessions s ON s.id = m.session_id "
                 "WHERE s.source='telegram' AND m.role IN ('user','assistant') "
+                f"AND {tg_scope} "
                 "AND m.content IS NOT NULL AND m.content != '' "
-                "ORDER BY m.timestamp DESC LIMIT 10")
+                "ORDER BY m.timestamp DESC LIMIT 10", tg_params)
             rows = cur.fetchall()
             con.close()
             for role, content, ts in rows:
@@ -18407,36 +18412,27 @@ def _persona_history(home: str, limit: int = 100, chat_id: str | None = None):
     fresh app install / new device can render the conversation instead of a
     blank thread. Returns oldest→newest [{role, content, ts, attachments}].
 
-    ## ⚠️ 為什麼不按 session 分組(多聊天室的坑,先標起來)
-
-    `chat_id=None`(預設)會把這個 home 底下**所有** `source='telegram'` 的
-    訊息壓成一條時間軸。**那在今天是正確的**:實測主 home 有 33 條 telegram
-    session 但 `COUNT(DISTINCT chat_id) == 1` —— 它們是同一個聊天室在 session
-    輪替(過期換新)下的紀錄,壓平才是對的;若改成按 session 分組,現在這條
-    對話會被切成 33 段。
-
-    但第二個聊天室出現的那一刻,壓平就會把不同聊天室混進同一條對話。屆時
-    **必須 `GROUP BY chat_id`,不是按 session 分** —— 這個坑現在看不到,等真的
-    踩到時也不會聯想到 session 輪替,所以先把參數與理由留在這裡。
-    `sessions` 表已經有 `chat_id` / `chat_type` / `user_id` / `display_name`,
-    不需要改 schema。
-
-    ⚠️ 另外:要支援「別人也能對 bot 說話」之前,先看送審問卷
-    (`SUBMISSION_CHECKLIST.md:57` 的「使用者生成內容 否」)—— 別人的訊息
-    一進 app,那個答案就是假的,年齡分級與 Guideline 1.2 都要重走。
+    POCKET_TELEGRAM_OWNER_ID binds this host's Pocket timeline to the owner's
+    private chat, across session rotations. Explicit chat_id may narrow that
+    scope but cannot expand it to a colleague or group. Unconfigured legacy
+    hosts retain their existing behavior.
     """
     import sqlite3
     db = os.path.join(home, "state.db")
     if not os.path.exists(db):
         return []
+    if chat_id and not telegram_scope.allows_chat(chat_id):
+        return []
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
+            tg_scope, tg_params = telegram_scope.session_filter(con)
             sql = ("SELECT m.role, m.content, m.timestamp FROM messages m "
                    "JOIN sessions s ON s.id = m.session_id "
                    "WHERE s.source='telegram' AND m.role IN ('user','assistant') "
+                   f"AND {tg_scope} "
                    "AND m.content IS NOT NULL AND m.content != '' ")
-            params: list = []
+            params: list = list(tg_params)
             if chat_id:
                 sql += "AND s.chat_id = ? "
                 params.append(str(chat_id))
@@ -23160,6 +23156,8 @@ async def tg_mirror_event(request: Request):
         return {"ok": True, "ignored": True, "reason": "session"}
     if role not in ("user", "assistant"):
         return {"ok": True, "ignored": True, "reason": "role"}
+    if not telegram_scope.allows_chat(body.get("chat_id"), body.get("chat_type")):
+        return {"ok": True, "ignored": True, "reason": "telegram_owner_scope"}
     # 兩個 role 都先過媒體萃取(#36:assistant 的 MEDIA:<path> / [Sent …]
     # 鏡射佔位也要還原/翻譯)—— 與 _persona_history 的 state.db 路徑同一套,
     # 兩條路落出同一種文字+附件,合併端同文壓重才對得上(不然 canonical

@@ -51,6 +51,7 @@ import os
 import re
 
 from acp_client import canonical_telegram_entry
+import telegram_scope
 
 # Telegram sendMessage 單則上限 4096 字元(UTF-16 code unit,這裡保守用字元數)。
 TG_TEXT_LIMIT = 3900
@@ -193,6 +194,8 @@ def resolve_target(home: str):
         return None
     chat = chat_from_session_key(found[0])
     if not chat:
+        return None
+    if not telegram_scope.allows_chat(chat[0]):
         return None
     token = bot_token(home)
     if not token:
