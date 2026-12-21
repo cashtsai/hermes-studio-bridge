@@ -19,6 +19,7 @@ import json
 import os
 import time
 import uuid
+import telegram_scope
 
 # ── bridge 注入面(照 cc_sdk.configure 同款)──────────────────────────────
 # acp_client 不 import bridge(避免循環),觀測掛鉤由 bridge 開機時注入。
@@ -103,8 +104,11 @@ def workspace_cwd_for(key: str, home: str) -> str:
 
 
 def canonical_telegram_entry(home: str):
-    """The sessions.json entry the TG gateway is CURRENTLY driving for this
-    persona, as ``(session_key, entry)`` — or None when the map is missing/empty.
+    """The current eligible TG entry, as ``(session_key, entry)``, or None.
+
+    When POCKET_TELEGRAM_OWNER_ID is configured, only that owner's private
+    chat is eligible. A map containing only other users falls back to the
+    owner's state.db entry; it must never redirect Pocket to another user.
 
     sessions.json is the gateway's own session_key → session_id map, updated
     every time it rotates (auto-reset / new day). It beats any state.db
@@ -123,6 +127,8 @@ def canonical_telegram_entry(home: str):
         best = None
         for key, ent in (data or {}).items():
             if not isinstance(ent, dict):
+                continue
+            if not telegram_scope.allows_session_key(key):
                 continue
             if (ent.get("platform") or "") != "telegram" and ":telegram:" not in key:
                 continue
@@ -156,10 +162,12 @@ def _telegram_entry_from_statedb(home: str):
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
         try:
+            scope, params = telegram_scope.session_filter(con)
             row = con.execute(
-                "SELECT session_key, id, COALESCE(last_activity_at, started_at) "
-                "FROM sessions WHERE session_key LIKE '%:telegram:%' "
-                "ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 1"
+                "SELECT s.session_key, s.id, COALESCE(s.last_activity_at, s.started_at) "
+                "FROM sessions s WHERE s.session_key LIKE '%:telegram:%' "
+                f"AND {scope} "
+                "ORDER BY COALESCE(s.last_activity_at, s.started_at) DESC LIMIT 1", params
             ).fetchone()
         finally:
             con.close()
