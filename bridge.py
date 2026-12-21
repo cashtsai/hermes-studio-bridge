@@ -20867,6 +20867,14 @@ async def _pocket_bind_cc_source(name: str, sid: str, cwd: str,
     Pocket controls that same tmux pane; cloning the sid into `pocket-cc` would
     archive the original remote-control card and create two transcript writers.
     """
+    # 12-21 遷移殭屍案:persona/gateway 重啟或 lane 消失時會對名下所有來源
+    # 重綁;名字遷到 cc2 之後,這裡的「不在就生 tmux」會把同一條對話再開一個
+    # CLI(雙寫 transcript),且撞名規則 tmux 優先,cc2 路由被整個蓋掉。
+    # cc2-backed 的名字一律拒絕 tmux 重綁,呼叫端改走卡片流 claude_code:{name}。
+    if cc_sdk.registry().get(name) is not None:
+        raise http_err(409, "SOURCE_IS_CC2",
+                       "此 session 已遷移到 cc2,不再有 tmux lane",
+                       f"{name} is cc2-backed; use claude_code:{name}")
     _cc_write_remote_control_pin(name)
     running = await _tmux_alive(name)
     status = "running"

@@ -139,6 +139,27 @@ class TestPocketAgentLanes(unittest.IsolatedAsyncioTestCase):
         write_pin.assert_called_once_with("cc-source", sid)
         replace.assert_not_awaited()
 
+    async def test_bind_refuses_cc2_backed_name(self):
+        """12-21 殭屍案:名字已遷 cc2 → 絕不為它重生 tmux(雙寫+撞名蓋路由)。"""
+        cwd = tempfile.mkdtemp(prefix="pocket-cc-source-cwd-")
+        sid = "45678901-4567-4567-4567-45678901abcd"
+        replace = AsyncMock()
+        fake_reg = Mock()
+        fake_reg.get.return_value = object()   # cc2 registry 有這個名字
+        with (
+            patch.object(bridge.cc_sdk, "registry", Mock(return_value=fake_reg)),
+            patch.object(bridge, "_pocket_tmux_replace", replace),
+            patch.object(bridge, "_cc_write_remote_control_pin") as pin,
+            patch.object(bridge, "_cc_register_explicit_resume", AsyncMock()) as reg,
+        ):
+            with self.assertRaises(Exception) as ctx:
+                await bridge._pocket_bind_cc_source("FLiPER", sid, cwd, "t")
+        self.assertIn("409", str(getattr(ctx.exception, "status_code", ""))
+                      or str(ctx.exception))
+        replace.assert_not_awaited()
+        pin.assert_not_called()
+        reg.assert_not_awaited()
+
     async def test_activate_live_source_returns_original_tmux_name(self):
         sid = "45678901-4567-4567-4567-45678901abcd"
         session = {
