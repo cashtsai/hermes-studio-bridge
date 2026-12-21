@@ -585,6 +585,178 @@ class TestStateRoundTrip(CC2Base):
         self.assertEqual(sess.permission_mode, "acceptEdits")
 
 
+# ─────────────── 跨 bridge 重啟自癒(工單 #12 P2)───────────────
+# 機主拍板:接受 bridge 重啟斷 in-flight 回合,靠 resume 自癒。
+# 驗三件事:(1) 重啟後列表照常;(2) 第一則輸入以**原 session id** lazy
+# resume,同一段歷史接得上;(3) 被中斷那一輪有明確說明,不無聲吞掉。
+
+class TestRestartSelfHeal(CC2Base):
+    def _write_jsonl(self, sid, lines):
+        # 與 TestHistorySeed 同理由:用 production 的 `_project_key`,
+        # 不自己重刻 munge 規則(重刻過一次,改對了反而紅)。
+        d = os.path.join(self.projects, cc_sdk._project_key(_TMP))
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f"{sid}.jsonl"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+    async def _wait_state(self, name, field, timeout=2.0):
+        """輪詢 state 檔直到該 session 的欄位非空,回傳整份 blob。"""
+        deadline = asyncio.get_event_loop().time() + timeout
+        while True:
+            try:
+                with open(self.state, encoding="utf-8") as f:
+                    blob = json.load(f)
+            except Exception:  # noqa: BLE001
+                blob = {}
+            if (blob.get("sessions") or {}).get(name, {}).get(field):
+                return blob
+            if asyncio.get_event_loop().time() > deadline:
+                raise AssertionError(f"state[{name}][{field}] 一直是空的")
+            await asyncio.sleep(0.005)
+
+    def test_restart_first_input_resumes_original_session(self):
+        """重啟後:列表照常出現、歷史種回來、第一則輸入以原 id resume。"""
+        self._write_jsonl("sdk-keep-1", [json.dumps(
+            {"type": "assistant", "message": {
+                "content": [{"type": "text", "text": "上輪的結尾"}]},
+             "timestamp": "2026-12-21T01:00:00Z", "uuid": "seed-tail"},
+            ensure_ascii=False)])
+        reg = cc_sdk.registry()
+        sess = reg.ensure("keeper", workdir=_TMP)
+        sess.sdk_session_id = "sdk-keep-1"
+        reg.save()
+        cc_sdk.reset_registry_for_tests()       # 模擬 bridge 重啟:client 全沒
+        reg2 = cc_sdk.registry()
+        # (1) 列表照常出現,不是孤兒
+        rows = reg2.v2_rows()
+        self.assertIn("cc2:keeper", [r["id"] for r in rows])
+        s2 = reg2.get("keeper")
+        self.assertIsNone(s2.client)            # SDK client 確實沒了
+        # 歷史接得上:重建時從同一份 transcript 種回
+        texts = [str((c.get("body") or {}).get("text") or "")
+                 for c in s2.digest.store.cards.values()]
+        self.assertTrue(any("上輪的結尾" in t for t in texts))
+
+        async def run():
+            FakeClient.batches = [[
+                FakeAssistantMessage([FakeTextBlock("接續中")],
+                                     session_id="sdk-keep-1"),
+                FakeResultMessage(session_id="sdk-keep-1")]]
+            await s2.submit("重啟後第一則")
+            await _drain(s2)
+        asyncio.run(run())
+        # (2) 以**原 session id** resume,輸入進了同一條對話
+        self.assertEqual(len(FakeClient.instances), 1)
+        self.assertEqual(FakeClient.instances[0].options.resume, "sdk-keep-1")
+        self.assertEqual(FakeClient.instances[0].queries, ["重啟後第一則"])
+
+    def test_in_flight_persisted_at_turn_start_and_cleared_at_end(self):
+        """in_flight 要在**回合起點**落地 —— 原本只靠別的 save 順路帶走,
+        回合中間死掉時 state 檔多半是空的,中斷說明卡根本不會出現。"""
+        async def run():
+            sess = cc_sdk.registry().ensure("mid", workdir=_TMP)
+            gate = asyncio.Event()
+            FakeClient.gate = gate
+            FakeClient.batches = [[FakeResultMessage(session_id="sdk-mid")]]
+            await sess.submit("跑很久的工作")
+            blob = await self._wait_state("mid", "in_flight")
+            self.assertEqual(blob["sessions"]["mid"]["in_flight"], "跑很久的工作")
+            gate.set()
+            await _drain(sess)
+            return sess
+        asyncio.run(run())
+        with open(self.state, encoding="utf-8") as f:
+            blob = json.load(f)
+        self.assertEqual(blob["sessions"]["mid"]["in_flight"], "",
+                         "回合正常結束要清掉,否則重啟後謊報中斷")
+
+    def test_shutdown_cancel_preserves_in_flight(self):
+        """優雅關機(事件圈收攤 → CancelledError)**不准**清 in_flight。
+        原本 finally 無條件清掉再 save → SIGTERM 重啟時中斷無聲吞掉,
+        只有 kill -9 那種死法才看得到說明卡。"""
+        async def run():
+            sess = cc_sdk.registry().ensure("sd", workdir=_TMP)
+            sess.sdk_session_id = "sdk-sd"      # 既有對話(可 resume)
+            gate = asyncio.Event()
+            FakeClient.gate = gate
+            FakeClient.batches = [[FakeResultMessage(session_id="sdk-sd")]]
+            await sess.submit("長工")
+            await self._wait_state("sd", "in_flight")
+            sess._task.cancel()                 # 模擬 loop 收攤取消 turn task
+            try:
+                await sess._task
+            except asyncio.CancelledError:
+                pass
+            return sess
+        sess = asyncio.run(run())
+        self.assertFalse(sess.busy)
+        with open(self.state, encoding="utf-8") as f:
+            blob = json.load(f)
+        self.assertEqual(blob["sessions"]["sd"]["in_flight"], "長工")
+        # 重啟後:說明卡出現,而且明說會自動接回(resume 自癒)
+        cc_sdk.reset_registry_for_tests()
+        s2 = cc_sdk.registry().get("sd")
+        joined = "\n".join(str((c.get("body") or {}).get("text") or "")
+                           for c in s2.digest.store.cards.values())
+        self.assertIn("被中斷", joined)
+        self.assertIn("自動接回", joined)
+        self.assertNotIn("自動重送", joined)    # 絕不自動重跑那一輪
+
+    def test_last_event_at_survives_restart(self):
+        """§4.5 缺口 c:last_event_at 不落地的話,重啟後 app 列表排序鍵
+        一律 None,剛剛還在用的 session 排到最底。"""
+        reg = cc_sdk.registry()
+        s = reg.ensure("timer", workdir=_TMP)
+        s.digest.last_event_at = 1766300000.0
+        reg.save()
+        cc_sdk.reset_registry_for_tests()
+        reg2 = cc_sdk.registry()
+        self.assertEqual(reg2.get("timer").digest.last_event_at, 1766300000.0)
+        row = [r for r in reg2.v2_rows() if r["id"] == "cc2:timer"][0]
+        self.assertEqual(row["last_event_at"], 1766300000.0)
+
+    def test_enqueued_input_persisted_immediately(self):
+        """排隊項目要在**排入當下**落地,不是等下一次順路 save。"""
+        async def run():
+            sess = cc_sdk.registry().ensure("qp", workdir=_TMP)
+            gate = asyncio.Event()
+            FakeClient.gate = gate
+            FakeClient.batches = [[FakeResultMessage(session_id="sdk-qp")],
+                                  [FakeResultMessage(session_id="sdk-qp")]]
+            await sess.submit("第一則")
+            await self._wait_state("qp", "in_flight")
+            r = await sess.submit("排隊的第二則")
+            self.assertTrue(r["queued"])
+            with open(self.state, encoding="utf-8") as f:
+                blob = json.load(f)
+            self.assertEqual(
+                [q["text"] for q in blob["sessions"]["qp"]["queued"]],
+                ["排隊的第二則"])
+            gate.set()
+            await _drain(sess)
+        asyncio.run(run())
+
+    def test_restored_queue_drains_in_order_on_first_input(self):
+        """重啟接回的佇列:新輸入不准插隊 —— 先放行還原的隊頭,新輸入排隊尾。"""
+        reg = cc_sdk.registry()
+        s = reg.ensure("qr", workdir=_TMP)
+        s.queue = [("重啟前排的", [], "cid-old")]
+        reg.save()
+        cc_sdk.reset_registry_for_tests()
+        s2 = cc_sdk.registry().get("qr")
+        self.assertEqual(len(s2.queue), 1)
+
+        async def run():
+            FakeClient.batches = [[FakeResultMessage(session_id="sdk-qr")],
+                                  [FakeResultMessage(session_id="sdk-qr")]]
+            r = await s2.submit("重啟後的新輸入")
+            self.assertTrue(r["queued"], "新輸入該排隊,不是插隊")
+            await _drain(s2)
+        asyncio.run(run())
+        sent = [q for inst in FakeClient.instances for q in inst.queries]
+        self.assertEqual(sent, ["重啟前排的", "重啟後的新輸入"])
+
+
 # ───────────────────────── 歷史種子(gap #1)─────────────────────────
 
 _COMPACT_SUMMARY_TEXT = (

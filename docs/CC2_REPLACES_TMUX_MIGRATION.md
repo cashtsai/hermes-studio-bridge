@@ -222,7 +222,7 @@ registry（`SESSION_NAME_RE = [A-Za-z0-9_-]{1,64}`）—— **兩個獨立命名
 | 複選一次只收一個答案 | 管道限制（只能靠 deny message 回答模型）；`multiselect` 已標真，app 不會畫錯版面 |
 | 多題 ask 只答第一題 | 已在 deny message 裡明講「其餘未回答」 |
 | `claudeTitle`／`sessionTitle`／`sessionId`／`plan` 欄位 | 列表副標與計畫審批的全文 |
-| `last_event_at` 不跨重啟 | bridge 重啟後 cc2 列排到最底 |
+| ~~`last_event_at` 不跨重啟~~ ✅ 2026-12-21 修（工單 #12 P2） | 落 state 檔、load 回 digest，重啟後排序照常 |
 | 無 `failed`／`down` 狀態 | 主機沒登入的 session 顯示「待命」，送出才報錯 |
 | 戶政註冊 + 配額 precheck、delegation 不支援 cc2 | 委派派不給 cc2；**若機主會用委派／工人面板，這條要先補** |
 
@@ -349,9 +349,9 @@ CC_NEW_SESSIONS_BACKEND=cc2   # 階段 4:新開的 CC session 走 SDK
 
 | # | 缺口 | 影響 | 現在的解 |
 |---|---|---|---|
-| 1 | **cc2 回合不跨 bridge 重啟** | 長工作白跑 | **共存** —— 需要熬過重啟的工作就開在 tmux 那條（`CC_NEW_SESSIONS_BACKEND=tmux`，共存之下它是長期選項不是逃生口） |
+| 1 | **cc2 回合不跨 bridge 重啟** | 長工作白跑 | **共存** —— 需要熬過重啟的工作就開在 tmux 那條（`CC_NEW_SESSIONS_BACKEND=tmux`，共存之下它是長期選項不是逃生口）。<br>🔁 2026-12-21（工單 #12）機主拍板**接受**重啟斷 in-flight 回合，cc2 補齊自癒：in_flight／佇列在回合起點與排入當下即落 state 檔（優雅關機的取消路徑也不清掉），重啟後列表照常、說明卡明講被中斷＋會自動接回，第一則輸入以原 session id lazy resume 接回同一段對話 |
 | 2 | **龍蝦上 CX 沒有 managed daemon** | 同上，而且龍蝦正是最常重啟的環境 | ⬜ 未解。要在 `install-ubuntu.sh` 加一個 codex daemon 的 systemd unit —— 裝了執行檔不等於有持久化 |
-| 3 | `last_event_at` 不跨重啟 | 重啟後 cc2 列排到最底 | ⬜ 未解（§4.5 已記） |
+| 3 | `last_event_at` 不跨重啟 | 重啟後 cc2 列排到最底 | ✅ 2026-12-21 修（工單 #12 P2，隨 state 檔落地） |
 
 第 2 項是這次新發現的，之前沒有任何文件提過。
 

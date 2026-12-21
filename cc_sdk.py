@@ -1061,7 +1061,29 @@ class CCSdkSession:
             self.queue.append((text, attachments or [], client_id))
             self.digest.queue_depth = len(self.queue)
             self.digest._status()
+            # 排隊即落地(2026-12-21 P2):原本排隊項目只靠別的 save 順路帶走,
+            # bridge 在「排入 → 下一次 save」的窗口重啟,排隊的那幾則就無聲
+            # 蒸發 —— state 檔裡的 `queued` 是舊的。
+            self.registry.save()
             _log("cc2_input_queued", session=self.name, depth=len(self.queue))
+            return {"delivery": "queued", "queued": True,
+                    "queue_depth": len(self.queue)}
+        if self.queue:
+            # 只會在 bridge 重啟後發生:重啟前排隊中的輸入由 load() 原樣接回,
+            # 但沒有回合在跑、也就沒有 turn_end 去 drain 它們。原本新輸入會
+            # 直接開跑 = **插隊**(重啟前排的永遠輪不到,直到這則跑完)。
+            # 改成:新輸入照順序排到隊尾,先放行還原的隊頭 —— 順序不倒置。
+            self.queue.append((text, attachments or [], client_id))
+            nxt = self.queue.pop(0)
+            self.digest.queue_depth = len(self.queue)
+            self.registry.save()
+            _log("cc2_restart_queue_resumed", session=self.name,
+                 depth=len(self.queue))
+            if isinstance(nxt, tuple):
+                self._start_turn(nxt[0], attachments=nxt[1],
+                                 client_id=nxt[2] if len(nxt) > 2 else "")
+            else:
+                self._start_turn(str(nxt))
             return {"delivery": "queued", "queued": True,
                     "queue_depth": len(self.queue)}
         self._start_turn(text, attachments=attachments, client_id=client_id)
@@ -1077,9 +1099,18 @@ class CCSdkSession:
                              client_id: str = "") -> None:
         """turn 外殼:任何例外都收斂成錯誤卡 + idle,**絕不**讓 provider
         例外往上炸掉 dispatch/通知路徑(bridge 全域慣例)。"""
+        cancelled = False
         try:
             await self._run_turn(text, attachments or [], client_id)
         except asyncio.CancelledError:
+            # 沒有任何程式碼會 cancel 這顆 task(interrupt 走 client.interrupt(),
+            # 回合自己收尾)—— 走到這裡 = **事件圈正在收攤 = bridge 要重啟**。
+            # 這時**不准**清 in_flight_prompt、不准 save:回合起點已把
+            # in_flight 落進 state 檔(見 _run_turn),重啟後 load() 靠它出
+            # 「被中斷」說明卡。原本 finally 無條件清掉再 save → 優雅關機
+            # (SIGTERM)時 state 檔裡 in_flight 是空的,中斷**無聲吞掉**
+            # —— 只有 kill -9 那種死法才看得到說明卡(2026-12-21 P2)。
+            cancelled = True
             self.digest.turn_end()
             raise
         except Exception as e:  # noqa: BLE001
@@ -1108,31 +1139,44 @@ class CCSdkSession:
                 pass
             # 回合完成推播 —— tmux 有、cc2 原本完全沒有,背景跑完使用者不會知道。
             # 掛鉤由 bridge 注入(cc_sdk 不 import bridge);fail-safe:推播壞掉
-            # 絕不影響回合收尾。
-            if TURN_END_PUSH is not None and not self.archived:
+            # 絕不影響回合收尾。被取消(= 關機中)不推:回合沒有完成,
+            # 推「完成」是謊報,而且重啟後 load() 會出中斷說明卡。
+            if TURN_END_PUSH is not None and not self.archived and not cancelled:
                 try:
                     TURN_END_PUSH(self.name, self.digest.last_assistant_text())
                 except Exception as e:  # noqa: BLE001
                     _log("cc2_turn_end_push_failed", session=self.name,
                          error=str(e)[:160])
             self.busy = False
-            self.in_flight_prompt = ""
             self._task = None
-            self.registry.save()
-            if self.queue:                      # turn 結束 → 放行下一則
-                nxt = self.queue.pop(0)
-                self.digest.queue_depth = len(self.queue)
-                # 佇列元素是 (text, attachments, client_id);舊格式(純字串)
-                # 也吃得下 —— 升級當下若佇列裡還有舊項目不會炸。
-                if isinstance(nxt, tuple):
-                    self._start_turn(nxt[0], attachments=nxt[1],
-                                     client_id=nxt[2] if len(nxt) > 2 else "")
-                else:
-                    self._start_turn(nxt)
+            # 關機取消時:保留 in_flight_prompt、不 save、不 drain 佇列。
+            # state 檔維持回合起點那一份(in_flight + queued 都在),重啟後
+            # load() 據它誠實重建;此刻 save 反而會把 busy=False 的空
+            # in_flight 蓋上去。(**不可以用 return 跳出** —— finally 裡的
+            # return 會吞掉正在上拋的 CancelledError。)
+            if not cancelled:
+                self.in_flight_prompt = ""
+                self.registry.save()
+                if self.queue:                  # turn 結束 → 放行下一則
+                    nxt = self.queue.pop(0)
+                    self.digest.queue_depth = len(self.queue)
+                    # 佇列元素是 (text, attachments, client_id);舊格式
+                    # (純字串)也吃得下 —— 升級當下若佇列裡還有舊項目不會炸。
+                    if isinstance(nxt, tuple):
+                        self._start_turn(nxt[0], attachments=nxt[1],
+                                         client_id=nxt[2] if len(nxt) > 2 else "")
+                    else:
+                        self._start_turn(nxt)
 
     async def _run_turn(self, text: str, attachments: list | None = None,
                         client_id: str = "") -> None:
         self.in_flight_prompt = text
+        # 開跑即落地(2026-12-21 P2)。原本 in_flight 只有「順路」被別的 save
+        # 帶走(_note_sdk_session 在 resume session 上 id 沒變,不會 save),
+        # bridge 在回合中間死掉時 state 檔裡的 in_flight 多半是空的 → 重啟後
+        # load() 的「被中斷」說明卡**根本不會出現**,中斷無聲吞掉。
+        # 回合起點就是要記錄的時點;save 失敗自己留 log,不擋回合。
+        self.registry.save()
         turn_id = f"turn-cc2-{uuid.uuid4().hex[:10]}"
         self.digest.turn_begin(turn_id)
         self.digest.user_card(text, attachments=attachments, client_id=client_id)
@@ -1852,12 +1896,28 @@ class CCSdkRegistry:
                                        list(q.get("attachments") or []),
                                        str(q.get("client_id") or "")))
             sess.digest.queue_depth = len(sess.queue)
+            # 最後活動時間跨重啟(§4.5 缺口 c):load 回 digest,v2_rows 的
+            # last_event_at/排序立即可用,不必等下一次活動。
+            try:
+                sess.digest.last_event_at = float(row.get("last_event_at") or 0.0)
+            except (TypeError, ValueError):
+                pass
             unfinished = str(row.get("in_flight") or "").strip()
             if unfinished:
+                # 明確狀態,不無聲吞掉(2026-12-21 P2 拍板:接受重啟斷
+                # in-flight 回合,靠 resume 自癒)。有 sdk_session_id 就明說
+                # 「下一則輸入會自動接回原對話」—— 那是 _ensure_client 的
+                # lazy resume,使用者不必做任何事;被中斷那一輪的**工作**
+                # 不自動重送(工具副作用可能已執行一半,替使用者重跑是危險的)。
+                tail = ("對話歷史已保留,下一則輸入會自動接回原對話;"
+                        "被中斷那一輪需要的話請重送。"
+                        if sess.sdk_session_id else "需要的話請重送。")
                 sess.digest.error_card(
                     "上一則在 bridge 重啟時被中斷,沒有完成:「"
                     + unfinished[:80] + ("…」" if len(unfinished) > 80 else "」")
-                    + " 需要的話請重送。")
+                    + " " + tail)
+                _log("cc2_restart_interrupted", session=name,
+                     resumable=bool(sess.sdk_session_id))
 
     def save(self) -> None:
         """原子落地(tmp+rename);失敗只記 log —— resume id 掉了下次全新
@@ -1875,6 +1935,12 @@ class CCSdkRegistry:
                          # (不留的話那段對話重啟後就永久找不到了)。
                          "prior_session_ids": list(s.prior_session_ids or [])[-8:],
                          "archived": bool(s.archived),
+                         # 最後活動時間跨重啟(§4.5 缺口 c):不落地的話重啟後
+                         # 一律 0 → app 列表拿不到排序鍵,剛剛還在用的 session
+                         # 被排到最底。
+                         "last_event_at":
+                             float(getattr(s.digest, "last_event_at", 0.0)
+                                   or 0.0),
                          # bridge 重啟會殺掉進行中的回合(client 是 bridge 的
                          # 子行程)。把「當時正在跑什麼」與排隊中的留下來,
                          # 重啟後才能誠實告訴使用者,而不是安靜地什麼都沒發生。
