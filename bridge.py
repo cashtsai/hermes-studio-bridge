@@ -74,7 +74,6 @@ import gemini_provider
 import grok_sdk
 import muse_sdk
 import opencode_sdk
-import orchestrator
 import live_update_event
 import replay_fixture
 import t3code_runtime
@@ -29822,49 +29821,9 @@ async def usage_summary(request: Request, window: str = "7d"):
     return {"window": f"{days}d", "providers": providers, "total": total}
 
 
-# ─────────────── T3Code durable thread/control contract ────────────────
-# These endpoints are additive.  Existing `/app/v1` session wire shapes stay
-# unchanged while the new model can be exercised by replay tests and a future
-# client without pretending that provider-native ids are Pocket ids.
-
-
+# t3code_runtime 錯誤 → 400 的共用收斂(/app/v2 threads 與 live-activity 用)。
 def _t3_bad(exc: Exception):
     raise http_err(400, "T3CODE_BAD_REQUEST", str(exc))
-
-
-@app.post("/app/v3/threads")
-async def t3_thread_create(request: Request):
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        return {"ok": True, "thread": t3code_runtime.create_app_thread(
-            CANON_DB, str(body.get("owner") or "xcash"),
-            str(body.get("title") or "Pocket thread"),
-            str(body.get("id") or "").strip() or None)}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
-
-
-@app.get("/app/v3/threads/{thread_id}")
-async def t3_thread_get(thread_id: str, request: Request):
-    _check_auth(request)
-    thread = t3code_runtime.get_app_thread(CANON_DB, thread_id)
-    if thread is None:
-        raise http_err(404, "T3CODE_THREAD_NOT_FOUND", "unknown app thread")
-    return {"ok": True, "thread": thread}
-
-
-@app.post("/app/v3/threads/{thread_id}/providers")
-async def t3_provider_link(thread_id: str, request: Request):
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        item = t3code_runtime.link_provider_thread(
-            CANON_DB, thread_id, body.get("provider"), body.get("native_id"),
-            body.get("capabilities"), body.get("id"))
-        return {"ok": True, "provider_thread": item}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
 
 
 # ───────── AppThread ≠ ProviderThread 雙層 ID(/app/v2/threads,疊加層)─────────
@@ -30110,7 +30069,7 @@ async def v2_app_thread_transfer(thread_id: str, request: Request):
 #   3. **落地** —— 切換 = 新 session + 帶上下文交棒,直接復用 ContextTransfer
 #      v1(上面那支 v2_app_thread_transfer),不另寫一套搬家邏輯。
 #
-# 為什麼預設 suggest 不是 auto:house precedent 在 orchestrator.py ——
+# 為什麼預設 suggest 不是 auto:house precedent ——
 # 「failover requires explicit approval and checkpoint」。auto 模式照樣支援,
 # 但卡片一定明示已經換了誰、為什麼(自動切不得靜默)。
 
@@ -30316,136 +30275,6 @@ async def v2_thread_failover(thread_id: str, request: Request):
     }, "card": card}
 
 
-@app.post("/app/v3/threads/{thread_id}/context-transfers")
-async def t3_context_transfer(thread_id: str, request: Request):
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        item = t3code_runtime.create_context_transfer(
-            CANON_DB, thread_id,
-            str(body.get("source_provider_thread_id") or ""),
-            body.get("target_provider"), body.get("summary"),
-            body.get("decisions"), body.get("artifacts"), body.get("pending"),
-            body.get("transfer_id"), body.get("expires_at"))
-        return {"ok": True, "transfer": item}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
-
-
-@app.get("/app/v3/context-transfers/{transfer_id}")
-async def t3_context_transfer_get(transfer_id: str, request: Request):
-    _check_auth(request)
-    item = t3code_runtime.get_context_transfer(CANON_DB, transfer_id)
-    if item is None:
-        raise http_err(404, "T3CODE_TRANSFER_NOT_FOUND", "unknown context transfer")
-    return {"ok": True, "transfer": item}
-
-
-@app.post("/app/v3/context-transfers/{transfer_id}/transition")
-async def t3_context_transfer_transition(transfer_id: str, request: Request):
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        item = t3code_runtime.transition_context_transfer(
-            CANON_DB, transfer_id, body.get("status"), body.get("approval_id"),
-            body.get("target_provider_thread_id"), body.get("error"))
-        return {"ok": True, "transfer": item}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
-
-
-@app.post("/app/v3/credentials/handoffs")
-async def t3_credential_handoff_create(request: Request):
-    """Issue metadata-only handoff ticket; no credential value is accepted."""
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        clean = t3code_runtime.validate_credential_handoff_payload(body)
-        item = t3code_runtime.create_credential_handoff(
-            CANON_DB, clean.get("source_host_id"), clean.get("target_host_id"),
-            clean.get("provider"), clean.get("audience"),
-            clean.get("ttl_secs", 300), clean.get("handoff_id"))
-        return {"ok": True, "handoff": item}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
-
-
-@app.get("/app/v3/credentials/handoffs/{handoff_id}")
-async def t3_credential_handoff_get(handoff_id: str, request: Request):
-    _check_auth(request)
-    item = t3code_runtime.get_credential_handoff(CANON_DB, handoff_id)
-    if item is None:
-        raise http_err(404, "T3CODE_HANDOFF_NOT_FOUND", "unknown credential handoff")
-    return {"ok": True, "handoff": item}
-
-
-@app.post("/app/v3/credentials/handoffs/{handoff_id}/consume")
-async def t3_credential_handoff_consume(handoff_id: str, request: Request):
-    """Consume a one-time ticket; storing the provider secret is a later Keychain step."""
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        clean = t3code_runtime.validate_credential_handoff_payload(body)
-        item = t3code_runtime.consume_credential_handoff(
-            CANON_DB, handoff_id, clean.get("nonce"),
-            clean.get("target_host_id"), clean.get("provider"),
-            clean.get("audience"))
-        return {"ok": True, "handoff": item}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
-
-
-@app.post("/app/v3/threads/{thread_id}/checkpoints")
-async def t3_checkpoint(thread_id: str, request: Request):
-    _check_auth(request)
-    if t3code_runtime.get_app_thread(CANON_DB, thread_id) is None:
-        raise http_err(404, "T3CODE_THREAD_NOT_FOUND", "unknown app thread")
-    body = await _json_body(request)
-    try:
-        cwd = _normalise_workdir(body.get("cwd"), create=False)
-        manifest = t3code_runtime.build_checkpoint_manifest(
-            cwd, thread_id, body.get("provider_thread_id"),
-            body.get("artifact_paths") or [])
-        checkpoint = t3code_runtime.create_checkpoint(
-            CANON_DB, manifest, body.get("checkpoint_id"))
-        if body.get("write_ref"):
-            checkpoint = t3code_runtime.materialize_checkpoint_ref(
-                CANON_DB, checkpoint["id"], str(body.get("approval_id") or ""))
-        return {"ok": True, "checkpoint": checkpoint}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
-
-
-@app.post("/app/v3/checkpoints/{checkpoint_id}/restore")
-async def t3_checkpoint_restore(checkpoint_id: str, request: Request):
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        checkpoint = t3code_runtime.restore_checkpoint(
-            CANON_DB, checkpoint_id, str(body.get("approval_id") or ""),
-            bool(body.get("confirm")))
-        return {"ok": True, "checkpoint": checkpoint}
-    except t3code_runtime.T3CodeError as exc:
-        _t3_bad(exc)
-
-
-@app.get("/app/v3/sessions/{session_id}/snapshot")
-async def t3_session_snapshot(session_id: str, request: Request, limit: int = 100):
-    _check_auth(request)
-    return {"ok": True, "snapshot": t3code_runtime.event_snapshot(
-        CANON_DB, session_id, limit)}
-
-
-@app.get("/app/v3/sessions/{session_id}/events")
-async def t3_session_events(session_id: str, request: Request,
-                             after_seq: int = 0, limit: int = 500):
-    _check_auth(request)
-    events = t3code_runtime.events_after(CANON_DB, session_id, after_seq, limit)
-    return {"ok": True, "session": session_id, "after_seq": int(after_seq),
-            "events": events,
-            "latest_seq": events[-1]["seq"] if events else int(after_seq)}
-
-
 @app.post("/app/v2/sessions/{session_id}/live-activity")
 async def t3_live_activity_register(session_id: str, request: Request):
     _check_auth(request)
@@ -30514,75 +30343,9 @@ async def v2_provider_capabilities(request: Request):
     return {"providers": _provider_caps_payload()}
 
 
-@app.get("/app/v3/orchestrator/providers/capabilities")
-async def t3_orchestrator_capabilities(request: Request):
-    """Typed orchestrator capability view; no provider credentials are exposed."""
-    _check_auth(request)
-    return {"version": 1, "providers": _provider_caps_payload()}
-
-
-@app.post("/app/v3/orchestrator/placement/preview")
-async def t3_orchestrator_placement_preview(request: Request):
-    """Plan placement without moving a session or touching credentials."""
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        result = orchestrator.plan_placement(
-            body.get("hosts") or [],
-            required=body.get("required_capabilities") or [],
-            current_host_id=body.get("current_host_id"),
-            session_state=str(body.get("session_state") or "idle"),
-            checkpointed=bool(body.get("checkpointed")),
-            allow_failover=bool(body.get("allow_failover")),
-        )
-    except (TypeError, ValueError) as exc:
-        raise http_err(400, "T3CODE_BAD_REQUEST", str(exc))
-    return {"version": 1, "placement": result.as_dict(),
-            "applied": False}
-
-
-@app.post("/app/v3/orchestrator/delegations")
-async def t3_orchestrator_create(request: Request):
-    """MCP-facing create facade over the existing durable delegation registry."""
-    return await app_delegation_create(request)
-
-
-@app.get("/app/v3/orchestrator/delegations/{delegation_id}")
-async def t3_orchestrator_get(delegation_id: str, request: Request):
-    _check_auth(request)
-    row = await asyncio.to_thread(_delegation_get, delegation_id)
-    if not row:
-        raise http_err(404, "DELEGATION_NOT_FOUND", "unknown delegation")
-    return {"ok": True, "delegation": _delegation_public(
-        row, await _delegation_runtime_status(row))}
-
-
-@app.post("/app/v3/orchestrator/delegations/{delegation_id}/await")
-async def t3_orchestrator_await(delegation_id: str, request: Request):
-    """Bounded status wait; it never executes shell or transfers credentials."""
-    _check_auth(request)
-    body = await _json_body(request)
-    try:
-        timeout = min(30.0, max(0.0, float(body.get("timeout_seconds") or 0)))
-    except (TypeError, ValueError):
-        raise http_err(400, "T3CODE_BAD_REQUEST", "timeout_seconds must be numeric")
-    deadline = time.monotonic() + timeout
-    terminal = {"idle", "done", "failed", "archived", "cancelled", "denied", "expired"}
-    while True:
-        row = await asyncio.to_thread(_delegation_get, delegation_id)
-        if not row:
-            raise http_err(404, "DELEGATION_NOT_FOUND", "unknown delegation")
-        runtime = await _delegation_runtime_status(row)
-        public = _delegation_public(row, runtime)
-        if runtime in terminal or time.monotonic() >= deadline:
-            return {"ok": True, "timed_out": runtime not in terminal,
-                    "delegation": public}
-        await asyncio.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
-
-
 # ─────────── Orchestrator MCP 工具面 v1(JSON-RPC over HTTP,POST /mcp)────────
 # 把 bridge 的編排能力做成 agent 可呼叫的 MCP 工具(agent 編排 agent)。
-# 設計依據:Codex #106 的 MCP 契約(/app/v3/orchestrator facade)+ t3code
+# 設計依據:Codex #106 的 MCP 契約 + t3code
 # orchestration-v2/orchestrator-mcp-server.md 的 HTTP MCP 模式(server 只是
 # command ingress,所有權限/配額/audit 都在既有路徑上強制)。
 #
@@ -30602,7 +30365,7 @@ ORCH_MCP_PARENT = os.environ.get("ORCH_MCP_PARENT", "xcash")
 ORCH_MCP_CREATED_VIA = "orchestrator_mcp"
 _ORCH_MCP_PROTOCOL = "2025-06-18"
 _ORCH_MCP_PROTOCOLS = {"2024-11-05", "2025-03-26", "2025-06-18"}
-# 與 t3_orchestrator_await 同一組終態 —— 兩處判準必須一致,否則「await 說
+# delegation 的終態集合 —— await/配額兩處判準必須一致,否則「await 說
 # 收斂了、配額卻還把它當活的」。
 _ORCH_MCP_TERMINAL = {"idle", "done", "failed", "archived", "cancelled",
                       "denied", "expired"}

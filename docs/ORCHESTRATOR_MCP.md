@@ -9,8 +9,8 @@
 
 設計依據:
 
-- Codex #106(`681db30`)的 MCP 契約:`/app/v3/orchestrator/*` facade +
-  `scripts/agent-call-mcp.py` 的 typed T3Code tools(工具只轉送白名單欄位)。
+- Codex #106(`681db30`)的 MCP 契約(其 `/app/v3/orchestrator/*` HTTP facade
+  已於 2026-12-21 連同 T3Code 殭屍 API 一併移除,只留本 MCP 工具面)。
 - t3code `docs/orchestration-v2/orchestrator-mcp-server.md` 的 HTTP MCP 模式:
   MCP server 只是 **command ingress**,所有權限、配額、audit 都在既有
   編排路徑上強制;工具呼叫帶的 scope 不得超過呼叫者自己的(權限只縮不放)。
@@ -44,8 +44,8 @@
 | cwd | 沿用 `_normalise_workdir`:必須在 home 底下、不准用 home 本身 |
 | 深度/子額 | 沿用 `app_delegation_create` 既有護欄(chain depth ≤2、同父 running 子任務 ≤3、registry 配額) |
 
-記帳看 **runtime 狀態**(與 `/app/v3/orchestrator/delegations/{id}/await`
-同一組終態:`idle/done/failed/archived/cancelled/denied/expired`),不看
+記帳看 **runtime 狀態**(終態集合:
+`idle/done/failed/archived/cancelled/denied/expired`),不看
 registry 靜態 status 欄位 —— 靜態欄位不保證回寫,拿它記帳會把做完的舊單
 永久算成活的,配額就鎖死了。
 
