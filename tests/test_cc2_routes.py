@@ -47,6 +47,26 @@ class CC2RouteTest(unittest.TestCase):
         self.reg = cc_sdk.registry()
         self.sess = self.reg.ensure("r1", workdir="/tmp")
 
+    # ── ⓪ 停放的 tmux 名不得搶 cc2 路由(12-21 shan-ops 案)──
+
+    def test_parked_conf_row_does_not_shadow_cc2_route(self):
+        """conf 裡 enabled=0 的名字必須路由到 cc2,與列表去重規則一致。"""
+        from unittest.mock import patch
+        with (patch.object(bridge, "_cc_conf_rows",
+                           return_value=[("r1", "/tmp", "0")]),
+              patch.object(bridge, "CC_LIST_INCLUDES_CC2", True)):
+            src = bridge._v2_card_source("claude_code:r1")
+        self.assertEqual(src[0], "cc2")
+        self.assertEqual(src[1], "r1")
+
+    def test_enabled_conf_row_still_wins_collision(self):
+        """enabled=1 的 tmux 列仍然勝出(階段 2 保守規則不變)。"""
+        from unittest.mock import patch
+        with patch.object(bridge, "_cc_conf_rows",
+                          return_value=[("r1", "/tmp", "1")]):
+            src = bridge._v2_card_source("claude_code:r1")
+        self.assertEqual(src[0], "cc")
+
     # ── ① approve 不准掉進 Codex 分支 ──
 
     def test_legacy_approve_body_handled_by_cc2_not_codex(self):
