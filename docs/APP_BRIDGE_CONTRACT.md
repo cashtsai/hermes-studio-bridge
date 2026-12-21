@@ -757,6 +757,28 @@ Rules:
 overlay（`session` 欄 idempotent ALTER + 由 messages 表回填；tg id 由
 PUT pin 寫入時直接掛歸屬）。legacy `reactions` 單值表照舊鏡射，舊 app 不破。
 
+### Telegram owner binding
+
+Hosts sharing a persona's Telegram bot with other users must set
+`POCKET_TELEGRAM_OWNER_ID` in the bridge process environment to the Pocket
+owner's positive numeric Telegram user/private-chat ID. This is separate from
+the bot's chat allowlist: colleagues may use the bot without their messages
+being synchronized to the owner's Pocket.
+
+The binding applies to inbound mirror events (before media persistence),
+Telegram history, previews, Telegram tool-error reports, ACP session loading
+and its historical fallback, and Pocket-to-Telegram delivery. Only the owner's
+private chats qualify; group and unidentified chats are excluded. Older Hermes
+session schemas may identify the owner using `session_key`, or `user_id` when
+explicit chat identity is absent. Cron reports remain available.
+
+An explicitly empty or invalid value fails closed. An absent environment
+variable preserves legacy behavior for existing hosts. Changing a launchd
+environment variable requires re-registering the service; restarting its
+process alone does not reload the plist environment. Previously persisted
+copies require a separate, backed-up cleanup and empty `message.upsert`
+tombstones (`deleted: true`) for existing client replicas.
+
 ### `POST /app/v1/messages`
 
 Streams one persona turn as OpenAI-style SSE.
