@@ -36,7 +36,8 @@ class TelegramOwnerScopeTests(unittest.TestCase):
             con.executescript("""
                 CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, chat_id TEXT,
                     chat_type TEXT, user_id TEXT, session_key TEXT, started_at REAL,
-                    last_activity_at REAL, archived INT DEFAULT 0, model TEXT);
+                    last_activity_at REAL, archived INT DEFAULT 0, model TEXT,
+                    message_count INT DEFAULT 10, ended_at REAL);
                 CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT,
                     role TEXT, content TEXT, timestamp REAL, tool_name TEXT);
             """)
@@ -51,7 +52,7 @@ class TelegramOwnerScopeTests(unittest.TestCase):
             ]
             for sid, source, chat, kind, user, key, offset in fixtures:
                 ts = self.now + offset
-                con.execute("INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,0,'gpt-test')",
+                con.execute("INSERT INTO sessions(id,source,chat_id,chat_type,user_id,session_key,started_at,last_activity_at,archived,model) VALUES(?,?,?,?,?,?,?,?,0,'gpt-test')",
                             (sid, source, chat, kind, user, key, ts, ts))
                 con.execute("INSERT INTO messages(session_id,role,content,timestamp) VALUES(?,?,?,?)",
                             (sid, "user", sid + " message", ts))
@@ -94,6 +95,18 @@ class TelegramOwnerScopeTests(unittest.TestCase):
             con.execute("DELETE FROM sessions WHERE user_id='12345'")
         self.assertIsNone(acp_client.canonical_telegram_entry(str(self.home)))
         self.assertIsNone(tg_outbound.resolve_target(str(self.home)))
+        self.assertIsNone(acp_client.ACPSession(str(self.home))._latest_telegram_session())
+
+    def test_acp_historical_fallback_still_scopes_owner(self):
+        with patch.object(acp_client, "canonical_telegram_session", return_value=None):
+            self.assertEqual(acp_client.ACPSession(str(self.home))._latest_telegram_session(),
+                             "owner-current")
+
+    def test_mapping_cannot_load_another_users_session(self):
+        (self.home / "sessions/sessions.json").write_text(json.dumps({
+            "agent:main:telegram:dm:12345": {
+                "session_id": "other", "platform": "telegram", "updated_at": "2099-01-01"}}))
+        self.assertIsNone(acp_client.canonical_telegram_session(str(self.home)))
 
     def test_ingest_rejects_other_and_group_before_media_or_storage(self):
         client = TestClient(bridge.app)

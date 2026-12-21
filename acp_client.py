@@ -244,11 +244,15 @@ def canonical_telegram_session(home: str):
         return None
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
-        row = con.execute(
-            "SELECT source, archived, model FROM sessions WHERE id = ? LIMIT 1",
-            (sid,),
-        ).fetchone()
-        con.close()
+        try:
+            scope, params = telegram_scope.session_filter(con)
+            row = con.execute(
+                "SELECT s.source, s.archived, s.model FROM sessions s "
+                f"WHERE s.id = ? AND {scope} LIMIT 1",
+                (sid, *params),
+            ).fetchone()
+        finally:
+            con.close()
         if not row or row[0] != "telegram" or row[1]:
             return None
         model = (row[2] or "").lower()
@@ -369,7 +373,7 @@ class ACPSession:
 
     def _latest_telegram_session(self):
         # The gateway's own mapping is authoritative — the state.db heuristics
-        # below are reachable only when sessions.json is missing (fresh home).
+        # below are reachable when no usable mapped owner session exists.
         sid = canonical_telegram_session(self.home)
         if sid:
             return sid
@@ -384,14 +388,17 @@ class ACPSession:
             # can pin Pocket to an exhausted Claude credential. If no safe
             # session exists, the caller creates a fresh session using the
             # persona's current default model.
-            cur = con.execute(
-                "SELECT id FROM sessions "
-                "WHERE message_count > 5 AND source = 'telegram' "
-                "AND archived = 0 "
-                "AND (model IS NULL OR lower(model) NOT LIKE 'claude%') "
-                "ORDER BY COALESCE(ended_at, started_at) DESC LIMIT 1")
-            row = cur.fetchone()
-            con.close()
+            try:
+                scope, params = telegram_scope.session_filter(con)
+                row = con.execute(
+                    "SELECT s.id FROM sessions s "
+                    "WHERE s.message_count > 5 AND s.source = 'telegram' "
+                    f"AND {scope} AND s.archived = 0 "
+                    "AND (s.model IS NULL OR lower(s.model) NOT LIKE 'claude%') "
+                    "ORDER BY COALESCE(s.ended_at, s.started_at) DESC LIMIT 1",
+                    params).fetchone()
+            finally:
+                con.close()
             return row[0] if row else None
         except Exception:
             return None
