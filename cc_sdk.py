@@ -24,6 +24,9 @@ import asyncio
 import hashlib
 import json
 import os
+import shlex
+import signal
+import subprocess
 import time
 import uuid
 
@@ -235,6 +238,66 @@ def _live_session_ids() -> set:
     except Exception:  # noqa: BLE001
         return set()
     return out
+
+
+# ── Claude App remote control 自動交接(工單 #15,機主 2026-12-22 拍板)──
+#
+# remote control 只在互動模式(CLI + pty)生效,SDK 的 stream-json 非互動
+# 模式不吃 `--remote-control`(extra_args 送得進去但被忽略,已實測)。
+# 所以「官方 app 可操作」靠的是一個獨立的互動 claude 行程(RC 行程)resume
+# 同一條對話 —— 而 SDK/CLI 沒有檔案鎖,同一條對話同時只能被一邊持有。
+# 自動交接讓兩邊「感覺隨時可用」:
+#   Pocket 送訊息 → 持有者是自家 RC 且閒置 → 殺掉收回 → bridge 跑回合
+#   回合收完、佇列空、延遲 _RC_HANDBACK_DELAY_S 無新訊息 → 放開 client、
+#   重新拉起 RC 行程 → 官方 app 又能接管。
+_RC_AUTOSWAP = str(os.environ.get("POCKET_CC2_RC_AUTOSWAP", "1")).strip() != "0"
+_RC_HANDBACK_DELAY_S = float(os.environ.get("POCKET_CC2_RC_HANDBACK_DELAY", "") or 180)
+_RC_IDLE_GRACE_S = float(os.environ.get("POCKET_CC2_RC_IDLE_GRACE", "") or 10)
+_RC_CLI = os.path.expanduser(os.environ.get("POCKET_CC2_RC_CLI", "")
+                             or "~/.local/bin/claude")
+
+
+def _holder_cmdline(pid: int) -> str:
+    """讀某 pid 的完整命令列;讀不到回 ""(macOS 無 /proc,走 ps)。"""
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=5)
+        return (out.stdout or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _rc_holder(sid: str, name: str) -> int:
+    """若 sid 正被**自家 RC 行程**持有,回其 pid;否則 0。
+
+    自家 = cmdline 同時帶 `--resume <sid>` 與 `--remote-control <name>`
+    (_spawn_rc 與 handover 腳本都是這個形狀)。終端機手動開的裸
+    `claude --resume`(沒帶 remote-control,或名字不同)**不算** ——
+    那是使用者本人接走的,照舊報「被持有」,不去殺人家的終端機。
+    """
+    if not sid:
+        return 0
+    try:
+        import glob
+        for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+            try:
+                with open(f, "r", encoding="utf-8") as fh:
+                    row = json.load(fh)
+            except Exception:  # noqa: BLE001
+                continue
+            if str(row.get("sessionId") or "") != sid:
+                continue
+            try:
+                pid = int(row.get("pid"))
+                os.kill(pid, 0)   # 活著且是自己人(別人的行程會 PermissionError)
+            except Exception:  # noqa: BLE001
+                continue
+            cmd = _holder_cmdline(pid)
+            if f"--resume {sid}" in cmd and f"--remote-control {name}" in cmd:
+                return pid
+    except Exception as e:  # noqa: BLE001
+        _log("cc2_rc_holder_scan_failed", error=str(e)[:120])
+    return 0
 
 
 def newest_session_for(workdir: str) -> str:
@@ -866,6 +929,10 @@ class CCSdkSession:
         self.permission_mode = _clamp_mode(permission_mode or "acceptEdits")
         self.sdk_session_id = sdk_session_id or ""
         self.model: str = (model or "").strip()   # 空 = 跟隨 CLI 預設;傳給 ClaudeAgentOptions
+        # RC 自動交接的 runtime 狀態(不落 state 檔:bridge 重啟後 RC 行程
+        # 若還活著,下一則輸入的收回邏輯會重新偵測到它,不需要記憶)。
+        self._rc_reclaimed = False          # 這輪持有權是從 RC 手上收回的
+        self._rc_handback_task = None       # 延遲歸還的 asyncio task
         # 建立時可釘的其他 SDK 選項(tmux 那邊有一整個 pin 目錄,cc2 原本
         # 只有 workdir/permission_mode)。只收白名單內的鍵 —— 這份 dict 會
         # 落進 state 檔,不能讓任意鍵直通 ClaudeAgentOptions 建構子。
@@ -1091,6 +1158,7 @@ class CCSdkSession:
 
     def _start_turn(self, text: str, attachments: list | None = None,
                     client_id: str = "") -> None:
+        self._cancel_rc_handback()   # 新回合來了,先別把對話交還官方 app
         self.busy = True
         self._task = asyncio.get_event_loop().create_task(
             self._run_turn_safe(text, attachments or [], client_id))
@@ -1167,6 +1235,10 @@ class CCSdkSession:
                                          client_id=nxt[2] if len(nxt) > 2 else "")
                     else:
                         self._start_turn(nxt)
+                else:
+                    # 佇列空 = 真正 idle。這輪若是從 RC(官方 app)手上收回
+                    # 的,延遲無新訊息後自動交還(RC 自動交接,工單 #15)。
+                    self._schedule_rc_handback()
 
     async def _run_turn(self, text: str, attachments: list | None = None,
                         client_id: str = "") -> None:
@@ -1229,6 +1301,122 @@ class CCSdkSession:
             return "Claude 額度或速率上限擋住了這一輪。等一下再送,或換個模型。"
         return ""
 
+    # ── Claude App remote control 自動交接 ──
+
+    async def _try_reclaim_from_rc(self) -> bool:
+        """持有者是自家 RC 行程且閒置 → 殺掉收回,回 True(可以 connect)。
+
+        閒置 = transcript jsonl 最近 _RC_IDLE_GRACE_S 秒沒被寫:互動 CLI 只在
+        跑回合時寫 transcript,使用者在官方 app 打字不算。正在跑就不搶 ——
+        腰斬使用者在官方 app 的回合比 Pocket 多等一下嚴重得多。
+        """
+        if not _RC_AUTOSWAP:
+            return False
+        pid = _rc_holder(self.sdk_session_id, self.name)
+        if not pid:
+            return False
+        tp = transcript_path(self)
+        try:
+            if tp and (time.time() - os.path.getmtime(tp)) < _RC_IDLE_GRACE_S:
+                _log("cc2_rc_busy_not_reclaimed", session=self.name, pid=pid)
+                return False
+        except OSError:
+            pass
+        # 殺整個 process group:RC 是 start_new_session 拉起的
+        # (sh → stdin 哨兵 + script → claude 同一群),只殺 claude 會留殭屍。
+        try:
+            pgid = os.getpgid(pid)
+        except Exception:  # noqa: BLE001
+            pgid = 0
+        def _alive() -> bool:
+            try:
+                os.kill(pid, 0)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
+        try:
+            os.killpg(pgid, signal.SIGTERM) if pgid else os.kill(pid, signal.SIGTERM)
+        except Exception as e:  # noqa: BLE001
+            _log("cc2_rc_kill_failed", session=self.name, error=str(e)[:120])
+            return False
+        for _ in range(20):                 # 最多 6 秒等它優雅退出
+            await asyncio.sleep(0.3)
+            if not _alive():
+                break
+        else:
+            try:
+                os.killpg(pgid, signal.SIGKILL) if pgid else os.kill(pid, signal.SIGKILL)
+            except Exception:  # noqa: BLE001
+                pass
+            for _ in range(8):
+                await asyncio.sleep(0.25)
+                if not _alive():
+                    break
+            else:
+                _log("cc2_rc_unkillable", session=self.name, pid=pid)
+                return False
+        self._rc_reclaimed = True
+        _log("cc2_rc_reclaimed", session=self.name, pid=pid)
+        return True
+
+    def _spawn_rc(self) -> None:
+        """拉起 RC 行程把這條對話交給官方 Claude app。
+
+        stdin 哨兵用 `tail -f /dev/null`(**不過期**;handover 初版用
+        sleep 86400,24 小時到期 RC 無聲斷線 —— 那是定時炸彈)。
+        呼叫前 client 必須已 teardown,否則兩個寫入者。fire-and-forget:
+        spawn 失敗只留 log,下一則 Pocket 輸入照常 connect(無人持有)。
+        """
+        sid = self.sdk_session_id
+        if not sid:
+            return
+        cmd = (f"(tail -f /dev/null) | script -q /dev/null {shlex.quote(_RC_CLI)}"
+               f" --resume {shlex.quote(sid)} --remote-control {shlex.quote(self.name)}")
+        try:
+            subprocess.Popen(
+                ["nohup", "sh", "-c", cmd],
+                cwd=self.workdir or os.path.expanduser("~"),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            _log("cc2_rc_spawned", session=self.name)
+        except Exception as e:  # noqa: BLE001
+            _log("cc2_rc_spawn_failed", session=self.name, error=str(e)[:160])
+
+    def _cancel_rc_handback(self) -> None:
+        t = self._rc_handback_task
+        if t is not None and not t.done():
+            t.cancel()
+        self._rc_handback_task = None
+
+    def _schedule_rc_handback(self) -> None:
+        """turn 收完且佇列空時排程:延遲後把對話交還 RC(官方 app)。
+
+        只有「這次持有權是從 RC 手上收回的」才排 —— 使用者沒在用官方 app
+        時不憑空拉行程。延遲期間有新訊息就取消(連續對話不抖動)。
+        """
+        if not (_RC_AUTOSWAP and self._rc_reclaimed):
+            return
+        self._cancel_rc_handback()
+        self._rc_handback_task = asyncio.get_event_loop().create_task(
+            self._rc_handback_after_delay())
+
+    async def _rc_handback_after_delay(self) -> None:
+        try:
+            await asyncio.sleep(_RC_HANDBACK_DELAY_S)
+        except asyncio.CancelledError:
+            return
+        if self.busy or self.queue or self.archived or not self._rc_reclaimed:
+            return
+        # 延遲期間使用者可能手動 yield 給了終端機 —— 對話已有人持有就不再
+        # spawn(兩個寫入者 = transcript 分岔),flag 一併清掉。
+        if self.sdk_session_id and self.sdk_session_id in _live_session_ids():
+            self._rc_reclaimed = False
+            return
+        await self._teardown_client()
+        self._spawn_rc()
+        self._rc_reclaimed = False
+        _log("cc2_rc_handback", session=self.name)
+
     # ── client 生命週期 ──
 
     async def _ensure_client(self):
@@ -1239,12 +1427,17 @@ class CCSdkSession:
         # 使用者在終端機 `claude --resume` 接走時就是這個情況:寧可明說接不了,
         # 也不要安靜地把對話寫壞。
         if self.sdk_session_id and self.sdk_session_id in _live_session_ids():
-            msg = ("這條對話正被另一個 claude 行程持有(例如你在終端機接走了)。"
-                   "等它結束後再送,或改用新的 session。")
-            self.digest.error_card(msg)
-            _log("cc2_session_held_elsewhere", session=self.name,
-                 sdk_session_id=self.sdk_session_id[:18])
-            raise RuntimeError(msg)
+            # 例外:持有者是自家 RC 行程(官方 app 線)且閒置 → 自動收回。
+            if await self._try_reclaim_from_rc():
+                pass
+            else:
+                msg = ("這條對話正被另一個 claude 行程持有(例如官方 Claude app"
+                       " 的 remote control 線正在作業,或你在終端機接走了)。"
+                       "等它告一段落再送,或改用新的 session。")
+                self.digest.error_card(msg)
+                _log("cc2_session_held_elsewhere", session=self.name,
+                     sdk_session_id=self.sdk_session_id[:18])
+                raise RuntimeError(msg)
         sdk = _sdk()
         opts_kwargs = self._spawn_option_kwargs()
         if self.model:
