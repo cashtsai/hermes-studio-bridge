@@ -27004,7 +27004,11 @@ def _v2_card_source(session_id: str) -> tuple:
             raise http_err(400, "UNSUPPORTED_PROVIDER",
                            f"不支援的 provider: {prov}")
         session_id = rest
-    row = next((r for r in _cc_conf_rows() if r[0] == session_id), None)
+    # 只有 enabled=1 的 conf 列才算 tmux 後端 —— 必須與階段 1 列表去重的
+    # 規則(`taken = enabled=="1"`)完全一致,否則停放(park)過的名字會
+    # 「列表顯示 cc2、輸入卻路由到死 tmux → 409」(12-21 shan-ops 實案)。
+    row = next((r for r in _cc_conf_rows()
+                if r[0] == session_id and r[2] == "1"), None)
     if row:
         return ("cc", row[0], row[1])
     # ── 遷移階段 2:`claude_code:{name}` 的後端解析(2026-10-30)──────────
