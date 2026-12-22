@@ -181,6 +181,82 @@ v0.2)」:L1 品牌常數 → L2 語意別名(`--color-*`,對位 PocketThemeSpec 
 `tests/console_pack2.test.cjs`(15 條)+ `tests/test_console_pack2.py`。
 ratchet 零新違規(順手把三處 `.slice(0, n)` 換成新的 `clipText()`)。
 
+### 第三包(P3-1 ~ P3-3)—— 完成,2026-12-22
+
+四個 commit(後端先行,因為前端面板要靠它多出來的兩個欄位才做得出規則):
+
+| commit | 內容 |
+|---|---|
+| `51fea6d` | P3-1 後端:`/pair/devices` 多出 `user_agent` 與 `is_current`;`/pair/revoke` 撤到自己身上回 409 `REVOKE_SELF_NEEDS_CONFIRM` |
+| `3bd6811` | P3-1 前端:「已配對的裝置與憑證」面板 |
+| `3548d24` | P3-2 語音輸入 |
+| `f458ebe` | P3-3 Mermaid + KaTeX |
+
+**P3-1**:頂部多一顆 🔑。每列 = 名稱＋標籤(這台電腦／遠端控制台／綁定帳號)
+＋平台與瀏覽器(從 UA 猜的短標籤,原字串留在 title)＋配對時間＋最後使用
+＋憑證短 id。
+
+交辦單的紅線是「撤銷只能撤別人,撤自己要二次確認+明示會登出」。做法是
+**不用「確定嗎?」小框,改把後果整句攤開在那一列上**:會立刻登出／要重新掃
+配對 QR／不可復原 —— 三件事缺一不可。伺服器端的 409 也接得住(真收到就一樣
+攤開那一列,不是吐一句紅字)。
+
+兩個實作上的坑:
+- `last_seen` 原本只在記憶體刷新,從不落盤 → 清單上「最後使用」會是配對當天。
+  改成讀清單時順手落盤,但**每 300 秒才一次**(每個 request 寫一次檔會讓
+  `/health` 這種高頻端點一直寫 `~/.pocket/device-tokens.json`)。
+- 撤掉自己之後**不能走 `/console/logout`** —— 那顆 token 已經不在表裡,再拿去
+  認證只會吃 401,畫面會卡在「尚未確認登出」。改成直接清本地 + 回登入頁。
+
+**P3-2**:composer 多一顆 🎙,辨識中在輸入框上方常駐一條語音列
+(紅點＋「聆聽中…」＋暫定文字預覽＋語言切換＋停止)。zh-TW／en-US。
+
+四個刻意的設計:
+- **不支援就整顆藏起來**(Firefox 至今沒有 SpeechRecognition)。按了沒反應的鈕
+  比沒有這顆鈕更糟 —— 會讓人以為主機壞了。
+- **暫定(interim)文字不進輸入框**,只在語音列預覽。暫定結果會一直被改寫,
+  灌進 textarea 會把使用者自己打的草稿攪爛,而草稿會存回主機。
+- **接縫空白看字元不看語言**:中文接中文不插空白、英文接英文插 —— 中文句子裡
+  夾英文單字是常態,照「使用者選了哪個語言」判會兩邊都錯。
+- Chrome 的 `continuous` 常在幾秒靜音後自己 end → 有上限的自動接回(40 次)。
+  無上限會在權限被收回時變成無窮迴圈。
+
+寫測試時抓到一個自己寫的缺陷:`renderVoiceBar()` 每次都重設 title,會把
+「語音會送到 Google 伺服器」那句洗掉(它本來寫在 `wireVoice` 裡,只活到下一次
+render)。已把那句交給 `renderVoiceBar` 自己管。
+
+**P3-3**:```mermaid → SVG;`$…$`／`$$…$$`／`\(…\)`／`\[…\]` → KaTeX。
+兩支都收進 repo、惰性載入、失敗一律退回原樣純文字。
+
+踩過的兩個坑(已寫進授權檔給下一個人):
+1. **cdnjs 從 11.x 起只有 13.0.0 在根目錄放 `mermaid.min.js`。** 11.4.1 底下抓
+   `mermaid.min.js` 或 `mermaid.esm.min.mjs` 都會拿到 18 bytes 的
+   `resource not found` —— 而且回 **HTTP 200**,靜悄悄變成一個壞掉的 JS 檔。
+   改從 jsdelivr 的 npm `dist/` 取 11.4.1 的 UMD 版,並靜態驗過它是自足的
+   esbuild IIFE(沒有動態 `import()`、沒有 `./chunks/` 分片)。
+2. **KaTeX 的字型必須拍平。** `_console_remote_allowed` 的白名單是
+   `/console/static/[\w.-]+`(**不含斜線**)—— 字型留在 `fonts/` 子目錄的話
+   本機一切正常,一經 relay 就整頁數學式變方塊。`katex.min.css` 因此被改寫過
+   兩處(路徑拍平、砍掉 woff/ttf 退路),是這一包唯一一個被我們改動的上游檔。
+
+其他設計:mermaid 走 `securityLevel:"strict"`、KaTeX 走預設 `trust:false`
+(這兩段原始碼都是 agent 吐的文字);圖畫出來後原始碼**收起來但不丟掉**
+(右上角「原始碼」叫得回來);切主題會重畫已畫的圖;整段就是一條 `$$` 公式
+的情況要在**段落層級**處理(md.js 把換行渲染成 `<br>`,走文字節點接不回被切開
+的三段);**金額不是公式**(`$1,200`、`$5 and $10`、`$42$` 一律不算 ——
+誤判會把整句話吃掉變亂碼而且原文救不回來)。
+
+新增測試:`tests/test_pair_device_inventory.py`(14)、
+`tests/console_devices.test.cjs`(13)+ wrapper、
+`tests/console_voice.test.cjs`(13)+ wrapper、
+`tests/test_console_diagram.py`(12)、`tests/console_math.test.cjs`(13)。
+其中一條值得點名:**「每個 console 資產檔名都過得了遠端白名單 regex」**——
+它把第 2 個坑變成一條會紅的測試,而不是一句註解。
+
+順手補:`console_cards_window.test.cjs` 的 vm 替身加上
+`renderDiagrams`/`renderMath`(renderCards 的新協作者;同第一包 `highlightCode`
+那次回歸的形狀)。
+
 ### 待裁決
 
 1. **搜尋的涵蓋範圍**:目前非 cc2 的 provider 只搜「此刻常駐」的卡片庫。
@@ -196,6 +272,17 @@ ratchet 零新違規(順手把三處 `.slice(0, n)` 換成新的 `clipText()`)�
    API。要補就得 bridge 自己在 `_CX_BYOK_META` 之外再記一份封存索引,等於
    讓 bridge 變成 codex 封存狀態的第二個真相來源。暫不做,已在
    `_V2_ARCHIVED_GAPS` 具名。
+
+4. **mermaid 2.5 MB 進 repo 的體積代價,以及「不進 service worker precache」。**
+   precache 發生在 install,收進去等於每個人一開 console 就先付約 3 MB,而絕大
+   多數對話裡一張圖一條公式都沒有。目前的取捨是:**不 precache,代價是離線時
+   圖表與數學式退回純文字**(那本來就是設計好的退路)。若機主覺得離線可用性
+   比首次開頁成本重要,改一行就能收進名單。
+5. **語音輸入會把音訊送到瀏覽器廠商的伺服器。** Chrome 的
+   `webkitSpeechRecognition` 實作是把音訊上傳到 Google 辨識 —— 交辦單指定
+   「不自架 STT」,所以這是唯一可行的做法。目前的處理是**把這件事寫在麥克風鈕
+   閒置態的 title 上**(按下去之前就看得到)。Console 是一台機器的鑰匙,如果
+   機主認為這條路徑本身不該存在,整顆鈕可以直接拿掉(一個 flag 的事)。
 
 ### 🔁 自我更正:`test_console_relay_qr` **沒有**紅
 

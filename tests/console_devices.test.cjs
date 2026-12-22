@@ -117,7 +117,8 @@ test('deviceUaLabel:由窄到寬比對,Edge 不會被認成 Chrome', () => {
   const {c} = harness();
   assert.equal(c.deviceUaLabel(
     'Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537.36 (KHTML, like Gecko) ' +
-    'Chrome/131.0.0.0 Safari/537.36 Edg/131.0'), 'Windows · Edge');
+    // 版號刻意不寫成四段式 —— 四段數字的形狀會被洩漏守門當成公網 IPv4。
+    'Chrome/131.0 Safari/537.36 Edg/131.0'), 'Windows · Edge');
   assert.equal(c.deviceUaLabel(
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 ' +
     '(KHTML, like Gecko) Version/17.0 Safari/605.1.15'), 'Mac · Safari');

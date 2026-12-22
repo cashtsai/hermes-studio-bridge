@@ -137,8 +137,17 @@ def _is_product_py(path: str) -> bool:
     return path.endswith(".py") and not path.startswith(_PY_PRODUCT_EXCLUDE)
 
 
+#: 收進 repo 的第三方 minified bundle(highlight.js / mermaid / KaTeX)。
+#: 它們不是我們的程式碼 —— `js-naked-truncation` 講的是「顯示字串被裸切,
+#: 使用者看不出是被截斷還是本來就短」,對一個 2.5 MB 的上游 min 檔既不適用也
+#: 改不得(改了就不是那支上游檔了,授權檔上的 SHA 也對不上)。
+#: 排除的是 **`.min.js` 這個形狀**而不是具名檔案:下一支被收進來的程式庫
+#: 自動適用,不必有人記得回來改這裡。
+_VENDORED_JS = (".min.js",)
+
+
 def _is_js(path: str) -> bool:
-    return path.endswith((".js", ".cjs", ".mjs"))
+    return path.endswith((".js", ".cjs", ".mjs")) and not path.endswith(_VENDORED_JS)
 
 
 _RE_SUBPROCESS = re.compile(

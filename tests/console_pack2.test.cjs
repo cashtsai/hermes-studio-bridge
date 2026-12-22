@@ -27,8 +27,10 @@ function section(start, end) {
   vm.runInContext(section('function normDir(', 'function autoAssignFolders('), c);
 
   test('normDir:結尾斜線與大小寫都不影響對位', () => {
-    assert.equal(c.normDir('/Users/x/apps/Pocket/'), '/users/x/apps/pocket');
-    assert.equal(c.normDir('/Users/x/apps/Pocket'), '/users/x/apps/pocket');
+    // 路徑用 `/Users/you/…` 這個佔位寫法 —— tests/test_no_private_infra_leak.py
+    // 擋的是 `/Users/<任何人名>` 的形狀(連外部貢獻者貼自己的除錯輸出都擋)。
+    assert.equal(c.normDir('/Users/you/apps/Pocket/'), '/users/you/apps/pocket');
+    assert.equal(c.normDir('/Users/you/apps/Pocket'), '/users/you/apps/pocket');
     assert.equal(c.normDir('/a///'), '/a');
   });
 

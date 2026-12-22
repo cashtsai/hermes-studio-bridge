@@ -134,9 +134,9 @@ class TestPins(_Base):
 class TestFoldersAndAssignments(_Base):
     def test_round_trip(self):
         out = self.write({"folders": [{"id": "f1", "name": "Pocket",
-                                       "workdir": "/Users/x/apps/pocketagent"}]})
+                                       "workdir": "/Users/you/apps/pocketagent"}]})
         self.assertEqual(out["folders"][0]["name"], "Pocket")
-        self.assertEqual(out["folders"][0]["workdir"], "/Users/x/apps/pocketagent")
+        self.assertEqual(out["folders"][0]["workdir"], "/Users/you/apps/pocketagent")
 
     def test_dangling_assignment_dropped(self):
         out = self.write({"folders": [{"id": "f1", "name": "A"}],
