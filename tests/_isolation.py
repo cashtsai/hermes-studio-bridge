@@ -146,6 +146,30 @@ for _k, _v in _ENV_TMP_DEFAULTS.items():
 # `bridge._relay_enabled`,不要靠 env。
 os.environ["POCKET_RELAY_ENABLED"] = "0"
 
+# ⚠️ production LaunchAgent 的 env 區塊不准繼承進測試行程(2026-12-22 補)。
+# 這台開發機的常駐 shell 常常 export 著與 ai.studio.hermes-bridge plist 同一包
+# env(真 BRIDGE_TOKEN、CC_NEW_SESSIONS_BACKEND=cc2、POCKET_TG_MIRROR_OUTBOUND=on
+# …)。bridge 大多在 import 時就把這些讀成模組常數 —— 測試斷言的是「出廠
+# 預設」,繼承下來就整片假紅(12-21 盤點的 30+ 檔紅,主根之一);更糟的是
+# TELEGRAM_BOT_TOKEN 這類真密鑰會跟著進測試流量。名單照抄 plist 的
+# EnvironmentVariables(除 PATH):要測「旗標開著」的檔自己 patch env。
+for _k in (
+    "ACP_RESILIENCE", "AGENT_CALL", "AGENT_CONTEXT", "AGENT_TEAM",
+    "APPLE_ID_AUDIENCES", "APPLE_WEB_CLIENT_ID", "APPLE_WEB_KEY_ID",
+    "APPLE_WEB_PRIVATE_KEY_PATH", "APPLE_WEB_PUBLIC_AUDIENCE",
+    "APPLE_WEB_REDIRECT_URI", "APPLE_WEB_TEAM_ID",
+    "CALENDAR_PROPOSALS", "CC_LIST_INCLUDES_CC2", "CC_NEW_SESSIONS_BACKEND",
+    "CC_SDK_PROVIDER", "CC_TOKEN_STREAM", "HARNESS", "HARNESS_MODEL",
+    "MEMORYD_URL", "OPENCLAW_RESILIENCE",
+    "POCKET_AGENT_LOGIN_IN_APP", "POCKET_CC2_RC_HANDBACK_DELAY",
+    "POCKET_CONSOLE_ENABLED", "POCKET_ENABLE_TOOL_ERROR_REPORTS",
+    "POCKET_FILEBROWSER_ENABLED", "POCKET_GEMINI_BACKEND",
+    "POCKET_ID_ENROLL_TOKEN", "POCKET_ID_URL", "POCKET_MEMORY_ENABLED",
+    "POCKET_TELEGRAM_OWNER_ID", "POCKET_TG_MIRROR_OUTBOUND",
+    "POCKET_TUNNEL_URL", "TELEGRAM_BOT_TOKEN", "WORKERS",
+):
+    os.environ.pop(_k, None)
+
 # ⚠️ 這兩個也**硬蓋,不 setdefault**(2026-12-22 改):
 # BRIDGE_TOKEN(2026-11-29 補)原本放在上面的 setdefault 表 —— bridge import
 # 時綁死;沒設的話「誰先 import 誰拿到 CHANGE-ME」,後面測試檔的 setdefault
