@@ -31277,6 +31277,91 @@ def _search_scan_transcript(sid: str, path: str, terms: list) -> list:
     return hits
 
 
+# ═════════ 封存清單(工單 #30 P1-2,2026-12-22)═════════
+#
+# 封存原本是**單程票**:按下去那條會話就從清單消失,而「解除封存」雖然一直
+# 都在(`POST …/archive` 收 `{"archived": false}`),卻沒有任何地方列得出
+# 「我封存過哪些」—— 使用者只能靠自己記得 session 叫什麼名字。
+#
+# 為什麼不是 `GET /app/v2/sessions?archived=true`:那支的 `archived` 參數
+# 只被 cc2 那一段看,其餘 provider(delegation / hermes / codex / openclaw…)
+# 照樣無條件把**活著的**列塞進去 —— 拿它當封存清單會在「已封存」區畫出一堆
+# 根本沒封存的會話。這裡另開一支**只回封存列**的端點,語意乾淨,而且對 app
+# 零風險(完全是新增)。
+#
+# 照 `_V2_SESSION_OPS` 的紀律:列不出來的 provider 要**指名**,不准安靜地缺。
+_V2_ARCHIVED_SDK = (
+    ("gemini", "GEMINI", "gemini_provider"),
+    ("grok", "GROK", "grok_sdk"),
+    ("opencode", "OPENCODE", "opencode_sdk"),
+    ("muse", "MUSE", "muse_sdk"),
+)
+
+#: 列不出封存的家 + **理由**。空字典比「有缺格沒理由」安全:
+#: 沒理由的缺格是債,不是決定(同 tests 的 `_V2_OPS_KNOWN_GAPS`)。
+_V2_ARCHIVED_GAPS = {
+    "codex": "封存狀態住在 Codex app-server,它沒有「列出已封存 thread」的 API",
+    "claude_code": "P6 之後 CC 一律是 cc2,封存列由 cc2 那格出(同一批 session)",
+    "hermes": "persona 對話無封存概念(TG 式常駐)",
+    "openclaw": "OpenClaw 端自己管生命週期,bridge 只讀",
+}
+
+
+async def _v2_archived_sdk_rows(provider: str, gate_name: str,
+                                module_name: str, cap: int) -> list:
+    """四家 ACP/SDK provider 的封存列。它們的名錄形狀完全一致
+    (`list_sessions(archived_only)` + `session_v2_row`),所以共用這一條 ——
+    各寫一份的下場就是下一次加欄位時有三家跟上、一家忘記。"""
+    gate = globals().get(gate_name)
+    module = globals().get(module_name)
+    if gate is None or module is None or not gate.configured():
+        return []
+    rows = await asyncio.to_thread(module.list_sessions, True)
+    out = []
+    for r in rows[:cap]:
+        row = module.session_v2_row(r)
+        # 封存 = 不在跑。busy 旗標刻意不查(查了也只會是 False,而且那是對
+        # **活著的** session 才有意義的問題),狀態一律用與 cc2 同一個字彙。
+        row["status"] = "archived"
+        row["meta"] = {**(row.get("meta") or {}), "archived": True}
+        out.append(row)
+    return out
+
+
+@app.get("/app/v2/archived")
+async def v2_archived(request: Request, limit: int = 50):
+    """只回**已封存**的會話。復原走既有的
+    `POST /app/v2/sessions/{id}/archive` 帶 `{"archived": false}` ——
+    封存與復原是同一個 op 的兩個方向,不另開端點(多一支就多一處會忘記
+    一起改的守門)。
+
+    回應帶 `gaps`:哪些 provider 的封存列不出來、為什麼。清單是空的
+    **不等於**沒有封存過東西。
+    """
+    _check_auth(request)
+    cap = max(1, min(int(limit or 50), 200))
+    out: list = []
+    degraded: list = []
+    if cc_sdk.enabled():
+        try:
+            out.extend(cc_sdk.registry().v2_rows(include_archived=True)[:cap])
+        except Exception as e:  # noqa: BLE001
+            _log_exc("v2_archived.cc2", e, expected=True)
+            degraded.append("cc2")
+    for provider, gate_name, module_name in _V2_ARCHIVED_SDK:
+        try:
+            out.extend(await _v2_archived_sdk_rows(
+                provider, gate_name, module_name, cap))
+        except Exception as e:  # noqa: BLE001
+            _log_exc("v2_archived." + provider, e, expected=True)
+            degraded.append(provider)
+    out.sort(key=lambda r: _roster_ts_epoch(r.get("last_event_at")), reverse=True)
+    return {"sessions": out[:cap],
+            "gaps": [{"provider": p, "reason": why}
+                     for p, why in sorted(_V2_ARCHIVED_GAPS.items())],
+            "degraded_providers": degraded}
+
+
 @app.get("/app/v2/search")
 async def v2_search(request: Request, q: str = "", limit: int = 30,
                     scope: str = "all"):

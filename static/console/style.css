@@ -910,3 +910,26 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 @media (prefers-reduced-motion:reduce){
   .turn.card-hit{transition:none;}
 }
+
+/* ── P1-2 已封存清單(工單 #30)────────────────────────────────────
+   側欄底部,預設收合。用原生 <details> 而不是自刻開合:鍵盤操作、螢幕閱讀器
+   的展開狀態、prefers-reduced-motion 都由瀏覽器處理好了,自刻只會少做。 */
+.archived-box{flex:none;border-top:1px solid var(--line);background:var(--panel);}
+.archived-summary{display:flex;align-items:center;gap:6px;padding:10px 16px;
+  font-size:13px;line-height:1.6;color:var(--dim);cursor:pointer;user-select:none;}
+.archived-summary:hover{background:var(--surface-hover);}
+.archived-summary:focus-visible{background:var(--surface-hover);}
+.archived-count{color:var(--faint);font-variant-numeric:tabular-nums;}
+.archived-tools{display:flex;justify-content:flex-end;padding:0 10px;}
+.archived-list{max-height:30vh;overflow:auto;padding:0 8px 8px;}
+.archived-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;
+  align-items:center;padding:7px 8px;border-radius:var(--field-radius);}
+.archived-row:hover{background:var(--surface-hover);}
+.archived-text{display:flex;flex-direction:column;min-width:0;}
+.archived-text strong{font-size:13px;line-height:1.5;color:var(--text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.archived-text small{font-size:12px;line-height:1.5;color:var(--faint);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.archived-note{margin:6px 8px;font-size:12px;line-height:1.6;color:var(--dim);}
+.archived-bad{color:var(--danger);}
+.archived-gaps{color:var(--faint);}

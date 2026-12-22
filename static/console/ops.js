@@ -131,6 +131,101 @@ window.PocketSessionOps = (() => {
     });
     el("op-content").append(form); input.focus(); input.select();
   }
+
+  // ── P1-2 已封存清單與復原(工單 #30,2026-12-22)────────────────────
+  //
+  // 封存原本是單程票:按下去就從清單消失,而「取消封存」只在剛封存完的那張
+  // 通知卡上活 10 秒 —— 錯過它就只能自己記得 session 叫什麼。
+  //
+  // 讀的是 `GET /app/v2/archived`(**不是** `/app/v2/sessions?archived=true`
+  // ——後者的 archived 參數只有 cc2 那段在看,其餘 provider 照樣塞活著的列
+  // 進去)。復原走既有的 archive op 帶 `{archived:false}`,封存與復原是同一
+  // 個 op 的兩個方向。
+  const archived = {status:"idle", rows:[], gaps:[], degraded:[], seq:0};
+  async function loadArchived() {
+    const seq = ++archived.seq;
+    archived.status = "loading"; renderArchived();
+    try {
+      const data = await request("/app/v2/archived?limit=100");
+      if (seq !== archived.seq) return;
+      archived.rows = Array.isArray(data.sessions) ? data.sessions : [];
+      archived.gaps = Array.isArray(data.gaps) ? data.gaps : [];
+      archived.degraded = Array.isArray(data.degraded_providers) ? data.degraded_providers : [];
+      archived.status = "ready";
+    } catch (err) {
+      if (seq !== archived.seq) return;
+      archived.status = "error"; archived.rows = []; archived.error = err.message;
+    }
+    renderArchived();
+  }
+  function renderArchived() {
+    const list = el("archived-list"), count = el("archived-count");
+    if (!list) return;
+    count.textContent = archived.status === "ready" ? " (" + archived.rows.length + ")" : "";
+    list.replaceChildren();
+    if (archived.status === "loading") {
+      const p = document.createElement("p");
+      p.className = "archived-note working"; p.setAttribute("role", "status");
+      p.textContent = "讀取封存清單…"; list.append(p); return;
+    }
+    if (archived.status === "error") {
+      const p = document.createElement("p");
+      p.className = "archived-note archived-bad";
+      p.textContent = "封存清單讀取失敗：" + (archived.error || "");
+      list.append(p, button("重試", () => loadArchived()));
+      return;
+    }
+    if (archived.status !== "ready") return;
+    if (!archived.rows.length) {
+      const p = document.createElement("p");
+      p.className = "archived-note"; p.textContent = "沒有已封存的對話。";
+      list.append(p);
+    }
+    for (const row of archived.rows) list.append(archivedRow(row));
+    // 誠實面:哪些 provider 的封存**列不出來**。清單是空的不等於沒封存過東西
+    // —— 不講的話使用者會以為「我封存的那條不見了」。
+    const notes = [];
+    if (archived.degraded.length) notes.push("暫時讀不到：" + archived.degraded.join("、"));
+    if (archived.gaps.length) notes.push("不支援封存清單：" +
+      archived.gaps.map(g => g.provider).join("、"));
+    if (notes.length) {
+      const p = document.createElement("p");
+      p.className = "archived-note archived-gaps";
+      p.textContent = "ⓘ " + notes.join("；");
+      p.title = archived.gaps.map(g => g.provider + "：" + g.reason).join("\n");
+      list.append(p);
+    }
+  }
+  function archivedRow(row) {
+    const wrap = document.createElement("div");
+    wrap.className = "archived-row";
+    const text = document.createElement("span");
+    text.className = "archived-text";
+    const name = document.createElement("strong");
+    name.textContent = row.title || row.id;
+    const sub = document.createElement("small");
+    sub.textContent = [row.meta?.workdir, row.id].filter(Boolean).join(" · ");
+    text.append(name, sub);
+    const restore = button("復原", async () => {
+      if (pendingOps.has(row.id)) return;
+      pendingOps.add(row.id);
+      restore.disabled = true; restore.textContent = "復原中…";
+      try {
+        await request("/app/v2/sessions/" + encodeURIComponent(row.id) + "/archive",
+                      {archived:false});
+        await loadSessions();
+        await loadArchived();
+        notice("已復原「" + (row.title || row.id) + "」");
+      } catch (err) {
+        restore.disabled = false; restore.textContent = "復原";
+        notice("復原失敗：" + err.message, null, "", true);
+      } finally { pendingOps.delete(row.id); }
+    });
+    restore.title = "放回工作清單（對話紀錄本來就沒刪）";
+    wrap.append(text, restore);
+    return wrap;
+  }
+
   function archive(s) {
     if (!canAct("archive",s)) return;
     const version=show(s,"封存對話"), msg=document.createElement("p");
@@ -143,9 +238,11 @@ window.PocketSessionOps = (() => {
         if (current(version)) close();
         if (state.current===s.id) showHome();
         await loadSessions();
+        if (el("archived-box")?.open) void loadArchived();
         notice("已封存「"+(s.title||s.id)+"」",async()=>{
           if (!canAct("archive",s)) throw Error("目前無權取消封存");
           await request(endpoint(s,"archive"),{archived:false}); await loadSessions();
+          if (el("archived-box")?.open) void loadArchived();
           notice("已取消封存「"+(s.title||s.id)+"」");
         },"取消封存");
       } catch(err) {
@@ -420,6 +517,11 @@ window.PocketSessionOps = (() => {
     el("session-more").addEventListener("click",()=>menu(currentSession()));
     el("session-settings").addEventListener("click",()=>config(currentSession()));
     el("session-compact").addEventListener("click",()=>compact(currentSession()));
+    // 展開才拉一次(收合狀態不付網路);之後按 ↻ 才重讀。
+    el("archived-box")?.addEventListener("toggle",()=>{
+      if (el("archived-box").open && archived.status==="idle") void loadArchived();
+    });
+    el("archived-refresh")?.addEventListener("click",(e)=>{e.preventDefault();void loadArchived();});
     el("hub-refresh").addEventListener("click",()=>loadHub());
     el("hub-more").addEventListener("click",()=>loadHub(true));
     el("hub-approve-all").addEventListener("click",()=>batchDecide(true));
@@ -433,9 +535,11 @@ window.PocketSessionOps = (() => {
   function leave() {
     close(); clearTimeout(readTimer); readTimer=null; clearTimeout(hubTimer); hubRequest++;
     hubRows=[]; reads.clear(); selectedApproval=null;
+    archived.seq++; archived.status="idle"; archived.rows=[]; archived.gaps=[]; archived.degraded=[];
+    el("archived-list")?.replaceChildren(); if (el("archived-count")) el("archived-count").textContent="";
     el("ops-notices").replaceChildren(); el("hub-list").replaceChildren(); el("approval-hub").hidden=true;
     el("op-content").replaceChildren(); el("op-status").textContent="";
   }
   return {init,capability,loadCapabilities,menuButton,syncControls,history,scheduleRead,
-    approvalSession,renderAwaiting,toggleHub,loadHub,resolved,onEvent,leave};
+    approvalSession,renderAwaiting,toggleHub,loadHub,resolved,onEvent,leave,loadArchived};
 })();

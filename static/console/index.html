@@ -71,6 +71,14 @@
         </div>
       </div>
       <div id="session-list"><div class="empty">載入中…</div></div>
+      <!-- 已封存:預設收合、展開才去拉(封存清單不該在每次開頁時付一次網路) -->
+      <details id="archived-box" class="archived-box">
+        <summary class="archived-summary">已封存<span id="archived-count" class="archived-count"></span></summary>
+        <div class="archived-tools">
+          <button id="archived-refresh" class="icon-btn" type="button" title="重新整理封存清單" aria-label="重新整理封存清單">↻</button>
+        </div>
+        <div id="archived-list" class="archived-list"></div>
+      </details>
     </aside>
 
     <!-- 右:卡片流 -->
