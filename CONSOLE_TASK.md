@@ -105,4 +105,70 @@ curl -s -X POST http://127.0.0.1:8081/app/v2/sessions/claude_code:Pocket-Main/in
 
 ## 附錄:施工紀錄(執刀者逐包更新)
 
-(尚未開工)
+### 第一包(P1-1 ~ P1-4)—— 完成,2026-12-22
+
+| 項目 | commit | 狀態 |
+|---|---|---|
+| P1-1 對話內容全文搜尋 | `0557551` | ✅ |
+| P1-2 封存清單與復原 | `1395cbc` | ✅ |
+| P1-3 用量儀表拆分 | `3a63ee5` | ✅ |
+| P1-4 程式碼語法上色 | `80def00` | ✅ |
+
+**新增端點**(三支,全部 v2 風格 + `_check_auth` 守門):
+
+- `GET /app/v2/search?q=&limit=&scope=` —— 跨會話的對話內容搜尋。
+  兩個來源:常駐卡片庫(有 `card_id`,可跳轉)+ cc2 的 transcript 尾端掃描
+  (有界、跑在 `asyncio.to_thread`)。**絕不**走 `_v2_card_store`(它會冷載,
+  而且兼著訪客輪詢的存在性判斷)。回應一定帶 `truncated` / `gaps`。
+- `GET /app/v2/archived?limit=` —— 只回封存列。復原沿用既有的
+  `POST /app/v2/sessions/{id}/archive` + `{"archived": false}`。
+- `GET /app/v2/usage/breakdown?days=` —— 依 session / 依模型 / 近 N 日趨勢
+  (`days` 夾 1–30)。資料來自既有增量讀取器新增的 `by_model` / `by_day` 桶。
+
+**新增/修改測試**:`tests/test_v2_search.py`(22)、`tests/test_v2_archived.py`
+(13+19 subtests)、`tests/test_v2_usage_breakdown.py`(18)、
+`tests/test_console_highlight.py`(9+33 subtests)、
+`tests/console_content_search.test.cjs`(8)、`tests/console_code_lang.test.cjs`(8)。
+ratchet baseline **109 → 108**(少一筆舊債,零新違規)。
+
+**查證出來、順手修掉的既有缺陷**:Console 頂部那行「今日用量」
+**以前永遠不顯示** —— 前端讀 `d.cost_usd`/`d.tokens`/`d.today.*`,
+`/app/v1/usage` 回的卻是 `{codex:{…}, claude:{…}}`,沒有一個欄位對得上。
+「看起來只是沒資料」與「接錯欄位」在畫面上長得一模一樣,所以這條查證也寫進
+了 `app.js` 的註解。
+
+### 底盤整理(CIS token)—— 查證結果:**大致已完成,不重做**
+
+`static/console/style.css` 檔頭已經是「Token 三層制(Studio Design System
+v0.2)」:L1 品牌常數 → L2 語意別名(`--color-*`,對位 PocketThemeSpec 的
+53 role)→ L3 元件只引語意名。而且已經有 `tests/test_console_theme_tokens.py`
+把三個主題的每個共享 role 與 pocket-cis `tokens/themes/*.json` 逐一比對,
+飄移即紅(2 條 + 33 subtests,現為綠)。
+
+交辦單寫的「把 pocket-cis / design.pocketone.app 的 token 套進 console CSS
+(顏色/圓角/間距/字階 → token 變數,去掉硬寫值)」這件事,**前一輪已經做完
+而且有守門**。本輪新增的樣式(搜尋高亮、封存區、用量面板、語法上色)一律
+只引 token,沒有新增硬寫色值;語法上色另外在三個主題各補一組 `--code-*`
+(七個角色),所以切主題時程式碼框整塊跟著走。
+
+⚠️ 沒有重跑一次「全檔掃硬寫值」的稽核 —— 若機主要的是那個,請明講,那是
+獨立的一輪工。
+
+### 待裁決
+
+1. **搜尋的涵蓋範圍**:目前非 cc2 的 provider 只搜「此刻常駐」的卡片庫。
+   它們更早的歷史住在各自的 app-server/daemon 裡(codex 的 thread、gemini
+   的 ACP session…),bridge 沒有可直接掃的本機檔案。要全涵蓋就得逐家接
+   history API 並在 bridge 側建索引 —— 那是另一包的量級。**目前照實回報在
+   `gaps` 裡,不假裝搜全了。**
+2. **封存清單的 codex 缺格**:Codex app-server 沒有「列出已封存 thread」的
+   API。要補就得 bridge 自己在 `_CX_BYOK_META` 之外再記一份封存索引,等於
+   讓 bridge 變成 codex 封存狀態的第二個真相來源。暫不做,已在
+   `_V2_ARCHIVED_GAPS` 具名。
+
+### ⚠️ 既有紅燈(不是本分支造成)
+
+`tests/test_console_relay_qr.py::test_approval_claim_scoped_host_and_logout`
+在 `f67a884`(= main + 交辦單,**開工前**)上就是紅的 —— 已用 `git stash`
+對照確認。症狀:token 過期情境跑完之後,`GET /console` 回的是登入頁而不是
+帶 `data-console-access="remote"` 的工作台。另案追蹤,未在本輪處理。
