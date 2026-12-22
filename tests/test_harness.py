@@ -38,6 +38,7 @@ from harness import trajectory as T  # noqa: E402
 
 
 class FakeRequest:
+    url = type("_U", (), {"path": "/test"})()
     headers = {"authorization": "Bearer test-unit-token"}
     client = None
 

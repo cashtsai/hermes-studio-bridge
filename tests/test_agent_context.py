@@ -73,6 +73,7 @@ def _fresh_registry() -> agent_registry.AgentRegistry:
 
 
 class FakeRequest:
+    url = type("_U", (), {"path": "/test"})()
     headers = {"authorization": "Bearer test-unit-token"}
     client = None
 

@@ -135,6 +135,11 @@ class FakeClient:
     async def interrupt(self):
         self.interrupted = True
 
+    async def get_context_usage(self):
+        # 產品碼在回合收尾會問上下文佔用(refresh_context_usage);
+        # 回固定假數字,形狀同真 SDK(totalTokens/maxTokens/percentage)。
+        return {"totalTokens": 1000, "maxTokens": 200000, "percentage": 0.5}
+
     async def disconnect(self):
         self.disconnected = True
 
@@ -153,6 +158,7 @@ class FakeSDK:
 
 
 class FakeRequest:
+    url = type("_U", (), {"path": "/test"})()
     headers = {"authorization": "Bearer test-unit-token"}
     client = None
 

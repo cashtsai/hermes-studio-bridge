@@ -21,6 +21,7 @@ import bridge  # noqa: E402
 
 class _Req:
     """極簡 request 替身(guest 端點只碰 json body)。"""
+    url = type("_U", (), {"path": "/test"})()
     client = None
     query_params: dict = {}
 

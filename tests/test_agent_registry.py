@@ -32,6 +32,8 @@ def _fresh_registry(**kw) -> agent_registry.AgentRegistry:
 
 
 class FakeRequest:
+    client = None
+    url = type("_U", (), {"path": "/test"})()
     def __init__(self, body=None):
         self._body = body or {}
 

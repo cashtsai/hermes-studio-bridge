@@ -190,6 +190,8 @@ def _pid_alive(pid: int) -> bool:
 # ─────────────────── 項目 4:idle stream 會斷 + 零漏事件 ───────────────────
 class FakeRequest:
     """v2 events 只用到 request.is_disconnected()。"""
+    client = None
+    url = type("_U", (), {"path": "/test"})()
     def __init__(self):
         self.disconnected = False
 

@@ -86,6 +86,8 @@ def _fresh_registry(**kw):
 
 
 class FakeRequest:
+    client = None
+    url = type("_U", (), {"path": "/test"})()
     def __init__(self, body=None):
         self._body = body or {}
         self.headers = {"authorization": "Bearer test-unit-token"}

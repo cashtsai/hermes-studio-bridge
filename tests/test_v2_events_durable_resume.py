@@ -45,6 +45,8 @@ def _final_card(cid: str, text: str) -> dict:
 
 class _Req:
     """最小 Request 替身:v2 cards/events 只用 headers + is_disconnected。"""
+    client = None
+    url = type("_U", (), {"path": "/test"})()
 
     def __init__(self):
         self.headers = {"authorization": "Bearer " + bridge.BRIDGE_TOKEN}

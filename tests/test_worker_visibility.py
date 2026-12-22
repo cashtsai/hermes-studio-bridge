@@ -18,10 +18,12 @@ from unittest.mock import patch
 _TMP = tempfile.mkdtemp(prefix="worker-visibility-test-")
 os.environ.setdefault("POCKET_CANON_DB", os.path.join(_TMP, "canonical.db"))
 os.environ.setdefault("POCKET_REGISTRY_DB", os.path.join(_TMP, "bridge-registry.db"))
-os.environ.setdefault("BRIDGE_TOKEN", "test-unit-token")
+# 硬蓋不 setdefault:開發機 shell 可能 export 著真 BRIDGE_TOKEN,setdefault
+# 擋不住繼承,整檔的 test-unit-token 請求會全 401(同 tests/_isolation.py)。
+os.environ["BRIDGE_TOKEN"] = "test-unit-token"
 # 技術債 1-2 啟動守門:test-unit-token 短於 16 字是刻意的假 token,走明示
 # 逃生口(本檔沒 import tests/_isolation,得自己設)。
-os.environ.setdefault("BRIDGE_ALLOW_INSECURE_TOKEN", "1")
+os.environ["BRIDGE_ALLOW_INSECURE_TOKEN"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bridge  # noqa: E402

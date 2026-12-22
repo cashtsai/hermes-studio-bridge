@@ -128,17 +128,6 @@ _ENV_TMP_DEFAULTS = {
     # 兩支都是 import 時綁死的 ~/.pocket 檔,各自的測試檔原本靠「自己先設 env
     # + 模組層 assert」當安全閂 —— 全套裡 bridge/tg_outbound 幾乎一定被別檔
     # 先 import,閂就炸成 collection error。導進表裡,閂留著但不再誤炸。
-    # BRIDGE_TOKEN(2026-11-29 補):bridge import 時綁死;沒設的話「誰先
-    # import 誰拿到 CHANGE-ME」,後面測試檔的 setdefault 全部太晚,帶
-    # test-unit-token 的請求一律 401(cx_send_queue 先跑時 guest_links 就是
-    # 這樣紅的)。統一給測試行程一把已知的 token;要測「沒配 token」情境的
-    # 檔自己 patch bridge.BRIDGE_TOKEN。
-    "BRIDGE_TOKEN":                "test-unit-token",
-    # BRIDGE_TOKEN 啟動守門(技術債 1-2):production 啟動時 token 缺失/
-    # CHANGE-ME/太短會直接拒啟(sys.exit)。測試行程用的 test-unit-token
-    # 是刻意的假 token,走明示逃生口;要測守門本身的檔呼叫純函式
-    # `bridge._bridge_token_problem` / `_enforce_bridge_token`,不靠 env。
-    "BRIDGE_ALLOW_INSECURE_TOKEN": "1",
     "POCKET_HOSTS_PUSH_STATE":     os.path.join(_TMP, "last-pushed-hosts.json"),
     "POCKET_TG_SYNC_FILE":         os.path.join(_TMP, "telegram-sync.json"),
     # 本機 Ollama lane:測試一律**關掉**。不關的話每個走到 text_gen 的測試
@@ -156,6 +145,23 @@ for _k, _v in _ENV_TMP_DEFAULTS.items():
 # 拉起隧道。安全開關不接受「繼承環境」這種語意。想測開著的路徑請 monkeypatch
 # `bridge._relay_enabled`,不要靠 env。
 os.environ["POCKET_RELAY_ENABLED"] = "0"
+
+# ⚠️ 這兩個也**硬蓋,不 setdefault**(2026-12-22 改):
+# BRIDGE_TOKEN(2026-11-29 補)原本放在上面的 setdefault 表 —— bridge import
+# 時綁死;沒設的話「誰先 import 誰拿到 CHANGE-ME」,後面測試檔的 setdefault
+# 全部太晚,帶 test-unit-token 的請求一律 401。但 setdefault 擋不住**開發機
+# shell 本來就 export 著真 BRIDGE_TOKEN** 的情境:繼承下來的真 token 會讓
+# 全套測試的 test-unit-token 請求整片 401(2026-12-21 盤點的 30+ 檔紅就是
+# 這樣來的),而且等於把 production 真 token 餵進測試流量。安全材料跟
+# POCKET_RELAY_ENABLED 一樣,不接受「繼承環境」這種語意 —— 統一給測試行程
+# 一把已知的假 token;要測「沒配 token」情境的檔自己 patch
+# bridge.BRIDGE_TOKEN。
+os.environ["BRIDGE_TOKEN"] = "test-unit-token"
+# BRIDGE_TOKEN 啟動守門(技術債 1-2):production 啟動時 token 缺失/
+# CHANGE-ME/太短會直接拒啟(sys.exit)。測試行程用的 test-unit-token
+# 是刻意的假 token,走明示逃生口;要測守門本身的檔呼叫純函式
+# `bridge._bridge_token_problem` / `_enforce_bridge_token`,不靠 env。
+os.environ["BRIDGE_ALLOW_INSECURE_TOKEN"] = "1"
 
 # 目錄型的路徑先建好:有程式把它當 cwd / 直接 listdir(codex spawn 拿
 # HOME_ROOT 當工作目錄,目錄不存在 spawn 會 FileNotFoundError)。

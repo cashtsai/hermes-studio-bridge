@@ -45,6 +45,7 @@ END = START + 3600.0
 
 
 class FakeRequest:
+    url = type("_U", (), {"path": "/test"})()
     headers = {"authorization": "Bearer test-unit-token"}
     client = None
 

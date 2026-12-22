@@ -152,6 +152,8 @@ async def _cc_idle(_name):
 
 
 class _Req:
+    client = None
+    url = type("_U", (), {"path": "/test"})()
     headers = {"authorization": "Bearer test-unit-token"}
 
 
