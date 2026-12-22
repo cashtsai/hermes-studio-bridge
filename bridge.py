@@ -15927,14 +15927,33 @@ async def app_v1_terminal(websocket: WebSocket):
     home = os.path.expanduser("~")
     env = dict(os.environ)
     env["TERM"] = "xterm-256color"
-    # launchd **不給** LANG/LC_*(2026-12-22 查證:plist 零個、現役行程的環境也
-    # 零個),而 tmux client 在**啟動那一瞬間**就依 LC_ALL>LC_CTYPE>LANG 決定
-    # 要不要進 UTF-8 模式。沒有 → `#{client_utf8}` = 0:中文輸出壞掉,而且
-    # **全形字被當成一欄寬**算 —— 換行位置與 tmux 狀態列整個錯位。
-    # 使用者 zsh 啟動檔後來補的 LANG 救不了,tmux 早就決定完了。
-    # 實測(同一套 pty+setsid+TIOCSCTTY 流程,獨立 socket):
-    #   無 LANG            → client_utf8=0,狀態列 `22-Dec-26`
-    #   LANG=zh_TW.UTF-8  → client_utf8=1,狀態列 `22-12月-26`(補白寬度也變)
+    # locale 後備。**在現況下這段不會執行** —— 留著是為了防一個特定的失效,
+    # 不是在修一個已知的壞掉。
+    #
+    # tmux client 在**啟動那一瞬間**就依 LC_ALL>LC_CTYPE>LANG 決定要不要進
+    # UTF-8 模式;決定完就不再回頭看(使用者 zsh 啟動檔後來補的 LANG 救不了)。
+    # 三個都沒有 → `#{client_utf8}`=0,中文壞掉且全形字被當一欄寬算、排版錯位。
+    #
+    # 但 bridge 是 **Python** 行程:直譯器啟動時 PEP 538 會在 C/POSIX locale 下
+    # 自動把 `LC_CTYPE=C.UTF-8` **寫回 `os.environ`**,子行程照樣繼承得到。
+    # 所以即使 launchd 一個 locale 變數都不給(plist 零個),這裡的 `env` 仍然
+    # 帶著 `LC_CTYPE=C.UTF-8`,下面的 `if` 是 False,本段跳過。
+    #
+    # ⚠️ 2026-12-22 更正紀錄:本段**原本的註解宣稱這是實測過的 production
+    # bug**,那是誤判 —— 當時的探測自己把三個 locale 變數砍光,測到的是
+    # production 從不會出現的狀態。用 production 實況(`LC_CTYPE=C.UTF-8`)
+    # 重測,同一套 pty+setsid+TIOCSCTTY 流程、獨立 socket:
+    #     LC_CTYPE=C.UTF-8  → client_utf8=1,全形字 cursor_x=8(正確雙寬)
+    #     LANG=zh_TW.UTF-8  → client_utf8=1,全形字 cursor_x=8(**完全相同**)
+    #     三個全無           → client_utf8=0(= 已砍掉 PEP 538 的人造情境)
+    # 亦即 UTF-8 與雙寬**本來就都是對的**,zh_TW 並沒有比較好。
+    # 留下這段更正是因為:錯的結論留在註解裡會被下一個人當事實繼承,
+    # 去修一個不存在的問題。
+    #
+    # 那還留著做什麼:`PYTHONCOERCECLOCALE=0`(或其他關掉 PEP 538 的設定)會讓
+    # 上述強制轉換消失,那時這段就是唯一的防線 —— 已驗該旗標下 `os.environ`
+    # 真的一個 locale 變數都不剩。成本是一個 dict 查詢,留著划算。
+    #
     # 只在三個都沒設定時才補:明確設過的 locale 要尊重(別人刻意設 C 或日文的
     # 情況不該被我們蓋掉)。預設取機主語言,理由同 `STT_LANG_DEFAULT`
     # 「bridge 的正確預設就是機主的語言」;非中文環境用 POCKET_TERMINAL_LANG 覆寫。
