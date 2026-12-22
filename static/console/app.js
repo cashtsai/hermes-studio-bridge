@@ -1523,6 +1523,64 @@ function proseHtml(c, text) {
   return md.renderText(text);
 }
 
+
+// ─────────── P1-4:程式碼語法上色(工單 #30,2026-12-22)───────────
+//
+// highlight.js **收進 repo**(static/console/highlight.min.js,BSD-3-Clause,
+// 來源與 SHA 見 highlight-LICENSE.txt),不掛 CDN:
+//   ‧ Console 經 relay 服務,CSP 的 script-src 鎖 'self' —— CDN 本來就被擋。
+//   ‧ Console 可能在離線/內網開(同一個理由讓 JetBrainsMono 也收進來了)。
+//
+// **惰性載入**:127 KB 不該在每次開頁時付,只有真的出現程式碼區塊才去拉。
+// 失敗就安靜留在純文字 —— md.js 吐的本來就是 esc 過的可讀文字,上色是加分項
+// 不是顯示前提,所以這裡刻意不報錯、不擋畫面。
+//
+// 主題不收 highlight.js 的 theme CSS,改在 style.css 把 .hljs-* 對到 console
+// 自己的語意 token —— 收上游主題反而會與三個主題打架。
+let hljsLoad = null;
+function loadHighlighter() {
+  if (window.hljs) return Promise.resolve(window.hljs);
+  if (hljsLoad) return hljsLoad;
+  hljsLoad = new Promise((resolve) => {
+    const tag = document.createElement("script");
+    tag.src = "/console/static/highlight.min.js";
+    tag.async = true;
+    tag.addEventListener("load", () => resolve(window.hljs || null));
+    // 載不到(離線第一次 / 檔案被擋)→ 回 null,不是 reject:呼叫端不該為了
+    // 「上色失敗」寫一條錯誤處理路徑,它本來就該什麼都不做。
+    tag.addEventListener("error", () => resolve(null));
+    document.head.appendChild(tag);
+  });
+  return hljsLoad;
+}
+
+// 掃 root 底下還沒上色的程式碼區塊並上色。重入安全:上過色的帶
+// `data-hl` 標記,renderCards 的 keyed diff 重用節點時不會重複上色
+//(重複上色會把 hljs 自己產生的 <span> 當成原始碼再解析一次)。
+async function highlightCode(root) {
+  const pending = (root || document).querySelectorAll(
+    'pre.md-pre > code[class^="language-"]:not([data-hl])');
+  if (!pending.length) return;
+  const hljs = await loadHighlighter();
+  if (!hljs) return;
+  for (const el of pending) {
+    if (el.dataset.hl) continue;          // await 期間可能已被別輪處理掉
+    el.dataset.hl = "1";
+    const lang = (el.className.match(/language-([\w+#.-]+)/) || [])[1];
+    // 不認得的語言(例如 ```mermaid)→ 留純文字。hljs 的 auto-detect 在
+    // 短片段上常猜錯,猜錯的上色比沒上色更誤導,所以**不開** auto。
+    if (!lang || !hljs.getLanguage(lang)) continue;
+    try {
+      el.innerHTML = hljs.highlight(el.textContent, {language: lang,
+                                                     ignoreIllegals: true}).value;
+      el.classList.add("hljs");
+    } catch (err) {
+      reportConsoleError("highlightCode", err);   // 上色炸了不准吃掉原文
+      el.textContent = el.textContent;            // 保底:原文原樣留著
+    }
+  }
+}
+
 function fmtBytes(n) {
   if (!Number.isFinite(n) || n <= 0) return "";
   if (n < 1024) return n + " B";
@@ -1834,6 +1892,7 @@ function renderCards(prepending = false) {
   else if (prepending) el.scrollTop = oldTop + el.scrollHeight - oldHeight;
   cardScroll.top = el.scrollTop; // Our anchor correction is not a reader gesture.
   hydrateCardMedia();
+  void highlightCode($("cards"));   // 程式碼上色:惰性、失敗就留純文字
   window.PocketSessionOps?.scheduleRead();
 }
 

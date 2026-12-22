@@ -103,6 +103,14 @@
      ⚠️ 這幾個以前是掛 @media (prefers-color-scheme) —— 那會跟著「系統」深淺走,
      使用者選了 pocket 淺色但系統是深色時就整組錯配。改成跟著 data-theme。 */
   --diff-add:#2f7a5e; --diff-del:#b03b32; --diff-hunk:#3f6ea8;
+  /* ── 語法上色(P1-4)。七個角色,**不是** highlight.js 的上游主題:
+     收上游 theme CSS 會與三個主題打架(它自帶背景與字色)。這裡只給前景色,
+     背景沿用 code 框本來的 --panel-2,所以切主題時程式碼框整塊一起走。
+     對比度以各主題的 code 框底色為準,全部 ≥4.5:1(註解放寬到 ≥3.5:1 ——
+     它本來就該退到背景裡,但仍要讀得到)。 ── */
+  --code-key:#9a2a86; --code-str:#2f7a4f; --code-num:#9b5a16;
+  --code-com:#857c6e; --code-fn:#2b5fa8;  --code-type:#1f6f72;
+  --code-meta:#6b4ea8;
 }
 :root[data-theme="white"]{
   --color-canvas:#F5F5F7; --color-surface:#FFFFFF; --color-surface-sunken:#E9E9EC;
@@ -116,6 +124,10 @@
   --color-success:#1d7a4a; --color-danger:#b42318;
   --color-info:#1f6aa1;    --color-warning:oklch(48% .1 85);
   --color-danger-foreground:#FFFFFF;
+  /* white 的 code 框底是 #E9E9EC(中性淺灰),比奶油底冷 → 同色相稍微加深 */
+  --code-key:#8f2580; --code-str:#2a7049; --code-num:#8f5213;
+  --code-com:#73737a; --code-fn:#25569b;  --code-type:#1b6467;
+  --code-meta:#6246a0;
 }
 :root[data-theme="dark"]{
   --color-canvas:#131317; --color-surface:#1E1E25; --color-surface-sunken:#0E0E12;
@@ -131,6 +143,10 @@
   --color-info:#7cc0ec;    --color-warning:oklch(82% .14 85);
   --color-danger-foreground:#2A1210; /* 淡紅實底上的深字(toast 等) */
   --diff-add:#5bb68f; --diff-del:#e2726a; --diff-hunk:#7aa6e8;
+  /* dark 的 code 框底是 #0E0E12(最深的一階)→ 全部換成 300 級亮色 */
+  --code-key:#e695d8; --code-str:#8bd5a5; --code-num:#e8b473;
+  --code-com:#7c7c86; --code-fn:#8fbcf0;  --code-type:#6fd0cf;
+  --code-meta:#bda7ef;
   /* v0.3 深色層級策略:表面越高越亮(surface→raised→hover)為主,陰影只當輔助。 */
   --shadow-1:0 1px 2px oklch(0% 0 0 / .35),0 1px 6px oklch(0% 0 0 / .28);
   --shadow-2:0 2px 8px oklch(0% 0 0 / .45),0 14px 40px oklch(0% 0 0 / .55);
@@ -974,3 +990,30 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
   white-space:nowrap;}
 .usage-gaps{margin:18px 0 0;padding-top:10px;border-top:1px solid var(--line);
   font-size:12px;line-height:1.7;color:var(--faint);}
+
+/* ── P1-4 highlight.js 類別 → console 語意色(工單 #30)──────────────
+   刻意**不收** highlight.js 的上游 theme CSS:那些主題自帶背景與字色,會與
+   console 的三個主題打架。這裡只把 `.hljs-*` 對到上面每個主題各自定義的
+   `--code-*`,所以切主題時程式碼框整塊跟著走,不會出現「深色主題配淺色
+   程式碼框」這種錯配。
+   `.hljs` 自己不設 background/color —— 框的底與基礎字色本來就是 .md-pre 的,
+   上色只是在既有文字上加前景色。 */
+.hljs{background:transparent;color:inherit;}
+.hljs-comment,.hljs-quote{color:var(--code-com);font-style:italic;}
+.hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-section,
+.hljs-doctag,.hljs-name,.hljs-strong{color:var(--code-key);}
+.hljs-string,.hljs-regexp,.hljs-addition,.hljs-attribute,
+.hljs-meta .hljs-string{color:var(--code-str);}
+.hljs-number,.hljs-symbol,.hljs-bullet,.hljs-link,
+.hljs-selector-attr,.hljs-selector-pseudo{color:var(--code-num);}
+.hljs-title,.hljs-title.function_,.hljs-built_in{color:var(--code-fn);}
+.hljs-type,.hljs-class,.hljs-title.class_,.hljs-params,
+.hljs-template-variable,.hljs-variable{color:var(--code-type);}
+.hljs-meta,.hljs-meta .hljs-keyword,.hljs-tag,.hljs-attr,
+.hljs-selector-id,.hljs-selector-class{color:var(--code-meta);}
+/* diff 區塊沿用檔案狀態那組色(--diff-*),與 changes.js 畫的差異視圖同色
+   —— 同一件事在兩個地方用兩種顏色,讀的人要在腦裡轉一次。 */
+.hljs-addition{color:var(--diff-add);}
+.hljs-deletion{color:var(--diff-del);}
+.hljs-emphasis{font-style:italic;}
+.hljs-strong{font-weight:700;}

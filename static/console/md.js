@@ -139,11 +139,31 @@
     return text.split("\n").map(inline).join("<br>");
   }
 
+  // 圍欄語言標記裡可以安全當成 class 的形狀。**白名單而不是轉義**:這個值
+  // 會變成 class 屬性,而 class 是語法上色程式庫唯一看得到的訊號 —— 寧可
+  // 某個冷門語言標記被忽略(退回純文字,照樣看得懂),也不要讓任何一個字元
+  // 有機會從 class 屬性裡跑出來。
+  const LANG_CLASS_RE = /^[a-z][a-z0-9+#.-]{0,23}$/;
+  const LANG_MAX = 24;
+  // 顯示用的語言標籤要按 **code point** 截,不是 UTF-16 code unit:圍欄標記是
+  // 使用者/agent 打的字,裡面出現 emoji 不是奇事,按 code unit 切會切出半個字。
+  // 被截到了就留省略號 —— 否則看不出是「被截斷」還是「本來就這麼短」。
+  function clipLang(raw) {
+    const cps = Array.from(String(raw == null ? "" : raw).trim());
+    return cps.length > LANG_MAX
+      ? cps.slice(0, LANG_MAX - 1).join("") + "…" : cps.join("");
+  }
   function codeBlock(lang, code) {
-    const label = esc(String(lang || "").trim().slice(0, 24));
+    const raw = clipLang(lang);
+    const label = esc(raw);
+    // `language-*` 是 highlight.js 的慣例 class;上色本身在瀏覽器端惰性做
+    // (見 app.js 的 highlightCode)。**沒有上色也要能讀** —— 這裡吐的永遠是
+    // esc 過的純文字,上色只是在既有文字上加 <span>,不是它的顯示前提。
+    const cls = LANG_CLASS_RE.test(raw.toLowerCase())
+      ? ' class="language-' + raw.toLowerCase() + '"' : "";
     return '<div class="md-code"><div class="md-code-head"><span class="md-code-lang">' +
       (label || "code") + '</span><button type="button" class="md-copy" title="複製程式碼">複製</button></div>' +
-      '<pre class="md-pre"><code>' + esc(code) + "</code></pre></div>";
+      '<pre class="md-pre"><code' + cls + ">" + esc(code) + "</code></pre></div>";
   }
 
   const LIST_RE = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
