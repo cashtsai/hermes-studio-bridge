@@ -59,13 +59,18 @@ class CC2RouteTest(unittest.TestCase):
         self.assertEqual(src[0], "cc2")
         self.assertEqual(src[1], "r1")
 
-    def test_enabled_conf_row_still_wins_collision(self):
-        """enabled=1 的 tmux 列仍然勝出(階段 2 保守規則不變)。"""
+    def test_enabled_conf_row_no_longer_shadows_cc2(self):
+        """⚠️ P6(2026-12-22):conf 列**完全不再**參與路由。
+
+        原本這條釘的是反面(「enabled=1 的 tmux 列仍然勝出」)。tmux 後端退役後
+        `claude_code:{name}` 一律解析到 cc2 —— 連 enabled=1 的殘留列也不該再
+        搶路由,否則清不乾淨的設定檔會把活著的 cc2 session 導進一條死路。"""
         from unittest.mock import patch
         with patch.object(bridge, "_cc_conf_rows",
                           return_value=[("r1", "/tmp", "1")]):
             src = bridge._v2_card_source("claude_code:r1")
-        self.assertEqual(src[0], "cc")
+        self.assertEqual(src[0], "cc2")
+        self.assertEqual(src[1], "r1")
 
     # ── ① approve 不准掉進 Codex 分支 ──
 

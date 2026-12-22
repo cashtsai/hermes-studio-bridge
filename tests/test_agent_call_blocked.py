@@ -218,12 +218,14 @@ class TestTargetBlockedDetector(unittest.TestCase):
         self.assertIsNotNone(got)
 
     def test_cc_waiting_approval(self):
-        async def _state(name):
-            return ("waiting_approval", {"question": "可以嗎"})
-        with patch.object(bridge, "_v2_cc_state", side_effect=_state):
+        """⚠️ P6(2026-12-22):狀態來源從 `_v2_cc_state()`(擷取 pane 現算)
+        換成 `_cc2_state()`(讀 cc2 registry)。約束沒變:目標停在待審核時
+        **派單前就要拒送**,不是派出去再乾等回覆。"""
+        with patch.object(bridge, "_cc2_state",
+                          MagicMock(return_value="waiting_approval")):
             got = asyncio.run(
                 bridge._agent_call_target_blocked("claude_code:tirith"))
-        self.assertIn("Claude Code", got)
+        self.assertIn("待審核", got)
 
     def test_hermes_never_blocked(self):
         got = asyncio.run(bridge._agent_call_target_blocked("hermes:yuanfang"))

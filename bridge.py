@@ -5012,8 +5012,7 @@ async def _delegation_runtime_status(row) -> str:
     if provider == "claude_code":
         name = d.get("cc_session_name") or d.get("provider_session_id") or ""
         if name:
-            st, _prompt = await _v2_cc_state(name)
-            return st
+            return _cc2_state(name)
     return d.get("status") or "created"
 
 
@@ -5196,7 +5195,7 @@ async def _delegation_cc_watcher():
                 name = d.get("cc_session_name") or d.get("provider_session_id") or ""
                 if not name:
                     continue
-                st, _p = await _v2_cc_state(name)
+                st = _cc2_state(name)
                 if st in ("running", "waiting_approval"):
                     _DLG_CC_IDLE.pop(d["id"], None)
                     if d.get("status") == "created":
@@ -11846,9 +11845,7 @@ async def codex_session_diff(thread_id: str, request: Request, path: str):
 
 async def _v2_diff_workdir(session_id, request):
     src = _v2_card_source(session_id)
-    if src[0] == "cc":
-        wd = src[2]
-    elif src[0] == "cc2":
+    if src[0] == "cc2":
         _s = cc_sdk.registry().get(src[1])
         if _s is None:
             raise http_err(404, "SESSION_NOT_FOUND", f"找不到 cc2 session {src[1]}")
@@ -20004,6 +20001,31 @@ def _cc_pending_ask(jsonl, current=None):
 CC_LIST_INCLUDES_CC2 = os.environ.get("CC_LIST_INCLUDES_CC2", "0") != "0"
 
 
+def _cc2_state(name: str) -> str:
+    """CC session 的粗粒度狀態:`waiting_approval` / `running` / `idle` /
+    `failed`。
+
+    取代 tmux 年代的 `_v2_cc_state()`(擷取 pane → 認確認框 → 判 spinner)。
+    `failed` 的語意沿用當年的「tmux session 不在了」= 這個名字不在 cc2
+    registry 裡;委派巡邏靠它判「這條死了」。
+
+    **不開連線、不碰 I/O**:只讀 registry 的記憶體狀態。這支會被委派巡邏
+    (每 15s)與戶政收屍前的忙碌確認呼叫,付不起每次一個子行程。
+    """
+    try:
+        if not cc_sdk.enabled():
+            return "failed"
+        sess = cc_sdk.registry().get(name)
+        if sess is None:
+            return "failed"
+        if cc_sdk.registry().pending_for(name):
+            return "waiting_approval"
+        return "running" if sess.busy else "idle"
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc2_state", _exc, expected=True)
+        return "idle"          # 問不出來 → 當閒置但**不要**當死的(別誤殺)
+
+
 def _cc2_answer_unsupported(name: str):
     """`POST /ccsessions/{name}/answer` 對 cc2 的誠實回應。
 
@@ -24138,46 +24160,6 @@ async def cc_session_model(name: str, request: Request):
     return await _v2_cc2_model_compat(name, request)
 
 
-# ───────────────────────── /app/v2 control-plane facade ─────────────────────
-# Additive: aggregates claude_code / codex / hermes into one Session shape
-# (docs/CONTROL_PLANE_V2.md). CC sessions awaiting a permission prompt surface as
-# status=waiting_approval so the app can list them. v1/ccsessions/codexsessions
-# stay untouched.
-
-async def _v2_cc_state(name: str):
-    if not await _tmux_alive(name):
-        return ("failed", None)
-    _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-    prompt = _cc_prompt(pane)
-    if prompt:
-        return ("waiting_approval", prompt)
-    busy = _cc_pane_busy(pane)
-    return ("running" if busy else "idle", None)
-
-
-@app.get("/app/v2/cc/{name}/detect_explain")
-async def v2_cc_detect_explain(name: str, request: Request):
-    """herdr `agent explain` 的等價端點:吐出 cc_detect 每條規則的命中結果與
-    證據行。偵測跑歪(busy 卡住/blocked 沒抓到)時打這支,不用上主機重演 regex。
-    注意 title 抓的是 tmux pane_title 的**原始值** —— _cc_pane_title 會剝掉
-    braille spinner 等狀態前綴,那正是 osc_title_working 規則要看的訊號。"""
-    _check_auth(request)
-    if not any(r[0] == name for r in _cc_conf_rows()):
-        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    pane = await _cc_capture_pane_fresh(name)
-    title = None
-    try:
-        rc, out, _ = await _tmux_run("display-message", "-t", name, "-p", "#{pane_title}")
-        if rc == 0:
-            title = (out or "").strip() or None
-    except Exception as _exc:  # noqa: BLE001 — title 只是加分訊號,拿不到照樣解釋
-        _log_exc("v2_cc_detect_explain", _exc, expected=True)
-    return {"session": name, "pane_title": title,
-            **cc_detect.explain(pane, title)}
-
-
 @app.get("/app/v2/agents")
 async def v2_agents(request: Request):
     _check_auth(request)
@@ -24233,28 +24215,11 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
     out = []
     degraded = []   # 取清單失敗的 provider(目前只有 codex 分支會標)
     out.extend(await _delegation_v2_sessions())
-    for name, workdir, enabled in _cc_conf_rows():
-        if enabled != "1":
-            continue
-        st, prompt = await _v2_cc_state(name)
-        caps = ["input", "interrupt", "keys", "attachments", "replay", "follow"]
-        if prompt:
-            caps.append("approve")
-        meta = {}
-        if prompt:
-            meta["prompt"] = prompt   # 相容期保留(A4 刪),app 舊版仍讀這裡
-            # A1:meta.approval 統一物件 — 由 watcher 建的 DB 列對回。watcher
-            # 巡週期 1.5s,prompt 剛出現的窄縫可能還沒有列 → 只給 prompt。
-            active = _CC_APPROVAL_ACTIVE.get(name)
-            d = (await asyncio.to_thread(
-                _approval_get_row, str(active.get("aid")))) if active else None
-            if d and d.get("status") == "pending":
-                meta["approval"] = d
-        out.append({"id": f"claude_code:{name}", "provider": "claude_code", "title": name,
-                    "subtitle": workdir, "status": st,
-                    # A confirmed turn/interrupt, not the most recently touched file in a shared cwd.
-                    "last_event_at": _v2_iso_utc((_CC_HOOK_STATE.get(name) or {}).get("updated_at")),
-                    "capabilities": caps, "meta": meta})
+    # ⚠️ P6(2026-12-22):這裡原本有一段「ccsess 設定檔的每一列 → 一筆
+    # `claude_code:{name}`」,狀態靠 `_v2_cc_state()` 擷取 pane 現算。tmux 後端
+    # 退役後 CC 的列統一由下面 `cc_sdk.registry().v2_rows()` 出(id 是
+    # `cc2:{name}`);app 點進卡片時仍送 `claude_code:{name}`,由 `_v2_card_source`
+    # 解回 cc2 —— 那條相容路徑**不要動**,它是 app 零改動的支點。
     # A1(spec §7-5):hermes persona 有 pending 待審 → waiting_approval +
     # meta.approval 統一物件(之前恆 idle 是 spec 點名的缺口)。
     hp_pending = await asyncio.to_thread(_hermes_pending_by_session)
@@ -24927,13 +24892,6 @@ async def v2_session_approve(session_id: str, request: Request):
         result = await _approval_decide_core(uni_aid, body)
         return {"ok": True, "session_id": session_id, **result}
     src = _v2_card_source(session_id)
-    if src[0] == "cc":
-        key = str(body.get("key") or "").strip()
-        if not key:
-            raise http_err(400, "KEY_REQUIRED",
-                           "cc approve 需要 key(approval 卡/prompt 的 option key)")
-        res = await _cc_key_core(src[1], key)
-        return {"ok": True, "session_id": session_id, **res}
     if src[0] == "hp":
         aid = str(body.get("approval_id") or "").strip()
         if not aid:
@@ -25006,10 +24964,21 @@ async def v2_session_input(session_id: str, request: Request):
     _check_auth(request)
     body = await _json_body(request)
     src = _v2_card_source(session_id)
-    if getattr(getattr(request, "state", None), "line_remote", False) is True and src[0] == "cc":
+    # ── 借用電腦 / LINE 這兩條「不是機主本人裝置」的入口:只准送**一般訊息** ──
+    #
+    # 為什麼這條守門不能跟著 tmux 一起刪:`!cmd` 在 Claude Code 裡是**直接執行
+    # shell**、`/cmd` 是斜線指令,兩者都繞過「模型決定做什麼 → 走審批」那條路。
+    # 借來的瀏覽器與 LINE 對話框不該有那個權限。
+    #
+    # P6(2026-12-22)之前這裡還多一道 `_cc_composer_region(pane) is None` ——
+    # 「游標不在對話輸入區就拒絕」,防的是把字打進某個確認框。SDK 後端沒有
+    # pane、也沒有「打錯地方」這回事(submit 一定進對話),所以只留前綴這條。
+    if src[0] == "cc2" and (
+            getattr(getattr(request, "state", None), "line_remote", False) is True):
         message = str(body.get("text") or body.get("content") or "").lstrip()
-        if message.startswith(("!", "/")) or _cc_composer_region(await _cc_capture_pane_fresh(src[1])) is None:
-            raise http_err(403, "SCOPE_FORBIDDEN", "LINE 只能在 Claude 對話輸入區傳訊息")
+        if message.startswith(("!", "/")):
+            raise http_err(403, "SCOPE_FORBIDDEN",
+                           "LINE 只能傳一般訊息,不能下 ! 或斜線指令")
     if getattr(getattr(request, "state", None), "console_remote", False) is True:
         atts = body.get("attachments") or []
         if (set(body) - {"content", "text", "client_id", "attachments"} or
@@ -25017,23 +24986,15 @@ async def v2_session_input(session_id: str, request: Request):
                           any(not isinstance(a, dict) or set(a) - {"kind", "filename", "mime", "data"}
                               or not isinstance(a.get("data"), str) or not a["data"].startswith("data:") for a in atts))):
             raise http_err(403, "SCOPE_FORBIDDEN", "只能送出訊息與此瀏覽器上傳的附件")
-        if src[0] == "cc":
+        if src[0] == "cc2":
             message = str(body.get("text") or body.get("content") or "").lstrip()
-            if message.startswith(("!", "/")) or _cc_composer_region(await _cc_capture_pane_fresh(src[1])) is None:
-                raise http_err(403, "SCOPE_FORBIDDEN", "借用電腦只能在 Claude 對話輸入區傳訊息")
+            if message.startswith(("!", "/")):
+                raise http_err(403, "SCOPE_FORBIDDEN",
+                               "借用電腦只能傳一般訊息,不能下 ! 或斜線指令")
     # 戶政:任何 turn 輸入 = 活著的證據(active⇄idle 的 idle 判定基準)。
     _registry_call_safe("touch", session_id)
     if src[0] == "cx" and not session_id.startswith("codex:"):
         _registry_call_safe("touch", f"codex:{src[1]}")
-    if src[0] == "cc":
-        marker = _CONSOLE_CC_INPUT.set(
-            getattr(getattr(request, "state", None), "console_remote", False) is True or
-            getattr(getattr(request, "state", None), "line_remote", False) is True)
-        try:
-            res = await _cc_input_core(src[1], body)
-        finally:
-            _CONSOLE_CC_INPUT.reset(marker)
-        return {"session_id": session_id, **res}
     if src[0] == "oc":
         return await _oc_input_core(src[1], session_id, body)
     if src[0] == "gm":
@@ -25260,11 +25221,6 @@ async def v2_session_compact(session_id: str, request: Request):
             raise http_err(409, "COMPACT_BUSY", res.get("message") or "忙碌中")
         return {"ok": True, "session_id": session_id, "action": "compact",
                 "started": True, "message": res.get("message") or "已送出壓縮指令"}
-    if src[0] == "cc":
-        # tmux CC 走自建 ccsess 工具(接力包落盤 → 清 context → 重啟接回),
-        # 介面在 /ccsessions/{name}/compress,這裡不重複實作,明確指路。
-        raise http_err(409, "USE_CC_COMPRESS",
-                       "Claude Code 的壓縮走 /ccsessions/{name}/compress")
     raise http_err(400, "UNSUPPORTED_PROVIDER",
                    f"這個 provider 沒有壓縮:{src[0]}")
 
@@ -25275,9 +25231,6 @@ async def v2_session_interrupt(session_id: str, request: Request):
     hermes=ACP cancel 驗證重試。無活躍 turn 一律 409。"""
     _check_auth(request)
     src = _v2_card_source(session_id)
-    if src[0] == "cc":
-        res = await _cc_interrupt_core(src[1])
-        return {"session_id": session_id, **res}
     if src[0] == "hp":
         res = await _persona_interrupt_core(src[1])
         return {"session_id": session_id, **res}
@@ -26300,26 +26253,18 @@ def _v2_card_source(session_id: str) -> tuple:
             raise http_err(400, "UNSUPPORTED_PROVIDER",
                            f"不支援的 provider: {prov}")
         session_id = rest
-    # 只有 enabled=1 的 conf 列才算 tmux 後端 —— 必須與階段 1 列表去重的
-    # 規則(`taken = enabled=="1"`)完全一致,否則停放(park)過的名字會
-    # 「列表顯示 cc2、輸入卻路由到死 tmux → 409」(12-21 shan-ops 實案)。
+    # `claude_code:{name}` 一律解析到 cc2。
     #
-    # ⚠️ P6 批次註記(2026-12-22):這條 tmux 分支**是這一刀的目標之一**,但它
-    # 要跟 v2 門面(`/app/v2/sessions` 的 CC 列、console-remote 的 pane 守門)
-    # 同一批拆,不能單獨先走 —— 先拆這裡會讓「v2 列得出來、點進去 404」,
-    # 正是上面那起實案的鏡像。留到 B5。
-    row = next((r for r in _cc_conf_rows()
-                if r[0] == session_id and r[2] == "1"), None)
-    if row:
-        return ("cc", row[0], row[1])
-    # ── 遷移階段 2:`claude_code:{name}` 的後端解析(2026-10-30)──────────
+    # 規格 §3「卡片流的 id 解析」:app 點進 CC 卡片時送的是
+    # **`claude_code:{name}`**(不分後端),解析不到就 404 —— 使用者看到
+    # 「列表上有、點進去說找不到」,比完全看不到更糟。這條相容路徑是 app
+    # 零改動的支點,**不要為了「統一成 cc2:」而拿掉**。
     #
-    # 規格 §3「卡片流的 id 解析」。階段 1 讓 cc2 session 出現在 `/ccsessions`
-    # 列表裡,但 app 點進去時送的是 **`claude_code:{name}`** —— 解析不到就 404,
-    # 使用者看到「列表上有、點進去說找不到」,比完全看不到更糟。
-    #
-    # ⚠️ 旗標 `CC_LIST_INCLUDES_CC2` 已退休(P6):這裡不再看它 —— 否則清 plist
-    # 的人會把整個 CC 分頁關掉。
+    # ⚠️ 歷史:這裡原本先查 ccsess 設定檔的 tmux 列、找不到才落 cc2,而且被
+    # `CC_LIST_INCLUDES_CC2` 擋著。兩者都在 P6 退役。留下的教訓是**列表來源與
+    # 這裡的解析規則必須同源** —— 不同步會變成「列表顯示 A、點進去開到 B」,
+    # 兩邊各自看起來都對、最難查(12-21 shan-ops 實案:停放過的名字「列表顯示
+    # cc2、輸入路由到死 tmux → 409」就是這兩處不同步)。
     if cc_sdk.enabled() and session_id:
         if cc_sdk.registry().get(session_id) is not None:
             _log_event("cc_id_resolved_to_cc2", session=session_id)
@@ -41804,8 +41749,7 @@ async def _registry_is_busy(sid: str) -> bool:
     kind, ref = _registry_provider_ref(sid)
     try:
         if kind == "cc":
-            st, _ = await _v2_cc_state(ref)
-            return st in ("running", "waiting_approval")
+            return _cc2_state(ref) in ("running", "waiting_approval")
         if kind == "cx":
             d = _CX_CARD_DIGESTS.get(ref)
             return bool(d and getattr(d.store, "turn_id", ""))
@@ -41818,8 +41762,8 @@ async def _registry_is_busy(sid: str) -> bool:
         if kind == "dlg":
             meta = (REGISTRY.get(sid) or {}).get("meta") or {}
             if meta.get("cc_session_name"):
-                st, _ = await _v2_cc_state(meta["cc_session_name"])
-                return st in ("running", "waiting_approval")
+                return _cc2_state(meta["cc_session_name"]) in (
+                    "running", "waiting_approval")
             d = _CX_CARD_DIGESTS.get(meta.get("codex_thread_id") or "")
             return bool(d and getattr(d.store, "turn_id", ""))
     except Exception as _exc:  # noqa: BLE001
@@ -43013,9 +42957,8 @@ async def _agent_call_target_blocked(sid: str) -> str | None:
                 if "waitingOnApproval" in flags or "waitingOnUserInput" in flags:
                     return "codex 停在待審核/待作答"
         elif sid.startswith("claude_code:"):
-            state, _prompt = await _v2_cc_state(sid.split(":", 1)[1])
-            if state == "waiting_approval":
-                return "Claude Code 停在權限審核選單"
+            if _cc2_state(sid.split(":", 1)[1]) == "waiting_approval":
+                return "Claude Code 停在待審核"
         elif sid.startswith("cc2:"):
             if cc_sdk.enabled() and cc_sdk.registry().pending_for(
                     sid.split(":", 1)[1]):
@@ -43969,8 +43912,14 @@ def _harness_store():
 def _harness_node_meta(sid: str) -> dict:
     """registry 的節點中繼:purpose / provider / node_config(已去密)。
 
-    node_config 走現成的 `_spawn_config_public()`(api_key 連遮罩版都不給,
+    node_config 原本走現成的 `_spawn_config_public()`(api_key 連遮罩版都不給,
     只留 has_api_key 布林),再由 `trajectory.redact_config()` 擋第二道。
+
+    ⚠️ P6(2026-12-22):那一欄只有 tmux CC 填得出來(來源是
+    `~/.config/ccsess/spawn/<name>` 落盤的 spawn config)。tmux 後端退役後它
+    **一律是空 dict** —— 欄位刻意保留(harness DB 與 redact_config 都吃這個
+    形狀),但 cc2 的 launch 設定住在 registry 裡,要填回來得另接一條,
+    不是把舊的留著假裝還有值。
     """
     row = REGISTRY.get(sid) or {}
     provider = str(row.get("provider") or "")
@@ -43981,11 +43930,6 @@ def _harness_node_meta(sid: str) -> dict:
     except Exception as _exc:  # noqa: BLE001 — 認不得的 id 就沒有 spawn config
         _log_exc("_spawn_config_probe", _exc, expected=True)
         src = None
-    if src and src[0] == "cc":
-        try:
-            cfg = _spawn_config_public(_cc_read_spawn_config(src[1]))
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_harness_node_meta.cfg", _exc, expected=True)
     meta = {"purpose": str(row.get("purpose") or ""),
             "provider": provider or (src[0] if src else ""),
             "node_config": cfg,

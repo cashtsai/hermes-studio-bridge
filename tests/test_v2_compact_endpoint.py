@@ -16,6 +16,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 _TMP = tempfile.mkdtemp(prefix="v2-compact-")
 os.environ.setdefault("POCKET_CANON_DB", os.path.join(_TMP, "canonical.db"))
@@ -95,21 +96,38 @@ class V2CompactTest(unittest.TestCase):
             asyncio.run(bridge.v2_session_compact("gemini:default", _Req()))
         self.assertEqual(cm.exception.status_code, 409)
 
-    def test_cc_points_at_its_own_endpoint(self):
-        """CC 有自己的壓縮管線,不在這裡重做 —— 但要明確指路,不能默默失敗。
+    def test_cc_compacts_through_cc2_not_a_dead_pointer(self):
+        """⚠️ P6(2026-12-22):`claude_code:` 的壓縮不再「指路到別的端點」。
 
-        直接釘路由:測試環境沒有真的 CC session(來源解析會先 404),
-        所以把 `_v2_card_source` 換掉,驗的是「認出是 CC 之後怎麼回」。
+        原本 CC 走自建的 ccsess 工具(接力包落盤 → 清 context → 重啟接回),
+        所以這裡回 409 USE_CC_COMPRESS 叫人改打 `/ccsessions/{name}/compress`。
+        tmux 後端退役後那支端點自己就是轉接到 cc2 的 compact —— 再「指路」等於
+        把使用者繞一圈回到原地。這裡釘的是:認出是 CC 之後**真的壓縮**。
+
+        直接釘路由:測試環境沒有真的 session,所以把 `_v2_card_source` 換掉。
         """
+        calls = []
+
+        class _Sess:
+            async def compact(self):
+                calls.append(1)
+                return {"ok": True, "message": "已送出壓縮指令"}
+
+        class _Reg:
+            def get(self, name):
+                return _Sess()
+
         orig = bridge._v2_card_source
-        bridge._v2_card_source = lambda sid: ("cc", "Pocket-Main")
+        bridge._v2_card_source = lambda sid: ("cc2", "Pocket-Main")
         try:
-            with self.assertRaises(bridge.HTTPException) as cm:
-                asyncio.run(bridge.v2_session_compact("claude_code:Pocket-Main", _Req()))
+            with patch.object(bridge.cc_sdk, "enabled", lambda: True), \
+                 patch.object(bridge.cc_sdk, "registry", lambda: _Reg()):
+                out = asyncio.run(bridge.v2_session_compact(
+                    "claude_code:Pocket-Main", _Req()))
         finally:
             bridge._v2_card_source = orig
-        self.assertEqual(cm.exception.status_code, 409)
-        self.assertIn("ccsessions", cm.exception.message)
+        self.assertEqual(calls, [1], "沒真的壓縮 = 使用者按了沒反應")
+        self.assertTrue(out["started"])
 
 
 if __name__ == "__main__":

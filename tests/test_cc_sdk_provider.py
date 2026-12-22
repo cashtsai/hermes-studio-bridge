@@ -1095,11 +1095,9 @@ class TestCcIdResolvesToCc2(CC2Base):
     —— 解析不到就 404,使用者看到「列表上有、點進去說找不到」,**比完全看不到
     更糟**。
 
-    ⚠️ P6 批次註記(2026-12-22):`_v2_card_source` 裡的 tmux 分支**還在**,
-    它要跟 v2 門面(`/app/v2/sessions` 的 CC 列、console-remote 的 pane 守門)
-    同一批拆 —— 先拆這裡會變成「v2 列得出來、點進去 404」。所以下面那條撞名
-    測試留著。退休的只有 `CC_LIST_INCLUDES_CC2` 這個旗標:它若還有分流作用,
-    清 plist 的人會把整個 CC 分頁關掉。
+    ⚠️ P6(2026-12-22):tmux 分支與 `CC_LIST_INCLUDES_CC2` 旗標都已退役。
+    `claude_code:{name}` 這條相容路徑**不要**為了「統一成 cc2:」而拿掉 ——
+    它是 app 零改動的支點(app 對 CC 卡片一律送 `claude_code:<name>`)。
     """
 
     def test_claude_code_id_falls_through_to_cc2(self):
@@ -1116,17 +1114,16 @@ class TestCcIdResolvesToCc2(CC2Base):
             self.assertEqual(bridge._v2_card_source("claude_code:r2c"),
                              ("cc2", "r2c"))
 
-    def test_tmux_conf_row_still_wins_until_b5(self):
-        """⚠️ 過渡態:conf 列還在時仍由它勝出(見 class docstring)。
+    def test_leftover_conf_row_no_longer_shadows_cc2(self):
+        """殘留的 conf 列不准再搶路由。
 
-        這條與 `_cc_backend()`(已經是 cc2-only)**刻意不同步** —— 寫入面先走、
-        卡片流後走,是為了不讓 v2 出現「列得出來、點進去 404」。B5 拆掉 conf
-        層時這條測試要一起刪。"""
+        清不乾淨的 `sessions.conf` 若還能贏,活著的 cc2 session 會被導進一條
+        死路(12-21 shan-ops 實案的反向版)。"""
         cc_sdk.registry().ensure("dup2", workdir=_TMP)
         with patch.object(bridge, "_cc_conf_rows",
                           lambda: [("dup2", "/tmp/y", "1")]):
             self.assertEqual(bridge._v2_card_source("claude_code:dup2"),
-                             ("cc", "dup2", "/tmp/y"))
+                             ("cc2", "dup2"))
 
     def test_unknown_name_still_404(self):
         with patch.object(bridge, "_cc_conf_rows", lambda: []):
