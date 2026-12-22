@@ -15927,6 +15927,20 @@ async def app_v1_terminal(websocket: WebSocket):
     home = os.path.expanduser("~")
     env = dict(os.environ)
     env["TERM"] = "xterm-256color"
+    # launchd **不給** LANG/LC_*(2026-12-22 查證:plist 零個、現役行程的環境也
+    # 零個),而 tmux client 在**啟動那一瞬間**就依 LC_ALL>LC_CTYPE>LANG 決定
+    # 要不要進 UTF-8 模式。沒有 → `#{client_utf8}` = 0:中文輸出壞掉,而且
+    # **全形字被當成一欄寬**算 —— 換行位置與 tmux 狀態列整個錯位。
+    # 使用者 zsh 啟動檔後來補的 LANG 救不了,tmux 早就決定完了。
+    # 實測(同一套 pty+setsid+TIOCSCTTY 流程,獨立 socket):
+    #   無 LANG            → client_utf8=0,狀態列 `22-Dec-26`
+    #   LANG=zh_TW.UTF-8  → client_utf8=1,狀態列 `22-12月-26`(補白寬度也變)
+    # 只在三個都沒設定時才補:明確設過的 locale 要尊重(別人刻意設 C 或日文的
+    # 情況不該被我們蓋掉)。預設取機主語言,理由同 `STT_LANG_DEFAULT`
+    # 「bridge 的正確預設就是機主的語言」;非中文環境用 POCKET_TERMINAL_LANG 覆寫。
+    if not any(env.get(k) for k in ("LC_ALL", "LC_CTYPE", "LANG")):
+        env["LANG"] = os.environ.get("POCKET_TERMINAL_LANG") or "zh_TW.UTF-8"
+    env.pop("POCKET_TERMINAL_LANG", None)     # 同為 bridge-internal,不洩進 shell
     env.pop("POCKET_TERMINAL_ENABLED", None)  # bridge-internal, don't leak into the shell
 
     # tmux-backed so the shell survives WS disconnects: reconnecting with the
@@ -28190,6 +28204,29 @@ cc_sdk.configure(log=_log_event,
                  # 回合收尾掃卡掛附件(agent 產的影片/PDF/圖 → 可點下載)。
                  # 與 tmux CC 走同一支 `_media_attach_cards`。
                  media_attach=_schedule_media_attach)
+
+
+@app.on_event("shutdown")
+async def _cc2_shutdown():
+    """cc2 唯一需要的關機動作:收掉 CLI 子行程、**保留** in_flight。
+
+    SDK 的 `claude` 是 bridge 的子行程,而 macOS 不會因為父行程死掉就收掉它
+    —— 放著不管 = 孤兒 agent 繼續跑,而且它的審批管道(`can_use_tool`)已經
+    隨 bridge 一起死了。(2026-12-22 現場剛好踩到同一個形狀:一支
+    `claude --resume … --remote-control` 的父行程沒了,它變成 launchd 的孤兒,
+    抱著對話不放把整條 Pocket-Main 卡死 5 小時。)
+
+    用 `cc_sdk._REG` 而不是 `registry()`:後者會在關機當下現 load 一份 state
+    出來 —— 沒必要,而且多一個失敗面。cc2 沒被用過就直接跳過。
+    整段 fail-safe:關機路徑上拋例外只會讓 uvicorn 收攤變難看,不值得。
+    """
+    reg = getattr(cc_sdk, "_REG", None)
+    if reg is None:
+        return
+    try:
+        await reg.shutdown()
+    except Exception as e:  # noqa: BLE001
+        _log_exc("_cc2_shutdown", e, expected=True)
 
 
 @app.get("/app/v2/cc2/{name}/history")
