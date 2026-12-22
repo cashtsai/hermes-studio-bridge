@@ -95,6 +95,29 @@ def state_path() -> str:
         os.environ.get("CC_SDK_STATE", "") or "~/.pocket/cc-sdk-sessions.json")
 
 
+def max_buffer_size() -> int:
+    """SDK stdio 讀取器對**單一一則 JSON 訊息**的位元組上限。
+
+    SDK 預設只有 1 MiB(`_DEFAULT_MAX_BUFFER_SIZE`),而我們根本沒傳過這個值
+    —— 於是任何一則大訊息都會把整條 session 打斷成
+    `CLIJSONDecodeError: JSON message exceeded maximum buffer size`。
+    1 MiB 有多容易破:**一張手機截圖**讀進對話就是 base64,一張就到了
+    (2026-12-22 現場踩到,連帶把當時正在跑的回合打斷)。檔案讀取、長指令
+    輸出、工具回傳的圖也都算。
+
+    這與 Codex 那條是同一個坑的兩種形態 —— `acp_client.ACP_STREAM_LIMIT`
+    早就因為「含截圖的大回應撐爆 stdio reader → 卡死」放到 128 MiB。
+    這裡對齊同一個數字,理由與慣例都一致。
+
+    注意這是**上限**不是預先配置:平常不會多吃記憶體,只是不再於 1 MiB
+    處把對話打斷。
+    """
+    try:
+        return int(os.environ.get("CC_SDK_MAX_BUFFER", "") or 128 * 1024 * 1024)
+    except ValueError:
+        return 128 * 1024 * 1024
+
+
 def approval_timeout() -> float:
     """can_use_tool 等決議的上限秒數。110s < CLI 端 stdio 審批的預設逾時,
     先於上游放棄 → 我們能保證送回明確 deny(fail-closed,鏡像 Cindy)。"""
@@ -1137,11 +1160,22 @@ class CCSdkSession:
                 # 下面的 busy=False / queue drain 全都不會執行,session 就
                 # 永遠停在「回覆中」(D7)。這個數字不值得那個風險。
                 pass
+            # 關機中的判準有**兩種形狀**,兩種都算「這回合沒跑完」:
+            #   ① `cancelled` —— 事件圈收攤把 task 取消掉(硬收)。
+            #   ② `registry.shutting_down` —— bridge 的 shutdown 掛鉤**主動**
+            #      收掉 client(軟收)。這時 `receive_response()` 會因為連線被
+            #      斷而拋例外,走的是上面的 `except Exception` 分支,
+            #      `cancelled` **是 False**。
+            # 只看 ①(原本的寫法)的話,軟收會被當成「回合正常結束」→ 下面
+            # 清掉 in_flight + save → state 檔裡什麼都沒有 → 重啟後
+            # load() 的「被中斷」說明卡**不會出現**,中斷又被無聲吞掉
+            # —— 正是 2026-12-21 P2 修掉的那個洞原地復活。
+            shutting = cancelled or self.registry.shutting_down
             # 回合完成推播 —— tmux 有、cc2 原本完全沒有,背景跑完使用者不會知道。
             # 掛鉤由 bridge 注入(cc_sdk 不 import bridge);fail-safe:推播壞掉
-            # 絕不影響回合收尾。被取消(= 關機中)不推:回合沒有完成,
+            # 絕不影響回合收尾。關機中不推:回合沒有完成,
             # 推「完成」是謊報,而且重啟後 load() 會出中斷說明卡。
-            if TURN_END_PUSH is not None and not self.archived and not cancelled:
+            if TURN_END_PUSH is not None and not self.archived and not shutting:
                 try:
                     TURN_END_PUSH(self.name, self.digest.last_assistant_text())
                 except Exception as e:  # noqa: BLE001
@@ -1149,12 +1183,14 @@ class CCSdkSession:
                          error=str(e)[:160])
             self.busy = False
             self._task = None
-            # 關機取消時:保留 in_flight_prompt、不 save、不 drain 佇列。
+            # 關機時:保留 in_flight_prompt、不 save、不 drain 佇列。
             # state 檔維持回合起點那一份(in_flight + queued 都在),重啟後
             # load() 據它誠實重建;此刻 save 反而會把 busy=False 的空
-            # in_flight 蓋上去。(**不可以用 return 跳出** —— finally 裡的
-            # return 會吞掉正在上拋的 CancelledError。)
-            if not cancelled:
+            # in_flight 蓋上去。佇列也**不准** drain —— 關機中放行下一則只會
+            # 生出第二個半途而廢的回合,而且它的 in_flight 會蓋掉第一則。
+            # (**不可以用 return 跳出** —— finally 裡的 return 會吞掉正在
+            # 上拋的 CancelledError。)
+            if not shutting:
                 self.in_flight_prompt = ""
                 self.registry.save()
                 if self.queue:                  # turn 結束 → 放行下一則
@@ -1256,6 +1292,8 @@ class CCSdkSession:
             include_partial_messages=True,
             resume=self.sdk_session_id or None,
             can_use_tool=self._can_use_tool,
+            # 沒傳的話吃 SDK 的 1 MiB 預設 —— 一張截圖就破(見 max_buffer_size)。
+            max_buffer_size=max_buffer_size(),
         )
         client = sdk.ClaudeSDKClient(options=opts)
         await client.connect()
@@ -1848,6 +1886,10 @@ class CCSdkRegistry:
         self.sessions: dict[str, CCSdkSession] = {}
         self.pending_approvals: dict[str, dict] = {}   # aid → waiter
         self._loaded = False
+        # bridge 的 shutdown 掛鉤會把它設 True。語意 =「接下來所有回合收尾都算
+        # 『沒跑完』」—— `_run_turn_safe` 的 finally 靠它決定不要清 in_flight
+        # (見那裡的 `shutting`)。
+        self.shutting_down = False
 
     # ── 持久化 ──
 
@@ -1962,6 +2004,41 @@ class CCSdkRegistry:
         except Exception as e:  # noqa: BLE001
             _log("cc2_state_save_failed", error=type(e).__name__,
                  error_message=str(e)[:200])
+
+    # ── 關機 ──
+
+    async def shutdown(self, timeout: float = 5.0) -> dict:
+        """bridge 關機:收掉所有 cc2 client,但**保留** in_flight。
+
+        為什麼要主動收:SDK 的 `claude` 是 bridge 的子行程,而 macOS **不會**
+        因為父行程死掉就收掉它。放著不管 = 孤兒 agent 繼續跑,而且它的審批
+        管道(`can_use_tool` callback)已經隨 bridge 一起死了 —— 一個沒人能
+        批准、也沒人看得到的 agent 還在改檔案,比乾淨停掉危險得多。
+
+        為什麼**不**在這裡 interrupt / 清 in_flight:見 `_run_turn_safe` 的
+        `shutting`。`interrupt()` 會讓回合「正常結束」→ 清掉 in_flight + save
+        → 重啟後「被中斷」說明卡消失(= 2026-12-21 P2 那個洞復活)。這支只
+        斷連線,讓回合走 `except` 分支收尾,而 `shutting_down` 保住證據。
+        被中斷那一輪**不自動重送**(工具副作用可能已執行一半),維持 P2 的拍板。
+
+        逾時保護是刻意的:關機掛鉤卡住 → `bootout` 拖著不放 → 正是紅線 8
+        那起「bootout 成功、bootstrap 沒接上」事故的形狀。寧可漏收也不卡住。
+        """
+        self.shutting_down = True
+        live = [s for s in self.sessions.values() if s.client is not None]
+        if not live:
+            _log("cc2_shutdown", sessions=0, timed_out=False)
+            return {"torn_down": 0, "timed_out": False}
+        timed_out = False
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(s._teardown_client() for s in live),
+                               return_exceptions=True),
+                timeout=timeout)
+        except asyncio.TimeoutError:
+            timed_out = True
+        _log("cc2_shutdown", sessions=len(live), timed_out=timed_out)
+        return {"torn_down": len(live), "timed_out": timed_out}
 
     # ── session CRUD ──
 
