@@ -279,6 +279,9 @@ _RC_IDLE_GRACE_S = float(os.environ.get("POCKET_CC2_RC_IDLE_GRACE", "") or 10)
 _RC_HANDBACK_HOLD_WAIT_S = 0.5   # 歸還時等自己的持有登記消失的單步間隔
 _RC_CLI = os.path.expanduser(os.environ.get("POCKET_CC2_RC_CLI", "")
                              or "~/.local/bin/claude")
+_RC_NANNY = str(os.environ.get("POCKET_CC2_RC_NANNY", "1")).strip() != "0"
+_RC_NANNY_INTERVAL_S = float(
+    os.environ.get("POCKET_CC2_RC_NANNY_INTERVAL", "") or 60)
 
 
 def _holder_cmdline(pid: int) -> str:
@@ -392,6 +395,63 @@ def _rc_cleanup_wrappers(sid: str, name: str) -> None:
                     pass
     except Exception as e:  # noqa: BLE001
         _log("cc2_rc_wrapper_cleanup_failed", session=name, error=str(e)[:120])
+
+
+def rc_nanny_sweep() -> list:
+    """掃一輪 registry:閒置且無人持有的 session 補拉 RC;回傳補拉名單。
+
+    為什麼需要保母(12-22 一天三類實戰,ccsess/launchd 退役後的空窗):
+      ① RC 行程被外力收掉(宿主退場的子孫樹株連、RC 自死懸案)沒人補;
+      ② bridge 重啟把 `_rc_reclaimed` 洗掉 → 歸還流程永遠不再觸發;
+      ③ session 這輪 runtime 沒跑過回合 → 從來不會進歸還流程。
+    歸還流程(_rc_handback_after_delay)照舊負責「回合剛結束」的快路徑;
+    保母是週期安全網。兩邊同一個前提 —— 無人持有才 spawn:
+    搶先者的持有登記一出現,另一邊自動縮手,不會雙 RC。
+    """
+    spawned: list = []
+    if not (_RC_AUTOSWAP and _RC_NANNY):
+        return spawned
+    live = _live_session_ids()
+    for name, sess in list(getattr(registry(), "sessions", {}).items()):
+        try:
+            sid = getattr(sess, "sdk_session_id", "") or ""
+            if (not sid or getattr(sess, "archived", False) or sess.busy
+                    or sess.queue or sess.client is not None):
+                continue
+            t = getattr(sess, "_rc_handback_task", None)
+            if t is not None and not t.done():
+                continue              # 歸還在途,讓快路徑做
+            if sid in live:
+                continue              # 有人持有(RC/終端機/自己的 client)
+            if _rc_holder(sid, name):
+                continue              # RC 剛拉起、登記還沒落地
+            tp = transcript_path(sess)
+            if not tp or not os.path.exists(tp):
+                continue              # 沒 transcript,resume 必炸 → 不無限重拉
+            sess._spawn_rc()
+            _log("cc2_rc_nanny_spawn", session=name)
+            spawned.append(name)
+        except Exception as e:  # noqa: BLE001
+            _log("cc2_rc_nanny_error", session=str(name), error=str(e)[:120])
+    return spawned
+
+
+async def rc_nanny_loop() -> None:
+    """RC 保母常駐迴圈,bridge startup 掛起。
+
+    活在 bridge 行程裡、與 bridge 同生共死 —— 取代 12-22 過渡期丟在 /tmp
+    的 swap-main/poller 臨時腳本(宿主退場會株連子孫、重開機即蒸發,
+    都是當天實際翻過的車)。先睡再掃:啟動當下各 session 還在載入/重連,
+    60s 後的第一輪自然把「重啟遺孤」全部接回官方 app。
+    """
+    while True:
+        try:
+            await asyncio.sleep(_RC_NANNY_INTERVAL_S)
+            rc_nanny_sweep()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _log("cc2_rc_nanny_loop_error", error=str(e)[:160])
 
 
 def newest_session_for(workdir: str) -> str:
