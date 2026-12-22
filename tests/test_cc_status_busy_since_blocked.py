@@ -281,16 +281,33 @@ class ModelFieldTest(_Harness):
         self.assertEqual(self.status().get("model"), "claude-sonnet-4-6")
 
 
-class ModelPinWriteOnSwitchTest(unittest.TestCase):
-    """live /model 切換成功後要**寫回 pin** —— 否則 status 永遠讀到 spawn 時
-    的舊值(修的另一半),而且 session 重啟會彈回 spawn 預設模型。"""
+class ModelSwitchPersistsTest(unittest.TestCase):
+    """模型切換成功後要**落地** —— 否則 status 永遠讀到舊值(修的另一半),
+    而且 session 重啟會彈回預設模型。
 
-    def test_set_model_endpoint_writes_pin(self):
+    ⚠️ P6(2026-12-22):原本釘的是 tmux 路徑「切完要寫 `~/.config/ccsess/model`
+    的 pin」。那條路連同 `/model` 打進 TUI 整支刪了,約束本身沒退休 —— cc2 的
+    落地點是 registry(`apply_runtime_settings` 結尾的 `self.registry.save()`),
+    這裡改釘那一處。"""
+
+    def test_apply_runtime_settings_saves_the_registry(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "cc_sdk.py"), encoding="utf-8") as f:
+            src = f.read()
+        i = src.index("async def apply_runtime_settings(")
+        j = src.index("\n    async def ", i + 10)
+        self.assertIn("self.registry.save()", src[i:j],
+                      "切了模型/模式卻不落地 = 重啟彈回舊值")
+
+    def test_v1_model_endpoint_goes_through_it(self):
+        """v1 `/ccsessions/{name}/model` 必須走同一支轉接,不可以自己改欄位
+        (自己改 = 繞過落地那一步,就是上面那個 bug 的復發形狀)。"""
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "bridge.py"), encoding="utf-8") as f:
             src = f.read()
-        # 成功回傳前有落 pin 的呼叫(別讓它變成只回 ok 卻不持久)。
-        self.assertIn("_cc_write_model_pin(name, model)", src)
+        i = src.index('@app.post("/ccsessions/{name}/model")')
+        j = src.index("\n\n\n", i)
+        self.assertIn("_v2_cc2_model_compat(name, request)", src[i:j])
 
 
 class CodexTurnStartedAtTest(unittest.TestCase):

@@ -257,9 +257,13 @@ class OnboardingFlowTests(unittest.IsolatedAsyncioTestCase):
             path = "/app/v2/sessions/claude_code:qa-onboarding"
             unauthorized = await client.get("/ccsessions/qa-onboarding/status")
             self.assertEqual(unauthorized.status_code, 401)
+            # ⚠️ P6(2026-12-22):`/ccsessions/{name}/status` 不再回 pane 上的
+            # prompt —— 那支改成只讀 cc2 registry,而這個 fixture 是 tmux 年代的
+            # 確認框。「這個框要讓使用者看得到、而且只能取消」這條約束**沒有**
+            # 退休,它現在由下面的卡片流與 /approve 契約守著(同一組斷言)。
             status = await client.get("/ccsessions/qa-onboarding/status", headers=auth)
-            self.assertEqual(status.status_code, 200)
-            self.assertEqual(status.json()["prompt"]["semantic"], "notice")
+            self.assertEqual(status.status_code, 404,
+                             "非 cc2 的名字在 status 應該是 404,不是半套舊形狀")
             seqs = []
             for _ in range(3):
                 snap = await client.get(path + "/cards", headers=auth)
