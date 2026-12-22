@@ -123,15 +123,34 @@ class DiagramAssetTests(unittest.TestCase):
                 # 掛在 index.html = 每次開頁都付。必須惰性。
                 self.assertNotIn(name, html)
 
-    def test_not_precached_but_the_decision_is_written_down(self):
+    def test_not_precached_but_cached_after_first_use(self):
+        """開頁成本零、離線仍可用 —— 兩者都要,靠的是 cache-on-first-use。
+
+        2026-12-23 改:原本只是「不 precache」,代價是離線時圖表與數學式
+        **永遠**退回純文字(即使上線時已經看過一百張圖)。現在第一次真的用到
+        才下載,下載成功就留在 SHELL 快取裡,之後含離線都從快取拿。
+        """
         sw = (_CONSOLE / "sw.js").read_text(encoding="utf-8")
         assets = _body(sw, "const ASSETS", "].map(")
         for name in ("mermaid.min.js", "katex.min.js"):
             with self.subTest(asset=name):
                 self.assertNotIn(name, assets,
                                  "進了 precache → 每個人一開 console 就先付 3 MB")
-        # 「沒進名單」與「忘了加」在程式碼上長得一樣 → 決定要寫下來。
-        self.assertIn("mermaid", sw, "sw.js 沒交代為什麼不收這兩支")
+        lazy = _body(sw, "const LAZY_ASSETS", "function isLazyAsset")
+        for name in ("mermaid.min.js", "katex.min.js", "katex.min.css"):
+            with self.subTest(lazy=name):
+                self.assertIn(name, lazy, "沒被 cache-on-first-use 收進去")
+        self.assertIn("KaTeX_", lazy, "20 支字型沒被涵蓋 → 離線時數學式變方塊")
+        # 真的有寫進快取,不只是比對路徑而已。
+        self.assertIn("cache.put(req, res.clone())", sw)
+        # 只留成功的回應 —— 把 404 寫進快取等於把壞掉的狀態變成永久的。
+        self.assertIn("res.ok", sw)
+        # 放在 SHELL 快取 → 版號一跳,上游檔跟著失效重抓(否則升級 mermaid
+        # 之後舊使用者會永遠拿到舊的那支,而且完全沒有徵兆)。
+        version = re.search(r"pocket-console-shell-v(\d+)", sw)
+        self.assertIsNotNone(version)
+        self.assertGreaterEqual(int(version[1]), 34,
+                                "sw 的快取行為改了但 SHELL 版號沒動")
 
     def test_loaders_degrade_to_plain_text(self):
         """載不到就 resolve(null)、不是 reject —— 呼叫端不該為了「圖畫不出來」

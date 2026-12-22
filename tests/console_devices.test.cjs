@@ -34,6 +34,11 @@ function harness() {
     localStorage: {setItem() {}, removeItem() {}},
     sessionStorage: {removeItem() {}},
     LOGOUT_EVENT: 'x', TOKEN_KEY: 'y',
+    // 語音同意列的兩個協作者住在 app.js 的另一段(P3-2)。預設「這個瀏覽器
+    // 沒有語音辨識」→ 整列不出現,大部分斷言不必理會它;要測那一列的
+    // 測試自己覆寫。
+    speechCtor: () => null,
+    voiceConsented: () => false,
   });
   // esc / clipText 是出貨真函式,一起載進來(別在測試裡重打一份轉義器 ——
   // 重打的那份不會跟著被改壞)。
@@ -162,6 +167,32 @@ test('沒有任何憑證時說得出「為什麼可能是空的」', () => {
   c.renderDevicesPanel();
   assert.match(body.html, /沒有任何已配對/);
   assert.match(body.html, /BRIDGE_TOKEN/);     // 主 token 進來時自己本來就不在表裡
+});
+
+// ───────────────────────── 語音同意列 ─────────────────────────
+test('瀏覽器沒有語音辨識時,同意列整列不出現', () => {
+  const {c} = harness();
+  assert.equal(c.voiceConsentRowHtml(), '');
+});
+
+test('有語音辨識但還沒同意:列出現、但沒有「取消同意」可按', () => {
+  const {c} = harness();
+  c.speechCtor = () => function () {};
+  const html = c.voiceConsentRowHtml();
+  assert.match(html, /語音輸入/);
+  assert.match(html, /未同意/);
+  assert.match(html, /會先問你一次/);
+  assert.doesNotMatch(html, /data-voice-revoke/);
+});
+
+test('同意過之後:列講明音訊會送到哪裡,而且撤回得了', () => {
+  const {c} = harness();
+  c.speechCtor = () => function () {};
+  c.voiceConsented = () => true;
+  const html = c.voiceConsentRowHtml();
+  assert.match(html, /已同意外送/);
+  assert.match(html, /Google|伺服器/);
+  assert.match(html, /data-voice-revoke="1"/);
 });
 
 test('讀取失敗時面板說失敗,不是裝成空清單', () => {

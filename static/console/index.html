@@ -64,6 +64,28 @@
 
   <!-- 已配對裝置／憑證(工單 #30 P3-1)。撤銷是不可逆的,所以面板裡要看得到
        「這一列是誰、什麼時候配的、最後一次用是什麼時候」才敢按。 -->
+  <!-- 語音輸入的事前同意(工單 #30 P3-2 追補,2026-12-23)。瀏覽器內建的
+       辨識是把音訊送到廠商伺服器做的 —— 這件事不該只寫在按鈕的 title 上,
+       第一次按下去之前要明白地問一次。 -->
+  <dialog id="voice-consent" class="usage-panel" aria-labelledby="voice-consent-title">
+    <header class="usage-head">
+      <h2 id="voice-consent-title">語音輸入會把你說的話送出這台電腦</h2>
+    </header>
+    <div class="usage-body voice-consent-body">
+      <p>Console 不會自己做語音辨識。按下麥克風之後，<strong>瀏覽器會把麥克風收到的音訊送到它自己的辨識服務</strong>（Chrome 是 Google 的伺服器）轉成文字，再交回這個頁面。</p>
+      <ul>
+        <li>辨識<strong>不是</strong>在這台電腦上做的，也不經過你的 bridge。</li>
+        <li>Console 是這台機器的鑰匙 —— <strong>別對著它唸密碼、token 或配對碼</strong>。</li>
+        <li>隨時可以在「已配對的裝置與憑證」面板裡取消同意。</li>
+      </ul>
+      <p class="dev-note">不同意也完全不影響其他功能，只是麥克風那顆鈕不會動作。</p>
+      <div class="dev-confirm-acts">
+        <button type="button" id="voice-consent-ok" class="btn btn-primary">我了解，開始聆聽</button>
+        <button type="button" id="voice-consent-cancel" class="btn-ghost">不要用語音輸入</button>
+      </div>
+    </div>
+  </dialog>
+
   <dialog id="devices-panel" class="usage-panel" aria-labelledby="devices-title">
     <header class="usage-head">
       <h2 id="devices-title">已配對的裝置與憑證</h2>

@@ -1142,3 +1142,15 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 .md-math{font-size:1em;}
 .md-math-block{display:block;margin:10px 0;overflow-x:auto;overflow-y:hidden;}
 .md-math-block .katex-display{margin:0;}
+
+/* ── 語音輸入的事前同意框(工單 #30 P3-2 追補)──────────────────────
+   這個框的工作是「把後果講清楚」,所以它的清單要像條款一樣讀得下去:
+   行高放寬、重點用語意色,不要擠成一團讓人直接按過去。 */
+.voice-consent-body p{margin:0 0 10px;font-size:13px;line-height:1.75;}
+.voice-consent-body ul{margin:0 0 12px;padding-inline-start:20px;
+  font-size:13px;line-height:1.75;}
+.voice-consent-body li{margin:0 0 4px;}
+.voice-consent-body strong{color:var(--amber);}
+.voice-consent-body .dev-note{margin-bottom:14px;}
+/* 同意列不是一台裝置,不要讓它看起來像可以撤銷的憑證。 */
+.dev-voice{border-top:1px solid var(--line);margin-top:4px;}

@@ -3501,7 +3501,26 @@ function renderDevicesPanel() {
   }
   el.innerHTML = '<p class="dev-note">撤銷會把那顆憑證從主機上刪掉，' +
     '不可復原；對方要重新掃配對 QR 才能再連進來。</p>' +
-    devicesPanel.rows.map(deviceRowHtml).join("");
+    devicesPanel.rows.map(deviceRowHtml).join("") + voiceConsentRowHtml();
+}
+
+// 語音輸入的同意狀態。放在這個面板是因為它就是這個 console 的隱私/安全面 ——
+// 「我同意過什麼、要去哪裡收回」應該和「哪些裝置連得進來」在同一頁。
+// 瀏覽器根本沒有語音辨識時整列不出現(不存在的授權不需要被管理)。
+function voiceConsentRowHtml() {
+  if (!speechCtor()) return "";
+  const on = voiceConsented();
+  return '<div class="dev-row dev-voice"><div class="dev-main">' +
+    '<div class="dev-name">語音輸入' +
+    (on ? '<span class="dev-tag dev-tag-me">已同意外送</span>'
+        : '<span class="dev-tag">未同意</span>') + "</div>" +
+    '<div class="dev-meta">' + (on
+      ? "按麥克風時，瀏覽器會把音訊送到它自己的辨識服務（Chrome 是 Google 的伺服器）轉文字。"
+      : "第一次按麥克風時會先問你一次；在那之前不會開啟麥克風。") +
+    "</div></div><div class=\"dev-act\">" +
+    (on ? '<button type="button" class="btn-ghost" data-voice-revoke="1" ' +
+          'title="之後按麥克風會重新問一次">取消同意</button>' : "") +
+    "</div></div>";
 }
 
 // 撤銷。自己那一列由 UI 擋一次(confirmSelf),伺服器再擋一次 —— 即使
@@ -3551,6 +3570,11 @@ function wireDevicesPanel() {
     devicesPanel.confirmSelf = ""; void loadDevices();
   });
   $("devices-body")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-voice-revoke]")) {
+      setVoiceConsent(false);
+      toast("已取消語音輸入的同意");
+      return;
+    }
     const cancel = e.target.closest("[data-dev-cancel]");
     if (cancel) { devicesPanel.confirmSelf = ""; renderDevicesPanel(); return; }
     const go = e.target.closest("[data-dev-confirm]");   // 不叫 confirm:別遮蔽全域 confirm()
@@ -3806,6 +3830,12 @@ async function renderMath(root) {
 //     伺服器辨識 —— Console 是私人控制台,使用者有權在按下去之前就知道這件
 //     事,而不是事後在隱私權政策裡讀到。
 const VOICE_LANG_KEY = "pocket-console-voice-lang";
+// 事前同意(2026-12-23 追補)。原本只把「語音會送到廠商伺服器」寫在按鈕的
+// title 上 —— 那是**事後**才讀得到的位置:滑鼠停在鈕上才會出現,而按鈕的人
+// 通常直接按下去。Console 是一台機器的鑰匙,這種外送在第一次發生之前要明白
+// 問一次,而且要可以撤回(撤回入口在「已配對的裝置與憑證」面板,
+// 那裡本來就是這個 console 的隱私/安全面)。
+const VOICE_CONSENT_KEY = "pocket-console-voice-consent";
 const VOICE_LANGS = [
   {code: "zh-TW", label: "中文", short: "中"},
   {code: "en-US", label: "English", short: "EN"},
@@ -3823,6 +3853,29 @@ const MIC_TITLE_IDLE = "語音輸入（辨識由瀏覽器處理，Chrome 會把�
 function speechCtor() {
   try { return window.SpeechRecognition || window.webkitSpeechRecognition || null; }
   catch (_) { return null; }
+}
+
+function voiceConsented() {
+  try { return localStorage.getItem(VOICE_CONSENT_KEY) === "1"; } catch (_) { return false; }
+}
+function setVoiceConsent(on) {
+  try {
+    if (on) localStorage.setItem(VOICE_CONSENT_KEY, "1");
+    else localStorage.removeItem(VOICE_CONSENT_KEY);
+  } catch (_) {}
+  renderVoiceBar();
+  if (!on && voice.active) voiceStop();   // 撤回同意就當場停止聆聽
+  if ($("devices-panel")?.open) renderDevicesPanel();
+}
+
+// 麥克風鈕真正呼叫的入口:沒同意過就先問,不要先開麥克風。
+function voiceRequest() {
+  if (voice.active) { voiceStop(); return; }
+  if (voiceConsented()) { voiceStart(); return; }
+  const dlg = $("voice-consent");
+  if (!dlg) return;                        // 對話框不在 → 寧可不啟動
+  if (!dlg.open) dlg.showModal();
+  $("voice-consent-ok")?.focus();
 }
 
 function voiceLangInfo(code) {
@@ -3958,7 +4011,13 @@ function wireVoice() {
   if (!speechCtor()) return;              // 不支援 → 鈕維持 hidden,什麼都不綁
   loadVoiceLang();
   mic.classList.remove("hidden");
-  mic.addEventListener("click", () => { if (voice.active) voiceStop(); else voiceStart(); });
+  mic.addEventListener("click", voiceRequest);
+  $("voice-consent-ok")?.addEventListener("click", () => {
+    $("voice-consent").close();
+    setVoiceConsent(true);
+    voiceStart();
+  });
+  $("voice-consent-cancel")?.addEventListener("click", () => $("voice-consent").close());
   $("voice-stop")?.addEventListener("click", voiceStop);
   $("voice-lang")?.addEventListener("click", () => {
     const i = VOICE_LANGS.findIndex(l => l.code === voice.lang);

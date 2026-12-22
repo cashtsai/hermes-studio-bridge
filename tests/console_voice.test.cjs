@@ -30,6 +30,8 @@ function fakeInput(value, caret) {
     classList: {add() {}, remove() {}, toggle() {}},
     textContent: '', title: '',
     setAttribute() {}, addEventListener() {}, focus() {},
+    // <dialog> 的那幾個成員 —— 同意框用得到
+    open: false, showModal() { this.open = true; }, close() { this.open = false; },
   };
 }
 
@@ -38,8 +40,18 @@ function harness({speech = true, stored = null, value = '', caret = null} = {}) 
   const nodes = {input};
   const store = {};
   if (stored) store[stored[0]] = stored[1];
+  // 假的辨識器:記下「到底有沒有被 start 過」—— 同意閘要擋的正是
+  // 「還沒問就先開麥克風」,而那件事只有從這裡看得出來。
+  const recs = [];
   const win = {};
-  if (speech) win.webkitSpeechRecognition = function () { return {}; };
+  if (speech) {
+    win.webkitSpeechRecognition = function () {
+      const rec = {started: 0, stopped: 0, lang: '',
+                   start() { this.started++; }, stop() { this.stopped++; }};
+      recs.push(rec);
+      return rec;
+    };
+  }
   const c = vm.createContext({
     window: win,
     $: (id) => (nodes[id] = nodes[id] || fakeInput('')),
@@ -51,13 +63,15 @@ function harness({speech = true, stored = null, value = '', caret = null} = {}) 
     localStorage: {
       getItem: (k) => (k in store ? store[k] : null),
       setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
     },
     setTimeout: () => {},
   });
   vm.runInContext(section('function clipText(', 'function toast('), c);
   vm.runInContext('function draftFor(id){ if(!drafts.has(id)) drafts.set(id,{text:""}); return drafts.get(id); }', c);
-  vm.runInContext(VOICE + '\nglobalThis.voice = voice;\nglobalThis.VOICE_LANGS = VOICE_LANGS;', c);
-  return {c, nodes, store};
+  vm.runInContext(VOICE + '\nglobalThis.voice = voice;\nglobalThis.VOICE_LANGS = VOICE_LANGS;' +
+                  '\nglobalThis.VOICE_CONSENT_KEY = VOICE_CONSENT_KEY;', c);
+  return {c, nodes, store, recs};
 }
 
 // ───────────────────────── 支援偵測 ─────────────────────────
@@ -83,6 +97,62 @@ test('有 SpeechRecognition 時才把鈕放出來,而且標題講明語音會送
   c.wireVoice();
   assert.equal(shown, true);
   assert.match(nodes.mic.title, /Google|伺服器/);
+});
+
+// ───────────────────────── 事前同意閘 ─────────────────────────
+test('沒同意過:按麥克風只會開同意框,**不會**開麥克風', () => {
+  const {c, nodes, recs} = harness();
+  c.voiceRequest();
+  assert.equal(recs.length, 0, '還沒問就先把辨識器開起來了');
+  assert.equal(nodes['voice-consent'].open, true, '沒有問');
+  assert.equal(c.voice.active, false);
+});
+
+test('同意過:按麥克風直接開始聆聽,不再問', () => {
+  const {c, recs} = harness({stored: ['pocket-console-voice-consent', '1']});
+  const dlg = c.$('voice-consent');     // 先摸一下讓替身生出來
+  c.voiceRequest();
+  assert.equal(recs.length, 1);
+  assert.equal(recs[0].started, 1);
+  assert.equal(dlg.open, false, '同意過了還再問一次');
+  assert.equal(c.voice.active, true);
+});
+
+test('同意狀態只認得 "1",存了別的東西一律當沒同意', () => {
+  for (const bad of ['0', 'true', 'yes', '']) {
+    const {c, recs} = harness({stored: ['pocket-console-voice-consent', bad]});
+    assert.equal(c.voiceConsented(), false, bad);
+    c.voiceRequest();
+    assert.equal(recs.length, 0, bad);
+  }
+});
+
+test('撤回同意會寫回 storage,下次按又要再問一次', () => {
+  const {c, store, recs} = harness({stored: ['pocket-console-voice-consent', '1']});
+  c.setVoiceConsent(false);
+  assert.equal('pocket-console-voice-consent' in store, false, 'storage 沒清掉');
+  c.voiceRequest();
+  assert.equal(recs.length, 0);
+});
+
+test('聆聽中被撤回同意 → 當場停止', () => {
+  const {c, recs} = harness({stored: ['pocket-console-voice-consent', '1']});
+  c.voiceRequest();
+  assert.equal(c.voice.active, true);
+  c.setVoiceConsent(false);
+  assert.equal(c.voice.active, false, '撤回同意了還在聽');
+  assert.equal(recs[0].stopped, 1);
+});
+
+test('聆聽中再按一次麥克風是停止,不是重新問同意', () => {
+  const {c, recs} = harness({stored: ['pocket-console-voice-consent', '1']});
+  const dlg = c.$('voice-consent');     // 先摸一下讓替身生出來
+  c.voiceRequest();
+  assert.equal(dlg.open, false);
+  c.voiceRequest();
+  assert.equal(c.voice.active, false);
+  assert.equal(dlg.open, false, '停止卻跳出同意框');
+  assert.equal(recs.length, 1, '停止時不該再生一個辨識器');
 });
 
 // ───────────────────────── 接縫空白 ─────────────────────────
