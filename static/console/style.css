@@ -1071,3 +1071,33 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
   border-radius:var(--field-radius);background:var(--panel-2);color:var(--text);
   font:inherit;}
 .tpl-form textarea{font-family:var(--mono);font-size:13px;line-height:1.7;resize:vertical;}
+
+/* ── P3-1 已配對裝置／憑證(工單 #30)──────────────────────────────
+   自己那一列刻意**長得不一樣**(左側一道 accent 條 + 不同底):撤銷是不可逆
+   的,而「哪一列是我自己」是這個面板上唯一一個按錯就會把自己鎖在外面的
+   資訊,不能只靠一枚小標籤。
+   顏色全部引語意 token —— 這塊沒有任何新的寫死色。 */
+.dev-note{margin:0 0 12px;font-size:12px;line-height:1.7;color:var(--faint);}
+.dev-row{display:flex;align-items:flex-start;gap:12px;padding:12px 0;
+  border-top:1px solid var(--line);}
+.dev-row:first-of-type{border-top:0;}
+.dev-row-me{padding-inline:10px;border-radius:var(--field-radius);
+  background:var(--surface-sunken);box-shadow:inset 3px 0 0 var(--accent);
+  border-top-color:transparent;}
+.dev-main{flex:1;min-width:0;}
+.dev-name{display:flex;align-items:center;flex-wrap:wrap;gap:6px;
+  font-size:14px;line-height:1.5;font-weight:600;}
+.dev-tag{padding:1px 7px;border-radius:9999px;font-size:11px;line-height:1.6;
+  font-weight:500;color:var(--dim);background:color-mix(in srgb,var(--dim) 14%,transparent);}
+.dev-tag-me{color:var(--accent);background:color-mix(in srgb,var(--accent) 16%,transparent);}
+.dev-meta{margin-top:3px;font-size:12px;line-height:1.7;color:var(--dim);}
+.dev-dot{padding:0 6px;color:var(--faint);}
+.dev-id{margin-top:2px;font-family:var(--mono);font-size:11px;line-height:1.6;
+  color:var(--faint);}
+.dev-act{flex:none;max-width:min(280px,52%);}
+.dev-revoke{white-space:nowrap;}
+/* 二次確認攤開在列上,不另開一個對話框:後果要與「那一列是誰」同框可見。 */
+.dev-confirm{font-size:12px;line-height:1.7;color:var(--text);}
+.dev-confirm p{margin:0 0 8px;}
+.dev-confirm strong{color:var(--danger);}
+.dev-confirm-acts{display:flex;flex-wrap:wrap;gap:8px;}

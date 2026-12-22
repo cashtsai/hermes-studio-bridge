@@ -36,6 +36,7 @@
     <button type="button" id="usage" class="usage hidden" title="今日用量／花費（點開看拆分）" aria-haspopup="dialog"></button>
     <button id="theme-btn" class="icon-btn theme-btn" title="切換主題（Pocket／White／Dark，同 App）">◑</button>
     <div id="conn" class="conn" title="連線狀態"><span class="dot"></span><span id="conn-text">連線中…</span></div>
+    <button type="button" id="devices-open" class="icon-btn hidden" title="已配對的裝置與憑證" aria-haspopup="dialog" aria-label="已配對的裝置與憑證">🔑</button>
     <button type="button" id="logout" class="btn-ghost">登出這台電腦</button>
   </header>
   <div id="ops-notices" aria-live="polite" aria-relevant="additions"></div>
@@ -59,6 +60,17 @@
       <button id="folder-pick-close" class="icon-btn" type="button" title="關閉" aria-label="關閉">×</button>
     </header>
     <div id="folder-pick-body" class="usage-body"></div>
+  </dialog>
+
+  <!-- 已配對裝置／憑證(工單 #30 P3-1)。撤銷是不可逆的,所以面板裡要看得到
+       「這一列是誰、什麼時候配的、最後一次用是什麼時候」才敢按。 -->
+  <dialog id="devices-panel" class="usage-panel" aria-labelledby="devices-title">
+    <header class="usage-head">
+      <h2 id="devices-title">已配對的裝置與憑證</h2>
+      <button id="devices-refresh" class="icon-btn" type="button" title="重新整理" aria-label="重新整理裝置清單">↻</button>
+      <button id="devices-close" class="icon-btn" type="button" title="關閉" aria-label="關閉">×</button>
+    </header>
+    <div id="devices-body" class="usage-body"></div>
   </dialog>
 
   <dialog id="usage-panel" class="usage-panel" aria-labelledby="usage-title">

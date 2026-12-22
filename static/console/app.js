@@ -3358,6 +3358,202 @@ function maybeNotify(title, body) {
   } catch (_) {}
 }
 
+// ═════════ 已配對裝置／憑證(工單 #30 P3-1)═════════
+// 為什麼要有這一頁:裝置 token 一發出去就沒有任何一個桌面介面看得到它存在。
+// 在別人電腦上開過一次 console-remote,那顆憑證就一直躺在主機的
+// ~/.pocket/device-tokens.json 裡直到過期 —— 機主想撤也沒地方撤。
+//
+// 紅線(交辦單 P3-1):**撤銷只能撤別人;撤自己要二次確認,而且要明寫會登出**。
+// 伺服器端也擋(409 REVOKE_SELF_NEEDS_CONFIRM),所以這裡不是唯一一道閘;
+// 但使用者看得到的那一道必須把後果講白 —— 「確定嗎?」不算把後果講白。
+const devicesPanel = {status: "idle", rows: [], error: "", seq: 0, confirmSelf: ""};
+
+// 相對時間。最後一次使用寫「3 天前」比寫一個完整時戳好判讀,但完整時戳仍
+// 掛在 title 上 —— 要做撤銷這種不可逆決定的人,有時就是要看精確到分鐘。
+function deviceAgo(ts) {
+  const t = Number(ts) || 0;
+  if (!t) return "—";
+  const secs = Math.max(0, Date.now() / 1000 - t);
+  if (secs < 90) return "剛剛";
+  if (secs < 3600) return Math.round(secs / 60) + " 分鐘前";
+  if (secs < 86400) return Math.round(secs / 3600) + " 小時前";
+  if (secs < 86400 * 30) return Math.round(secs / 86400) + " 天前";
+  return new Date(t * 1000).toLocaleDateString();
+}
+function deviceWhen(ts) {
+  const t = Number(ts) || 0;
+  return t ? new Date(t * 1000).toLocaleString() : "";
+}
+
+// UA 原字串又長又沒人讀得完,但它常常是「這列到底是誰」的唯一線索(名字
+// 全都叫 Console 的時候)。所以:猜一個短標籤給人看,原字串留在 title。
+function deviceUaLabel(ua) {
+  const s = String(ua || "");
+  if (!s) return "";
+  const os = /iPhone|iPad|iOS/i.test(s) ? "iOS"
+    : /Android/i.test(s) ? "Android"
+    : /Mac OS X|Macintosh/i.test(s) ? "Mac"
+    : /Windows/i.test(s) ? "Windows"
+    : /Linux/i.test(s) ? "Linux" : "";
+  // Chrome 的 UA 也含 Safari 字樣,Edge 也含 Chrome —— 由窄到寬比對。
+  const app = /Edg\//.test(s) ? "Edge"
+    : /OPR\//.test(s) ? "Opera"
+    : /Firefox\//.test(s) ? "Firefox"
+    : /Chrome\//.test(s) ? "Chrome"
+    : /Safari\//.test(s) ? "Safari" : "";
+  const parts = [os, app].filter(Boolean);
+  return parts.length ? parts.join(" · ") : clipText(s, 32);
+}
+
+async function loadDevices() {
+  const seq = ++devicesPanel.seq;
+  devicesPanel.status = devicesPanel.rows.length ? devicesPanel.status : "loading";
+  renderDevicesPanel();
+  try {
+    const d = await apiJSON("/pair/devices", {cache: "no-store"});
+    if (seq !== devicesPanel.seq) return;
+    const rows = Array.isArray(d.devices) ? d.devices.slice() : [];
+    // 最近用過的排前面;沒 last_seen 的退回 created,兩個都沒有的沉到底。
+    rows.sort((a, b) => (Number(b.last_seen) || Number(b.created) || 0) -
+                        (Number(a.last_seen) || Number(a.created) || 0));
+    devicesPanel.rows = rows;
+    devicesPanel.status = "ready"; devicesPanel.error = "";
+  } catch (err) {
+    if (seq !== devicesPanel.seq) return;
+    devicesPanel.status = "error"; devicesPanel.error = err.message;
+  }
+  renderDevicesPanel();
+}
+
+function openDevicesPanel() {
+  const dlg = $("devices-panel");
+  if (!dlg) return;
+  devicesPanel.confirmSelf = "";          // 每次重開都收掉上次的確認狀態
+  renderDevicesPanel();
+  if (!dlg.open) dlg.showModal();
+  void loadDevices();
+}
+
+function deviceRowHtml(row) {
+  const id = String(row.id || "");
+  const mine = !!row.is_current;
+  const confirming = mine && devicesPanel.confirmSelf === id;
+  const tags = [];
+  if (mine) tags.push('<span class="dev-tag dev-tag-me">這台電腦</span>');
+  if (row.is_remote_console) tags.push('<span class="dev-tag">遠端控制台</span>');
+  else if (row.scope) tags.push('<span class="dev-tag">' + esc(clipText(row.scope, 24)) + '</span>');
+  if (row.account_bound) tags.push('<span class="dev-tag">綁定帳號</span>');
+  const ua = deviceUaLabel(row.user_agent);
+  const meta = [];
+  if (row.platform) meta.push(esc(clipText(row.platform, 20)));
+  if (ua) meta.push('<span title="' + esc(row.user_agent) + '">' + esc(ua) + "</span>");
+  meta.push('配對於 <span title="' + esc(deviceWhen(row.created)) + '">' +
+            esc(deviceAgo(row.created)) + "</span>");
+  meta.push('最後使用 <span title="' + esc(deviceWhen(row.last_seen)) + '">' +
+            esc(deviceAgo(row.last_seen)) + "</span>");
+  if (row.expires) meta.push('到期 <span title="' + esc(deviceWhen(row.expires)) + '">' +
+                             esc(deviceWhen(row.expires)) + "</span>");
+  // 撤銷自己:**不是**一個「確定嗎?」小框,而是把後果整句寫在那一列上。
+  // 「會登出」「要重掃 QR」「不可復原」三件事缺一不可 —— 少講一件,使用者
+  // 就是在沒有資訊的情況下做不可逆的決定。
+  const actions = confirming
+    ? '<div class="dev-confirm" role="alert">' +
+      '<p>這是你現在用的憑證。撤銷之後<strong>這台電腦會立刻登出</strong>，' +
+      '而且無法復原 —— 要重新掃一次配對 QR 才能再進來。</p>' +
+      '<div class="dev-confirm-acts">' +
+      '<button type="button" class="btn btn-danger" data-dev-confirm="' + esc(id) + '">確定撤銷並登出</button>' +
+      '<button type="button" class="btn-ghost" data-dev-cancel="1">取消</button></div></div>'
+    : '<button type="button" class="btn-ghost dev-revoke" data-dev-revoke="' + esc(id) + '"' +
+      (mine ? ' data-dev-self="1" title="撤銷這顆憑證會把這台電腦登出"' : ' title="撤銷這顆憑證"') +
+      ">" + (mine ? "撤銷並登出…" : "撤銷") + "</button>";
+  return '<div class="dev-row' + (mine ? " dev-row-me" : "") + '">' +
+    '<div class="dev-main"><div class="dev-name">' +
+    esc(clipText(row.name || "device", 40)) + tags.join("") + "</div>" +
+    '<div class="dev-meta">' + meta.join("<span class=\"dev-dot\">·</span>") + "</div>" +
+    '<div class="dev-id">憑證 ' + esc(clipText(id, 24)) + "</div></div>" +
+    '<div class="dev-act">' + actions + "</div></div>";
+}
+
+function renderDevicesPanel() {
+  const el = $("devices-body");
+  if (!el) return;
+  if (devicesPanel.status === "error") {
+    el.innerHTML = '<p class="usage-empty">裝置清單讀取失敗：' + esc(devicesPanel.error) + "</p>";
+    return;
+  }
+  if (devicesPanel.status !== "ready") { el.innerHTML = '<p class="usage-empty">讀取中…</p>'; return; }
+  if (!devicesPanel.rows.length) {
+    el.innerHTML = '<p class="usage-empty">目前沒有任何已配對的裝置憑證。' +
+      '（用主 BRIDGE_TOKEN 進來的話，自己這一列本來就不在表裡。）</p>';
+    return;
+  }
+  el.innerHTML = '<p class="dev-note">撤銷會把那顆憑證從主機上刪掉，' +
+    '不可復原；對方要重新掃配對 QR 才能再連進來。</p>' +
+    devicesPanel.rows.map(deviceRowHtml).join("");
+}
+
+// 撤銷。自己那一列由 UI 擋一次(confirmSelf),伺服器再擋一次 —— 即使
+// 前端被繞過,沒帶 confirm_self 也撤不掉自己。
+async function revokeDevice(id, confirmSelf = false) {
+  try {
+    const body = confirmSelf ? {id, confirm_self: true} : {id};
+    const r = await api("/pair/revoke", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    if (r.status === 409) {               // 伺服器要求二次確認 → 攤開那一列
+      devicesPanel.confirmSelf = id; renderDevicesPanel(); return;
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    if (!d.revoked) { toast("那顆憑證已經不在了（可能剛被別處撤掉）"); void loadDevices(); return; }
+    if (confirmSelf) {
+      // 自己的 token 已經不存在了 → **不要**再走 /console/logout(那支會用
+      // 這顆死掉的 token 認證、吃 401,然後畫面卡在「尚未確認登出」)。
+      // 直接清本地並回登入頁;同瀏覽器的其他分頁靠 LOGOUT_EVENT 一起鎖。
+      try {
+        localStorage.setItem(LOGOUT_EVENT, String(Date.now()));
+        localStorage.removeItem(TOKEN_KEY);
+        sessionStorage.removeItem(TOKEN_KEY);
+        sessionStorage.removeItem(LOGOUT_EVENT);
+      } catch (_) {}
+      state.token = null;
+      location.replace("/console?signin=1");
+      return;
+    }
+    toast("已撤銷");
+    devicesPanel.confirmSelf = "";
+    void loadDevices();
+  } catch (err) {
+    toast("撤銷失敗：" + err.message, true);
+  }
+}
+
+function wireDevicesPanel() {
+  const open = $("devices-open");
+  if (!open) return;
+  open.classList.remove("hidden");
+  open.addEventListener("click", openDevicesPanel);
+  $("devices-close")?.addEventListener("click", () => $("devices-panel").close());
+  $("devices-refresh")?.addEventListener("click", () => {
+    devicesPanel.confirmSelf = ""; void loadDevices();
+  });
+  $("devices-body")?.addEventListener("click", (e) => {
+    const cancel = e.target.closest("[data-dev-cancel]");
+    if (cancel) { devicesPanel.confirmSelf = ""; renderDevicesPanel(); return; }
+    const go = e.target.closest("[data-dev-confirm]");   // 不叫 confirm:別遮蔽全域 confirm()
+    if (go) { void revokeDevice(go.dataset.devConfirm, true); return; }
+    const btn = e.target.closest("[data-dev-revoke]");
+    if (!btn) return;
+    if (btn.dataset.devSelf) {            // 自己 → 先攤開後果,不送出
+      devicesPanel.confirmSelf = btn.dataset.devRevoke; renderDevicesPanel();
+      $("devices-body").querySelector("[data-dev-confirm]")?.focus();
+      return;
+    }
+    void revokeDevice(btn.dataset.devRevoke, false);
+  });
+}
+
 async function main() {
   wire();
   if (!(await bootstrap())) return;
@@ -3375,6 +3571,8 @@ async function main() {
     $("usage-refresh")?.addEventListener("click", () => {
       usagePanel.status = "loading"; usagePanel.data = null; renderUsagePanel(); void loadUsage();
     });
+
+    wireDevicesPanel();        // 已配對裝置／憑證(P3-1)
   }
   if ("serviceWorker" in navigator) {
     // scope 要 /console —— sw.js 由 bridge 從 /console/sw.js 服務並帶
