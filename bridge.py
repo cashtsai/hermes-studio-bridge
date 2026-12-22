@@ -15260,6 +15260,99 @@ def _relay_write_conf(grant: dict) -> None:
 _RELAY_STALE_TOKEN_HINTS = ("unknown or revoked relay token",)
 _RELAY_UNENTITLED_HINTS = ("subscription inactive", "not entitled")
 
+# ── 暫時性失敗:不該吃到一小時的退避 ───────────────────────────────────
+#
+# 2026-12-22 事故:frps 端大約在 09:23 開始不回應 frpc 的 login,日誌一路
+# 都是 `login to the server failed: i/o deadline reached`。這類失敗當時與
+# 「token 被撤 / 沒訂閱」共用同一條指數退避(上限 3600 秒),於是:
+#
+#   09:23:20 error → 30s → 60 → 120 → 240 → 480 → 960 → **下一槍 10:27:50**
+#
+# 伺服器端很可能早就恢復了,但本機這支睡死在 32 分鐘的退避裡,**根本沒去
+# 試**。機主在手機上看到的是 Console 一直 404 `relay unavailable`,
+# 而唯一能叫醒它的手段是重啟 bridge —— 那正是 `CLAUDE.md` 鐵則 8 說最危險
+# 的動作(bridge 是他下 `!` 指令的唯一管道)。實際上隧道正是在 10:26:59
+# 那次人為重啟的**同一秒**恢復的,退避被歸零而已。
+#
+# 所以:連不上/逾時這類**狀態會自己變**的失敗,退避上限壓到 120 秒。
+# 長退避留給「敲一百次也不會變」的那種(沒訂閱、token 被撤)。
+# 代價是伺服器真的長時間掛掉時,本機每 2 分鐘敲一次 —— 那是極小的量,
+# 換掉的是「服務恢復了但客戶端不知道」這種最貴的故障形態。
+_RELAY_TRANSIENT_MAX_SECS = 120.0
+_RELAY_TRANSIENT_HINTS = (
+    "i/o deadline reached",       # 本案:frps 收了 TCP 卻不回 login
+    "connect to server error",
+    "connection refused",
+    "connection reset by peer",
+    "i/o timeout",
+    "no such host",               # DNS 暫時查不到
+    "network is unreachable",
+    "broken pipe",
+)
+
+
+def _relay_is_transient(tail: str) -> bool:
+    """這次 frpc 退出是不是「等一下再試就可能會好」的那種。
+
+    判斷的是**字串**而不是離開碼:frpc 對所有失敗都回非 0,離開碼區分不出
+    「伺服器沒回應」和「token 被撤」。
+    """
+    low = (tail or "").lower()
+    return any(h in low for h in _RELAY_TRANSIENT_HINTS)
+
+
+# 打斷退避用的序號。`/app/v1/relay/enable` 與未來任何「立刻重試」的入口
+# 都呼叫 `_relay_wake()`。
+#
+# ⚠️ 原本的 `await asyncio.sleep(backoff)` 讓**開關變成裝飾品**:使用者在
+# 退避期間把中繼關掉再打開,supervisor 還是會把那 32 分鐘睡完才看旗標檔。
+# `/app/v1/relay/enable` 的註解當時寫「supervisor 最多 30 秒後才會動」——
+# 那句話在退避長大之後就不成立了,而沒有人會去重讀那句註解。
+_RELAY_WAKE_SEQ = 0
+
+
+def _relay_wake() -> None:
+    """叫醒卡在退避裡的 supervisor。可以從任何執行緒/事件迴圈呼叫。
+
+    ⚠️ 刻意**不用 `asyncio.Event`**。模組層的 Event 會在第一次 `wait()` 時
+    把自己綁死在當下那個事件迴圈上(`_LoopBoundMixin._get_loop`),之後從別的
+    迴圈碰它就是 `RuntimeError: ... is bound to a different event loop`。
+    本次修正的第一版就是 Event:每支測試單獨跑都綠,整個檔案一起跑**後三支
+    全紅** —— 那不是測試汙染,是這個物件本來就不該是模組層單例。
+    (bridge 目前只有一個迴圈,所以 production 不會踩到;但「現在剛好只有
+    一個」不是可以依賴的性質,`--workers`、reload、或任何把 supervisor 搬去
+    別的迴圈的改動都會讓它變成隨機失靈的喚醒。)
+
+    改成單調遞增的序號:沒有迴圈綁定、沒有 waiter 要收、也不需要 `clear()`
+    ——「漏清」正是 Event 版最容易寫錯而且完全無聲的地方。
+    代價是喚醒延遲最多一個輪詢週期(`_RELAY_FLAG_POLL_SECS` = 3 秒);
+    使用者按完開關本來就會看到「切換中」,3 秒看不出差別,而要救的是
+    **32 分鐘**。
+    """
+    global _RELAY_WAKE_SEQ
+    _RELAY_WAKE_SEQ += 1
+
+
+async def _relay_backoff_sleep(secs: float) -> str:
+    """退避等待,但**可被打斷**。回傳打斷原因:"" = 睡滿、"wake" = 被叫醒、
+    "toggle" = 開關被動過。
+
+    開關狀態也要輪詢,不能只看喚醒序號 —— 桌面端以外的路徑(ops 直接
+    touch/rm 旗標檔、`mac-join-relay.sh`)不會經過 HTTP 端點。
+    """
+    deadline = time.monotonic() + secs
+    seq = _RELAY_WAKE_SEQ
+    was = _relay_enabled()
+    while True:
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            return ""
+        await asyncio.sleep(min(remain, _RELAY_FLAG_POLL_SECS))
+        if _RELAY_WAKE_SEQ != seq:
+            return "wake"
+        if _relay_enabled() != was:
+            return "toggle"
+
 # frpc 自己的日誌關鍵字 —— 這是**唯一**能知道隧道真的通了的地方。
 # 「frpc 行程活著」不等於「隧道通」:它可能連上 frps 卻在 NewProxy 被拒
 # (沒訂閱 / token 被撤),行程照樣活著重試。拿行程狀態當燈號就是在騙人。
@@ -15450,10 +15543,22 @@ async def _relay_loop() -> None:
                 continue
             if any(h in low for h in _RELAY_UNENTITLED_HINTS):
                 raise _RelayUnentitled()
+            # 暫時性 → 退避封頂 120 秒,而且**先夾再睡**:backoff 可能是被
+            # 之前的永久性失敗養大的,只改「下一次」的上限救不了這一次。
+            transient = _relay_is_transient(tail)
+            if transient:
+                backoff = min(backoff, _RELAY_TRANSIENT_MAX_SECS)
             _relay_set_status("error", detail=(tail[-200:] or "frpc 結束"))
-            _log_event("relay_frpc_exited", tail=tail[-400:])
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 3600.0)
+            _log_event("relay_frpc_exited", tail=tail[-400:],
+                       transient=transient, retry_in=round(backoff))
+            woke = await _relay_backoff_sleep(backoff)
+            if woke:
+                # 被叫醒/開關被動過 → 立刻重試,而且退避歸零:使用者的明確
+                # 動作就是「現在試」,不該還背著上一輪的懲罰。
+                backoff = 30.0
+                continue
+            backoff = min(backoff * 2,
+                          _RELAY_TRANSIENT_MAX_SECS if transient else 3600.0)
         except asyncio.CancelledError:
             raise
         except _RelayUnentitled:
@@ -15463,14 +15568,20 @@ async def _relay_loop() -> None:
                 _log_event("relay_unentitled",
                            hint="中繼需要訂閱;免費替代路徑是自己的 Tailscale")
                 fail_logged = True
-            await asyncio.sleep(_RELAY_UNENTITLED_SECS)
+            # 半小時也要可打斷 —— 剛買完訂閱的人按開關,應該當場重試。
+            if await _relay_backoff_sleep(_RELAY_UNENTITLED_SECS):
+                backoff = 30.0
         except Exception as _exc:  # noqa: BLE001
             _relay_set_status("error", detail=f"{type(_exc).__name__}: {_exc}"[:200])
             if not fail_logged:
                 _log_exc("relay_loop", _exc, expected=True)
                 fail_logged = True
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 3600.0)
+            # 這條多半是 claim 打不到 pocket-id。上限維持 3600 不動(頻率低、
+            # 而且會打到別人的伺服器),但至少要叫得醒。
+            if await _relay_backoff_sleep(backoff):
+                backoff = 30.0
+            else:
+                backoff = min(backoff * 2, 3600.0)
 
 
 # Tailscale serve/funnel 狀態。shell 出去不便宜,比照 _PAIR_HOSTS_CACHE 快取。
@@ -15632,8 +15743,13 @@ async def app_relay_enable(request: Request):
         except FileNotFoundError:
             pass
     _log_event("relay_toggled", enabled=want)
-    # 回當下的狀態:使用者剛按完,state 還會是上一輪的值(supervisor 最多
-    # 30 秒後才會動)。前端要據此顯示「切換中」,不要假裝已經生效。
+    # **叫醒 supervisor。** 它可能正卡在退避的 sleep 裡 —— 不設這個事件的話,
+    # 使用者按開關等於什麼都沒發生,得等退避睡滿(2026-12-22 事故:最長到
+    # 32 分鐘,而原本的上限是一小時)。開跟關都要叫:關掉時也應該當場轉 off,
+    # 而不是紅字再亮半小時。
+    _relay_wake()
+    # 回當下的狀態:使用者剛按完,state 還會是上一輪的值(supervisor 要幾百
+    # 毫秒才會跑完一圈)。前端要據此顯示「切換中」,不要假裝已經生效。
     return _relay_status_payload()
 
 
