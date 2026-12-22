@@ -257,6 +257,32 @@ render)。已把那句交給 `renderVoiceBar` 自己管。
 `renderDiagrams`/`renderMath`(renderCards 的新協作者;同第一包 `highlightCode`
 那次回歸的形狀)。
 
+### 全量重跑接到的兩紅(`d6f1f46`)
+
+第三包收工前重跑 `scripts/run-tests.sh`,紅了兩檔 —— 其中洩漏守門那三處
+**第二包就已經紅了**(上一次全量是在第二包之前跑的,所以當時沒接住)。
+記在這裡,因為兩道閘都不是「測試壞了」,是閘真的在做事:
+
+1. `test_no_private_infra_leak`(形狀守門,不是真的洩漏):
+   `static/console/app.js` 註解裡的家目錄路徑、`console_pack2.test.cjs` 與
+   `test_console_prefs.py` 的 fixture 路徑(都是 `/Users/<人名>` 的形狀),
+   以及 `console_devices.test.cjs` 的 UA fixture 裡那個四段式 Chrome 版號 ——
+   **四段數字的形狀就是公網 IPv4 的形狀**。全部改成佔位寫法。
+2. `test_ratchet_baseline`:mermaid.min.js / katex.min.js 一進 repo,棘輪就把
+   它們當自家 JS 掃,一口氣報 32 處「新違規」。語料改成排除 **`.min.js` 這個
+   形狀**(不是具名檔案,下一支被收進來的程式庫自動適用),
+   `scripts/sentinel/corpus_sentinel.py` 的稽核計數同步改。
+   baseline 不動(108 處),語料 45 檔仍遠高於下限 18。
+
+教訓兩條:
+
+- **每包收工都要跑一次全量,不能只跑「跟這包有關的檔」** —— 第二包那三處就是
+  這樣漏過去的,而它們與第二包的功能毫無關係(是 fixture 裡的路徑字串)。
+- **被擋的字串不能原樣抄進註解或文件當說明。** 這一條我在同一輪裡踩了三次:
+  先是測試註解、再是這份交辦單的這一段 —— 兩次都因為「我在解釋它為什麼被擋」
+  而讓守門又紅一次。`CONSOLE_TASK.md` 本身也在 `git ls-files` 的掃描語料裡。
+  要講就講**形狀**(「四段數字的形狀」),不要貼**實例**。
+
 ### 待裁決
 
 1. **搜尋的涵蓋範圍**:目前非 cc2 的 provider 只搜「此刻常駐」的卡片庫。
