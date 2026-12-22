@@ -385,10 +385,6 @@ class TestRejectionHandling(unittest.TestCase):
         self.assertTrue(any(h in msg for h in bridge._RELAY_UNENTITLED_HINTS))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestAutoEnroll(RelayTestBase):
     """機主用 Apple 登入桌面端時順手 enroll 這台 Mac。
 
@@ -471,3 +467,155 @@ class TestAutoEnroll(RelayTestBase):
         """pocket-id 連不上**絕不能讓桌面端登入失敗** —— 這是附帶動作。"""
         _, registered = self._run(raise_on="/v1/auth/apple")
         self.assertEqual(registered, [])
+
+
+class TestTransientClassification(unittest.TestCase):
+    """2026-12-22 事故:伺服器端不回應 frpc 的 login 被當成永久性失敗,吃到
+    32 分鐘的退避,於是**伺服器恢復了客戶端也不知道**。
+
+    這組釘的是「會自己變好的失敗」與「敲一百次也不會變的失敗」分得開。
+    """
+
+    def test_login_deadline_is_transient(self):
+        """本案 frpc 吐的原句,一字不改。"""
+        self.assertTrue(bridge._relay_is_transient(
+            "login to the server failed: i/o deadline reached. "
+            "With loginFailExit enabled, no additional retries will be attempted"))
+
+    def test_connect_error_is_transient(self):
+        self.assertTrue(bridge._relay_is_transient(
+            "[W] [client/service.go:298] connect to server error: i/o deadline reached"))
+
+    def test_revoked_token_is_not_transient(self):
+        """token 被撤要走 reclaim,拿短退避去敲只是白敲。"""
+        self.assertFalse(bridge._relay_is_transient(
+            "start error: unknown or revoked relay token"))
+
+    def test_unentitled_is_not_transient(self):
+        self.assertFalse(bridge._relay_is_transient(
+            "new proxy [bridge] error: subscription inactive"))
+
+    def test_no_evidence_is_not_transient(self):
+        """沒有證據就不要猜成暫時性 —— 猜錯的方向是「每 2 分鐘去敲一個永遠
+        不會好的東西」。"""
+        self.assertFalse(bridge._relay_is_transient(""))
+        self.assertFalse(bridge._relay_is_transient(None))
+
+    def test_transient_cap_stays_far_below_the_permanent_one(self):
+        """那個數字本身就是這次修正的全部內容,所以直接釘住它。"""
+        self.assertLessEqual(bridge._RELAY_TRANSIENT_MAX_SECS, 180.0)
+
+
+class TestBackoffSleepIsInterruptible(RelayTestBase):
+    """退避不可以是裸的 `asyncio.sleep` —— 那會讓中繼開關變成裝飾品。
+
+    事故當天唯一能叫醒它的手段是重啟 bridge,而 bridge 是機主下 `!` 指令的
+    唯一管道(`CLAUDE.md` 鐵則 8)。「不重啟也叫得醒」是安全需求,不是便利。
+    """
+
+    def test_sleeps_the_full_time_when_nothing_happens(self):
+        async def go():
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            reason = await bridge._relay_backoff_sleep(0.25)
+            return reason, loop.time() - t0
+        reason, elapsed = asyncio.run(go())
+        self.assertEqual(reason, "")
+        self.assertGreaterEqual(elapsed, 0.2)
+
+    def test_wake_cuts_a_long_sleep_short(self):
+        """釘的是「真的提早回來」,不只是「回傳了 wake」。"""
+        async def go():
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+
+            async def poke():
+                await asyncio.sleep(0.05)
+                bridge._relay_wake()
+
+            with patch.object(bridge, "_RELAY_FLAG_POLL_SECS", 0.02):
+                task = asyncio.create_task(poke())
+                reason = await bridge._relay_backoff_sleep(3600.0)
+                await task
+            return reason, loop.time() - t0
+        reason, elapsed = asyncio.run(go())
+        self.assertEqual(reason, "wake")
+        self.assertLess(elapsed, 2.0)
+
+    def test_wake_does_not_leak_into_the_next_backoff(self):
+        """一次喚醒只該打斷一次。漏掉這條就是重試風暴(Event 版靠 `clear()`
+        達成這件事,序號版靠「進場時重新取樣」,兩者都必須被釘住)。
+
+        注意喚醒序號是**進場取樣**的,所以在開始等之前呼叫 `_relay_wake()`
+        不會預先觸發下一次等待 —— 這是刻意的(否則每次退避都會被上一輪的
+        喚醒穿過去)。代價是「剛好在兩次 sleep 之間」送達的喚醒會被吃掉;
+        使用者可見的那條路徑(動開關)另外有輪詢兜底,所以不補。
+        """
+        async def go():
+            with patch.object(bridge, "_RELAY_FLAG_POLL_SECS", 0.02):
+                async def poke():
+                    await asyncio.sleep(0.03)
+                    bridge._relay_wake()
+
+                task = asyncio.create_task(poke())
+                first = await bridge._relay_backoff_sleep(3600.0)
+                await task
+                second = await bridge._relay_backoff_sleep(0.05)
+            return first, second
+        first, second = asyncio.run(go())
+        self.assertEqual(first, "wake")
+        self.assertEqual(second, "")
+
+    def test_wake_works_across_event_loops(self):
+        """這支就是第一版(模組層 `asyncio.Event`)會紅的地方。
+
+        同一個模組層喚醒物件被兩個不同的 `asyncio.run` 迴圈碰到:Event 版
+        第二圈會丟 `RuntimeError: ... is bound to a different event loop`。
+        production 現在只有一個迴圈,所以這是防未來,不是防現在。
+        """
+        async def once():
+            with patch.object(bridge, "_RELAY_FLAG_POLL_SECS", 0.02):
+                async def poke():
+                    await asyncio.sleep(0.03)
+                    bridge._relay_wake()
+
+                task = asyncio.create_task(poke())
+                reason = await bridge._relay_backoff_sleep(3600.0)
+                await task
+                return reason
+        self.assertEqual(asyncio.run(once()), "wake")
+        self.assertEqual(asyncio.run(once()), "wake")
+
+    def test_enabled_state_change_also_wakes_it(self):
+        """開關狀態本身也要輪詢,不能只靠事件。
+
+        桌面端以外的路徑(ops 直接 touch/rm 旗標檔、`mac-join-relay.sh`)
+        不會經過 `/app/v1/relay/enable`,只設事件的話那些路徑一樣叫不醒它。
+
+        ⚠️ 這裡 monkeypatch `_relay_enabled` 而不是去寫旗標檔 —— `_isolation.py`
+        **硬蓋** `POCKET_RELAY_ENABLED=0`(那是安全開關,刻意不接受繼承環境),
+        所以在測試行程裡寫旗標檔對 `_relay_enabled()` 完全沒有作用。
+        第一版這支就是這樣寫的,結果 `was` 永遠等於 False、3600 秒一路睡到底,
+        整個檔案掛在這一行 11 分鐘沒有任何輸出。
+        """
+        enabled = {"v": False}
+
+        async def go():
+            async def flip():
+                await asyncio.sleep(0.05)
+                enabled["v"] = True
+
+            with patch.object(bridge, "_relay_enabled", lambda: enabled["v"]), \
+                 patch.object(bridge, "_RELAY_FLAG_POLL_SECS", 0.02):
+                task = asyncio.create_task(flip())
+                reason = await bridge._relay_backoff_sleep(3600.0)
+                await task
+            return reason
+        self.assertEqual(asyncio.run(go()), "toggle")
+
+
+# ⚠️ 這個守衛原本夾在 TestRejectionHandling 與 TestAutoEnroll 中間,於是
+# `python tests/test_relay_supervisor.py` 直接跑的時候,**它後面定義的測試
+# 類別一個都不會被收集**(pytest 不受影響,所以沒人發現)。移到檔尾。
+if __name__ == "__main__":
+    unittest.main()
