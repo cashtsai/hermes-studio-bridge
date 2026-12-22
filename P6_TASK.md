@@ -40,3 +40,88 @@ curl -s -X POST http://127.0.0.1:8081/app/v2/sessions/claude_code:Pocket-Main/in
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"text":"【P6 回報】chore/p6-remove-tmux-cc 完工:<commit> 淨刪 <n> 行,測試 <綠/紅名單>,棘輪乾淨。"}'
 ```
+
+---
+
+# 附錄 A:動刀前盤點(2026-12-22,執刀 Pocket-branch)
+
+母數:`bridge.py` 46,289 行,`tmux|ccsess|sessions.conf|send-keys` 共 **500 處、
+散在 179 個函式**(含模組層常數被歸到前一個 def 的誤差)。
+
+## A-1 ⚠️ 不准刪(逐條查證過,全是誤傷高風險區)
+
+| 符號 | 行 | 為什麼留 |
+|---|---|---|
+| `TMUX_BIN` | 18655 | **終端機**(`_terminal_tmux_bin` L15960)與 `_host_capabilities`(L42383)都讀它。雖然定義在 CC 區塊裡,是共用常數。 |
+| `_tmux_run` | 18747 | 看似 CC 專用,實際是**通用 tmux runner**,`_tmux_alive` 靠它,而 `_tmux_alive` 是終端機的依賴(見下)。保留。 |
+| `_tmux_alive` | 19295 | **`app_v1_terminal` L16089 在用**:`?session=<name>` 若已有同名 tmux session 就直接 attach 進去(ccsess 建的 "Ops"/"FLiPER" 也吃這條)。這是終端機能力,不是 CC 後端。 |
+| `_tmux_installed` / `_tmux_missing_note` | 18723/18727 | `_tmux_run` 的缺件處理路徑會呼叫 `_tmux_missing_note`;`_tmux_installed` 隨 `_require_tmux` 一起評估(見 A-2)。 |
+| `_terminal_*` 全家 | 15955–16130 | 交辦單明列不刪。 |
+| `/ccsessions/_hook` + `_cc_hook_*` | 23217 起 | **cc2 也在用**(production log 可見 cc2 session 的 `cc_hook_state`)。不刪,但名稱解析要從 conf 改接 cc2 registry(A-3)。 |
+| jsonl 讀取家族:`_cc_project_dir` / `_cc_latest_jsonl` / `_cc_session_jsonl` / `_cc_context_usage*` / `_cc_cum_*` / `_cc_tail_preview` / `_cc_last_activity` / `_cc_session_head` / `_cc_scan_jsonl` / `_fmt_cc_event` / `_blocks_text` | 18800–20000 | 讀的是 Claude Code 的 transcript,與後端是 tmux 還是 SDK 無關;cc2 的列表/歷史/用量都吃它。 |
+| sid pin 家族:`_cc_valid_sid` / `_cc_name_for_sid` / `_cc_note_sid` / `_cc_cache_sid` / `_cc_write_resume_pin` / `_cc_remote_control_pin_path` / `_cc_write_remote_control_pin` / `_cc_remote_resume_argv` / `_cc_remote_debug_path` | 18825–18972 | cc2 的 RC 保母(`cc_sdk._spawn_rc`)與 resume pin 走同一組檔案。 |
+| `cc_sdk.py` 全檔 | — | 交辦單明列不刪。 |
+
+## A-2 ✂️ 整支刪(只為 tmux CC 後端而存在)
+
+- **ccsess 設定檔層**:`_cc_conf_rows` / `_cc_conf_backup` / `_cc_conf_mutate` /
+  `_cc_conf_upsert` / `_cc_conf_adopt` / `_cc_conf_release` / `_cc_conf_workdir` /
+  `CCSESS_CONF`、`_resolve_ccsess`、`_run_ccsess`。
+- **原生 spawn 層**:`_cc_native` / `_cc_native_launch` / `_cc_native_claude_cmd` /
+  `_cc_native_trust_unblock` / `_cc_native_hooks` / `_cc_cli_version` /
+  `_cc_spawn_flags` / `_pretrust_claude_dir` / `_cc_wait_ready` / `_require_tmux`。
+- **pane 驅動層**:`_tmux_run_stdin` / `_tmux_capture_cached` / `_tmux_pane_title_cached` /
+  `_cc_capture_pane_fresh` / `_cc_console_pane` / `_cc_ghostless_pane` /
+  `_cc_force_clear_composer` / `_cc_verify_submitted` / `_cc_paste_text(_locked)` /
+  `_cc_send(_and_redraw)` / `_cc_pane_session_id` / `_cc_pane_has_remote_control` /
+  `_cc_pane_title(_fresh)` / `_ps_snapshot(_run)`。
+- **pane 文字解析層**(TUI 刮取):`_cc_composer_*` / `_cc_squash` / `_cc_shell_mode` /
+  `_cc_survey_overlay` / `_cc_not_accepted_reason` / `_cc_pane_busy|blocked|clearly_idle` /
+  `_cc_pane_captured_at` / `_cc_pane_idle_streak` / `_cc_busy_verdict` / `_cc_log_busy_fixup` /
+  `_cc_is_border` / `_cc_opt_match` / `_cc_indent` / `_cc_submit_row` / `_cc_strip_sgr` /
+  `_cc_tab_bar` / `_cc_pane_tab_bar` / `_cc_menu_from_footer` / `_cc_live_permission_prompt` /
+  `_cc_live_onboarding_prompt` / `_cc_prompt` / `_cc_pending_ask` / `_cc_match_question` /
+  `_cc_refine_q_index` / `_cc_ms_focus_row` / `_cc_ms_checked` / `_cc_answer_stale` /
+  `_cc_multiselect_submit` / `_cc_model_confirm_key` / `_cc_model_switch_key` /
+  `_cc_snapshot_global_model` / `_cc_restore_global_model` / `_cc_mode_fresh` /
+  `_cc_fresh_prompt` / `_cc_seq_lock` / `_cc_seq_guard` / `_cc_paste_lock`。
+- **pane 刮取版審批 feed**:`_cc_prompt_sig` / `_cc_ask_sig` / `_cc_find_pending_aid` /
+  `_cc_reseed_approvals_from_db` / `_cc_choice_key` / `_cc_approval_set_status` /
+  `_cc_approval_kind` / `_cc_approval_payload` / `_cc_approval_create` /
+  `_cc_approval_update` / `_cc_approval_watcher` / `_start_cc_approval_watcher`。
+  > cc2 **另有**自己的審批管線(`_cc2_approval_db_upsert/_mark` → `cc_sdk.configure()`),
+  > 不共用這一套,所以整組可退役。
+- **lane 綁定的 tmux 路徑**:`_pocket_tmux_replace`、`_pocket_lane_note` 的 tmux 欄、
+  `_pocket_bind_cc_source` / `_pocket_activate_cc_lane` 的 pane 分支。
+
+## A-3 ✏️ 就地改寫(保留端點,拿掉 tmux 分流)
+
+`cc_list` / `cc_session_rename|archive|compress|login|create|mode|model|input|answer|
+status|key|stream|history|interrupt` / `cc_history_resume` / `cc_set_app_owned` /
+`_cc_sessions` / `_cc_row_build|task|fallback` / `_cc_backend` / `_cc_new_backend` /
+`_cc2_rows_for_cc_list`(撞名規則整條退役)/ `_v2_cc_state` / `v2_cc_detect_explain` /
+`_v2_card_source` / `_cc_card_uid` / `_cc_card_follower` / `v2_sessions` /
+`v2_session_input|interrupt|compact|config_read` / `_V2_SESSION_OPS` 各 op /
+`_cc_name_for_cwd` / `_cc_names_for_cwd` / `_cc_approval_scope_names` /
+`_discovery_cc_items` / `v2_discovery_adopt|release` / `_registry_legacy_rows` /
+`_registry_teardown` / `_worker_resolve_session` / `_team_spawn_worker` / `v2_team_end` /
+`_dashboard_sessions` / `_dashboard_approvals` / `health` / `_host_capabilities` /
+`capabilities` / `v2_provider_capabilities` / `app_delegation_create` /
+`_delegation_takeover` / `_delegation_cc_watcher` / `_tb_cc_cards`。
+
+**改寫原則**:`_cc_backend()` 只會回 `"cc2"` 或 `""`;所有 `== "cc"` 分支連同
+「tmux 優先」去重規則一起拿掉,`_cc_conf_rows()` 的消費點改讀
+`cc_sdk.registry().v2_rows()`(workdir 在 `meta.workdir`)。
+
+## A-4 分批與驗證
+
+| 批 | 範圍 |
+|---|---|
+| B1 | `/ccsessions` 生命週期端點(list/rename/archive/compress/login/create/stream/history/resume/owned) |
+| B2 | 輸入與互動(input/answer/key/mode/model/interrupt/status) |
+| B3 | pane 驅動層 + pane 文字解析層 + 刮取版審批 feed |
+| B4 | ccsess conf / native spawn / lane 綁定 |
+| B5 | v2 facade、卡片來源、discovery/registry/worker/team/dashboard/health |
+| B6 | 測試、`_V2_OPS_KNOWN_GAPS`、棘輪 |
+
+每批跑 `scripts/run-tests.sh`(271 檔),branch 紅名單必須 ⊆ 動刀前基線紅名單。
