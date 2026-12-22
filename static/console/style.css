@@ -873,3 +873,40 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
   font-size:12px;line-height:1.5;opacity:.72;white-space:pre-wrap;
   overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;
   -webkit-box-orient:vertical;word-break:break-word;}
+
+/* ── P1-1 對話內容搜尋(工單 #30)──────────────────────────────────
+   ⌘K 面板與首頁搜尋框的「對話內容」區。刻意與會話命中分成兩節:兩種記憶
+   方式(記得名字 / 記得說過的話)在視覺上要分得開,否則使用者會以為搜尋
+   只回了一種。高亮用 --color-amber 族,**不用 accent** —— accent 在 console
+   是「執行中/選取」的語意燈,拿來當搜尋高亮會讓人誤讀成狀態。 */
+.pal-section{margin:0;padding:8px 10px 4px;font-size:12px;line-height:1.5;
+  font-weight:700;letter-spacing:.06em;color:var(--faint);text-transform:uppercase;}
+.pal-content{max-height:38vh;overflow:auto;padding:6px;
+  border-top:1px solid var(--line);}
+#home-content{max-height:none;overflow:visible;border-top:0;padding:0;margin-top:16px;}
+.content-hit{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;
+  align-items:start;width:100%;text-align:start;padding:9px 10px;border:0;
+  border-radius:var(--field-radius);background:transparent;color:inherit;
+  font:inherit;cursor:pointer;}
+.content-hit:hover,.content-hit:focus-visible{background:var(--surface-hover);}
+.content-hit strong{display:block;font-size:14px;line-height:1.5;}
+/* 片段要能換行讀完,但最多三行 —— 面板不是閱讀器,點進去才是。 */
+.content-snip{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;
+  line-clamp:3;overflow:hidden;margin-top:3px;font-size:13px;line-height:1.6;
+  color:var(--dim);font-weight:400;white-space:pre-wrap;overflow-wrap:anywhere;}
+.content-snip mark{background:color-mix(in oklab,var(--amber) 42%,transparent);
+  color:inherit;border-radius:3px;padding:0 1px;}
+.content-meta{display:flex;flex-direction:column;align-items:flex-end;gap:2px;
+  font-size:12px;line-height:1.5;color:var(--faint);white-space:nowrap;}
+.content-meta small{font-variant-numeric:tabular-nums;}
+.pill-note{background:var(--panel-2);color:var(--dim);font-size:11px;
+  font-weight:400;vertical-align:middle;}
+.content-gaps{margin:4px 10px 8px;font-size:12px;line-height:1.6;color:var(--warning);}
+
+/* 捲到命中訊息時的短暫標記 —— 動的是外框不是背景:背景色在三個主題裡都已經
+   被回合/角色用掉了,再疊一層會讓人分不清「被標到」與「被選取」。 */
+.turn.card-hit{outline:2px solid var(--amber);outline-offset:4px;border-radius:6px;
+  transition:outline-color var(--duration-slow) var(--ease-standard);}
+@media (prefers-reduced-motion:reduce){
+  .turn.card-hit{transition:none;}
+}

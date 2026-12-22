@@ -47,6 +47,7 @@ import sys
 import termios
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -31071,6 +31072,274 @@ async def v2_session_cards(session_id: str, request: Request, limit: int = 100,
     sid = getattr(store, "media_session_id", "") or ""
     snap["durable_seq"] = (await asyncio.to_thread(_event_latest_seq, sid)) if sid else 0
     return snap
+
+
+# ═══════════════ 對話內容全文搜尋(工單 #30 P1-1,2026-12-22)═══════════════
+#
+# 為什麼要有伺服器端搜尋:console 以前只比會話**標題/ID**(前端
+# `workMatches`),而使用者記得的是「我那天叫它改哪個檔」。把 transcript 拉到
+# 前端搜不可行 —— 一條活躍 session 的 transcript 動輒幾十 MB,而且前端手上
+# 本來就沒有卡片庫上限(`POCKET_CARD_STORE_MAX`,預設 2000 張)以外的那段。
+#
+# 兩個來源,成本由低到高:
+#   1. **常駐卡片庫**(純記憶體,免費)—— 而且卡片有 id,前端可以直接捲到那張卡。
+#      ⚠️ 只掃**已經存在**的 store,絕不冷載。這與 `_registry_card_store` /
+#      `_cc2_card_store` 同一個原則:為了一次搜尋把十幾條歷史會話的 digest
+#      叫醒,等於讓查詢驅動一輪檔案系統讀寫,還會改變「這條會話算不算活著」。
+#   2. **cc2 的 transcript jsonl**(有界,跑在 worker thread)—— 補的正是卡片庫
+#      上限之外的那段歷史。每條 session 只回頭讀尾端固定位元組。
+#
+# 已知落差(照實回報在 `gaps`,不要以為是漏寫):非 cc2 的 provider 若此刻沒有
+# 常駐 store(沒人開過那條會話),它更早的歷史搜不到 —— 那些歷史住在各自的
+# app-server/daemon 裡,bridge 沒有可直接掃的本機檔案。
+_SEARCH_MAX_HITS = 60                  # 回傳上限(前端只需要「夠你挑」)
+_SEARCH_PER_SESSION = 5                # 單一會話最多幾筆,免得一條洗版
+_SEARCH_SNIPPET_PAD = 90               # 命中前後各留多少字
+_SEARCH_TRANSCRIPT_TAIL = 4_000_000    # 每條 transcript 最多回頭讀這麼多位元組
+_SEARCH_DEADLINE = 8.0                 # 整次查詢的牆鐘預算(秒)
+
+
+def _search_fold(value: str) -> str:
+    """搜尋用的正規化。**必須**與前端 `foldSearchText` 同一套規則
+    (NFKD → 去組合記號 → NFKC → lowercase);兩邊不一致的話會變成
+    「後端說有命中、前端高亮不到那個字」這種查不出來的假 bug。
+
+    ASCII 快路徑不是微優化:transcript 的絕大多數位元組是程式碼與英文,
+    逐字元跑 `unicodedata.category` 會讓掃一條大檔從毫秒級變成秒級。
+    NFKD/NFKC 在純 ASCII 上是恆等變換,且 ASCII 沒有組合記號,所以安全。
+    """
+    s = str(value or "")
+    if s.isascii():
+        return s.lower()
+    try:
+        d = unicodedata.normalize("NFKD", s)
+        d = "".join(ch for ch in d if unicodedata.category(ch)[0] != "M")
+        return unicodedata.normalize("NFKC", d).lower()
+    except Exception as _exc:  # noqa: BLE001 — 孤立 surrogate 之類:至少別炸
+        _log_exc("_search_fold", _exc, expected=True)
+        return s.lower()
+
+
+def _search_terms(q: str) -> list:
+    """查詢字串 → 詞列。全形空白(U+3000)在 NFKC 後會變成半形空白,
+    所以摺疊完再切就夠了,不必另外列舉。"""
+    return [t for t in _search_fold(q).split() if t]
+
+
+def _search_hit_at(folded_text: str, terms: list) -> int:
+    """全部詞都出現才算命中(與前端 `workMatches` 的 AND 語意一致);
+    回傳第一個詞的位置,-1 = 不命中。"""
+    if not terms:
+        return -1
+    first = -1
+    for i, term in enumerate(terms):
+        at = folded_text.find(term)
+        if at < 0:
+            return -1
+        if i == 0:
+            first = at
+    return first
+
+
+def _search_snippet(text: str, terms: list) -> str:
+    """命中處的前後文片段(**原文**,不是摺疊後的字)。
+
+    摺疊後的索引不能直接拿回原文切 —— NFKD 會改變長度(「が」1 字 → 2 碼元),
+    切錯位置會把字切成半個。所以這裡先在原文的 casefold 版上找(長度不變),
+    找不到才退回「從頭給一段」。寧可片段位置差幾個字,也不要回傳切壞的內容。
+    """
+    raw = str(text or "")
+    at = -1
+    for term in terms:
+        at = raw.lower().find(term)
+        if at >= 0:
+            break
+    if at < 0:
+        return raw[:_SEARCH_SNIPPET_PAD * 2].strip()
+    start = max(0, at - _SEARCH_SNIPPET_PAD)
+    end = min(len(raw), at + len(terms[0]) + _SEARCH_SNIPPET_PAD)
+    out = raw[start:end].strip()
+    return ("…" if start > 0 else "") + out + ("…" if end < len(raw) else "")
+
+
+def _search_card_text(card: dict) -> str:
+    """一張卡裡「使用者看得到的字」。只取文字面 —— 附件路徑、工具參數那些不進
+    搜尋範圍:搜得到但點進去看不到,比搜不到更令人困惑。"""
+    body = card.get("body") or {}
+    for key in ("text", "fallback_text"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+def _search_resident_stores() -> list:
+    """`[(v2 session id, store)]` —— **已經常駐**的卡片庫,絕不新建。
+
+    前綴照 `_v2_card_source` 的對照表,前端才能把 `session_id` 直接餵給
+    `openSession()`。
+    """
+    out: list = []
+    try:
+        if cc_sdk.enabled():
+            for name, sess in list(cc_sdk.registry().sessions.items()):
+                store = getattr(getattr(sess, "digest", None), "store", None)
+                if store is not None:
+                    out.append((f"cc2:{name}", store))
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_search_resident_stores.cc2", _exc, expected=True)
+    for cache, prefix in ((_CX_CARD_DIGESTS, "codex:"),
+                          (_HP_CARD_DIGESTS, "hermes:"),
+                          (_OC_CARD_DIGESTS, "openclaw:"),
+                          (_GM_CARD_DIGESTS, "gemini:"),
+                          (_GK_CARD_DIGESTS, "grok:"),
+                          (_OCE_CARD_DIGESTS, "opencode:"),
+                          (_MU_CARD_DIGESTS, "muse:")):
+        try:
+            for ref, digest in list(cache.items()):
+                store = getattr(digest, "store", None)
+                if store is not None:
+                    out.append((prefix + str(ref), store))
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("_search_resident_stores.cache", _exc, expected=True)
+    return out
+
+
+def _search_scan_store(sid: str, store, terms: list) -> list:
+    """一座卡片庫 → 命中列(新的在前)。純記憶體,不碰檔案。"""
+    hits: list = []
+    cards = getattr(store, "cards", None) or {}
+    for cid in reversed(list(getattr(store, "order", None) or [])):
+        card = cards.get(cid)
+        if not isinstance(card, dict):
+            continue
+        text = _search_card_text(card)
+        if not text or _search_hit_at(_search_fold(text), terms) < 0:
+            continue
+        hits.append({"session_id": sid, "card_id": cid,
+                     "role": card.get("role") or "",
+                     "ts": _roster_ts_epoch(card.get("ts")),
+                     "snippet": _search_snippet(text, terms),
+                     "source": "cards"})
+        if len(hits) >= _SEARCH_PER_SESSION:
+            break
+    return hits
+
+
+def _search_scan_transcript(sid: str, path: str, terms: list) -> list:
+    """transcript jsonl 尾端掃描(**同步**,只准從 `asyncio.to_thread` 進來)。
+
+    回傳的命中**沒有 card_id** —— 那段歷史不在卡片庫裡,前端只能開那條會話
+    並把片段顯示出來。誠實標 `source: "transcript"`,UI 才能說明「這筆在更早
+    的歷史裡,開啟後需要往上翻」。
+    """
+    hits: list = []
+    try:
+        with open(path, "rb") as f:
+            start = 0
+            if os.path.getsize(path) > _SEARCH_TRANSCRIPT_TAIL:
+                f.seek(-_SEARCH_TRANSCRIPT_TAIL, os.SEEK_END)
+                start = f.tell()
+            chunk = f.read().decode("utf-8", "replace")
+    except FileNotFoundError:
+        return hits
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_search_scan_transcript.open", _exc, expected=True)
+        return hits
+    lines = chunk.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]                  # 切半的那一行丟掉
+    for line in reversed(lines):
+        # 先用整行粗篩,避開「每行都 json.loads」—— 一條大 transcript 幾萬行,
+        # 全部解析會把 8 秒預算吃光。粗篩過了才付解析的錢。
+        if _search_hit_at(_search_fold(line), terms) < 0:
+            continue
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("_search_scan_transcript.line", _exc, expected=True)
+            continue
+        if d.get("type") not in ("user", "assistant"):
+            continue
+        text = _blocks_text((d.get("message") or {}).get("content"))
+        # 粗篩可能是命中在工具參數/系統包裹上 —— 那些不是「對話內容」,不算。
+        if not text or _search_hit_at(_search_fold(text), terms) < 0:
+            continue
+        hits.append({"session_id": sid, "card_id": "",
+                     "role": d.get("type") or "",
+                     "ts": _roster_ts_epoch(d.get("timestamp")),
+                     "snippet": _search_snippet(text, terms),
+                     "source": "transcript"})
+        if len(hits) >= _SEARCH_PER_SESSION:
+            break
+    return hits
+
+
+@app.get("/app/v2/search")
+async def v2_search(request: Request, q: str = "", limit: int = 30,
+                    scope: str = "all"):
+    """跨會話的對話內容搜尋。
+
+    `scope`:`cards` = 只搜常駐卡片庫(最快,一定有 card_id 可跳轉);
+    `all`(預設)= 再加掃 cc2 的 transcript 歷史。
+
+    回傳的 `hits` 按時間新到舊排序,並一定帶 `truncated` 與 `gaps` ——
+    **結果不完整的時候一定要講**,否則使用者會把「沒搜到」當成「沒有這件事」。
+    """
+    _check_auth(request)
+    terms = _search_terms(q)
+    if not terms or sum(len(t) for t in terms) < 2:
+        raise http_err(400, "QUERY_TOO_SHORT", "搜尋關鍵字至少兩個字元")
+    limit = max(1, min(int(limit or 30), _SEARCH_MAX_HITS))
+    deadline = time.monotonic() + _SEARCH_DEADLINE
+    hits: list = []
+    gaps: list = []
+
+    stores = _search_resident_stores()
+    for sid, store in stores:
+        try:
+            hits.extend(_search_scan_store(sid, store, terms))
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("v2_search.store", _exc, expected=True)
+            gaps.append(f"{sid}:卡片庫掃描失敗")
+
+    scanned_transcripts = 0
+    if scope != "cards":
+        targets = []
+        try:
+            if cc_sdk.enabled():
+                for name, sess in list(cc_sdk.registry().sessions.items()):
+                    path = cc_sdk.transcript_path(sess)
+                    if path:
+                        targets.append((f"cc2:{name}", path))
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("v2_search.targets", _exc, expected=True)
+        for sid, path in targets:
+            if time.monotonic() > deadline:
+                gaps.append("transcript 掃描超過時間預算,只回傳已掃到的部分")
+                break
+            try:
+                found = await asyncio.to_thread(
+                    _search_scan_transcript, sid, path, terms)
+            except Exception as _exc:  # noqa: BLE001
+                _log_exc("v2_search.transcript", _exc, expected=True)
+                gaps.append(f"{sid}:transcript 掃描失敗")
+                continue
+            scanned_transcripts += 1
+            # 同一段文字若卡片庫已經給過,以卡片那筆為準(它有 card_id,點了能
+            # 跳到那張卡)。用片段去重而不是用 ts:transcript 的時間戳與卡片的
+            # ts 來源不同,對不齊。
+            known = {h["snippet"] for h in hits if h["session_id"] == sid}
+            hits.extend(h for h in found if h["snippet"] not in known)
+
+    hits.sort(key=lambda h: float(h.get("ts") or 0), reverse=True)
+    return {"q": q, "terms": terms, "hits": hits[:limit],
+            "truncated": len(hits) > limit,
+            "scanned": {"stores": len(stores),
+                        "transcripts": scanned_transcripts},
+            "gaps": gaps}
 
 
 @app.get("/app/v2/sessions/{session_id}/media")

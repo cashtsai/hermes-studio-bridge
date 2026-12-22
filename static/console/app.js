@@ -736,8 +736,11 @@ function renderHome() {
   if (q) {
     rows("home-results", state.sessions.filter(s => workMatches(s, q)),
       ready && !partial ? "沒有符合的工作" : "尚無符合的可用資料");
+    contentSearchQuery(q, () => renderHome());
+    $("home-content").classList.toggle("hidden", !renderContentHits("home-content"));
     return;
   }
+  $("home-content").classList.add("hidden");
   const recent = state.sessions.filter(s => activityTime(s.last_event_at))
     .sort((a,b) => activityTime(b.last_event_at) - activityTime(a.last_event_at));
   rows("recent-list", recent.slice(0, 5), ready && !partial ? "尚無可確認的活動時間" : "尚無最近活動資料");
@@ -897,6 +900,7 @@ async function loadCardSnapshot(id, view, delay = 1000) {
     if (snap.status && snap.status.phase) updateStatusChip(snap.status.phase, snap.status);
     confirmEcho(id, state.cards);
     state.snapshotView = view;
+    consumeCardJump();        // 從搜尋命中點進來的:捲到那則訊息
     window.PocketSessionOps?.scheduleRead();
     if (canUse("follow")) subscribeCards(id, view);
     else setStreamHealth("對話快照");
@@ -2401,7 +2405,7 @@ function openPalette() {
   const p = $("palette");
   if (p.classList.contains("hidden")) paletteFocus = document.activeElement;
   p.classList.remove("hidden");
-  const q = $("pal-q"); q.value = ""; renderPalette(""); q.focus();
+  const q = $("pal-q"); q.value = ""; contentSearchReset(); renderPalette(""); q.focus();
 }
 function closePalette(restore = true) {
   if ($("palette").classList.contains("hidden")) return;
@@ -2412,11 +2416,179 @@ function closePalette(restore = true) {
 function renderPalette(q) {
   const needle = q.trim().toLowerCase();
   const hits = state.sessions.filter(s => workMatches(s, needle));
-  $("pal-list").innerHTML = hits.length
+  $("pal-list").innerHTML = (needle ? '<h3 class="pal-section">會話</h3>' : '') + (hits.length
     ? hits.map(workRow).join("")
-    : '<div class="empty">沒有符合的 session</div>';
+    : '<div class="empty">沒有符合的 session</div>');
+  // 內容搜尋是**附加**的一區,不取代上面的會話命中 —— 兩種記憶方式
+  //(記得名字 / 記得說過的話)都要能找到東西。
+  contentSearchQuery(needle, () => renderContentHits("pal-content", () => closePalette(false)));
+  renderContentHits("pal-content", () => closePalette(false));
   $("pal-list").querySelectorAll(".work-row").forEach((n) =>
     n.addEventListener("click", () => { closePalette(false); openSession(n.dataset.id); }));
+}
+
+// ─────────── P1-1:對話「內容」搜尋(工單 #30,2026-12-22)───────────
+//
+// ⌘K 面板與首頁搜尋框原本只比 `workMatches`(標題/ID/專案路徑)—— 但使用者
+// 記得的往往是「我那天叫它改哪個檔」,不是會話叫什麼名字。內容搜尋走後端
+// `GET /app/v2/search`:transcript 動輒幾十 MB,而且前端手上本來就沒有卡片庫
+// 上限以外的那段歷史,**只能在 server 端搜**。
+//
+// 兩個刻意的設計:
+//   ‧ 防抖 + 單飛(每次新查詢作廢上一發)—— 每打一個字就打一次後端,會讓
+//     8 秒預算的掃描互相排隊,打字越快結果越慢。
+//   ‧ 後端回的 `gaps` / `truncated` 一定畫出來 —— 結果不完整卻畫得像完整,
+//     使用者會把「沒搜到」當成「沒有這件事」。
+const CONTENT_SEARCH_DEBOUNCE = 320, CONTENT_SEARCH_MIN = 2;
+const contentSearch = { q: "", status: "idle", hits: [], gaps: [], truncated: false,
+                        terms: [], seq: 0, timer: null, abort: null };
+
+function contentSearchReset() {
+  clearTimeout(contentSearch.timer);
+  contentSearch.abort?.abort();
+  Object.assign(contentSearch, { q: "", status: "idle", hits: [], gaps: [],
+                                 truncated: false, terms: [], timer: null, abort: null });
+}
+
+// 查詢字串 → 後端查一輪。`render` 是查完要重畫哪個面(面板/首頁各自傳自己的)。
+function contentSearchQuery(q, render) {
+  const needle = String(q || "").trim();
+  clearTimeout(contentSearch.timer);
+  if (needle.length < CONTENT_SEARCH_MIN) {
+    contentSearch.abort?.abort();
+    Object.assign(contentSearch, { q: needle, status: "idle", hits: [], gaps: [],
+                                   truncated: false, terms: [], abort: null });
+    return;
+  }
+  if (needle === contentSearch.q && contentSearch.status !== "error") return;
+  contentSearch.q = needle;
+  contentSearch.status = "loading";
+  contentSearch.timer = setTimeout(async () => {
+    const seq = ++contentSearch.seq;
+    contentSearch.abort?.abort();
+    const abort = contentSearch.abort = new AbortController();
+    try {
+      const body = await apiJSON("/app/v2/search?limit=20&q=" + encodeURIComponent(needle),
+        { cache: "no-store", signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]) });
+      if (seq !== contentSearch.seq) return;          // 被後來的查詢取代
+      contentSearch.hits = Array.isArray(body.hits) ? body.hits : [];
+      contentSearch.terms = Array.isArray(body.terms) ? body.terms : [];
+      contentSearch.gaps = Array.isArray(body.gaps) ? body.gaps : [];
+      contentSearch.truncated = !!body.truncated;
+      contentSearch.status = "ready";
+    } catch (err) {
+      if (seq !== contentSearch.seq || abort.signal.aborted) return;
+      contentSearch.status = "error";
+      contentSearch.hits = []; contentSearch.gaps = []; contentSearch.truncated = false;
+      // 400 = 字太短(後端自己的門檻),不是故障,不必嚇人。
+      if (err.status !== 400) reportConsoleError("contentSearch", err);
+    }
+    if (seq === contentSearch.seq) render();
+  }, CONTENT_SEARCH_DEBOUNCE);
+}
+
+// 片段高亮。摺疊後的索引**不能**拿回原文切(NFKD 會改變長度),所以這裡只做
+// 原文的大小寫不敏感比對 —— 與後端 `_search_snippet` 的錨定方式一致;對不上
+// 就不畫 mark,寧可少一層高亮也不要切壞字。
+function highlightSnippet(text, terms) {
+  const raw = String(text == null ? "" : text);
+  const safe = (terms || []).filter(Boolean).map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!safe.length) return esc(raw);
+  let re;
+  try { re = new RegExp("(" + safe.join("|") + ")", "gi"); }
+  catch (_) { return esc(raw); }
+  return raw.split(re).map((part, i) =>
+    i % 2 ? '<mark>' + esc(part) + '</mark>' : esc(part)).join("");
+}
+
+const CONTENT_SOURCE_NOTE = {
+  cards: "", transcript: "更早的歷史",
+};
+function contentHitRow(hit, index) {
+  const s = state.sessions.find(x => x.id === hit.session_id);
+  const when = activityTime(hit.ts);
+  const note = CONTENT_SOURCE_NOTE[hit.source] || "";
+  return '<button type="button" class="content-hit" data-hit="' + index + '">' +
+    '<span class="work-text"><strong>' + esc(s?.title || hit.session_id) +
+    (note ? ' <span class="pill pill-note">' + esc(note) + '</span>' : '') + '</strong>' +
+    '<small class="content-snip">' + highlightSnippet(hit.snippet, contentSearch.terms) + '</small>' +
+    '</span><span class="content-meta">' + esc(hit.role === "user" ? "我" : "回覆") +
+    (when ? '<small>' + esc(activityFormat.format(when)) + '</small>' : '') + '</span></button>';
+}
+
+// 內容命中區塊 → 指定容器。回傳有沒有畫出東西(呼叫端決定要不要顯示容器)。
+function renderContentHits(containerId, onPick) {
+  const el = $(containerId);
+  if (!el) return false;
+  if (contentSearch.status === "idle") { el.innerHTML = ""; return false; }
+  const head = '<h3 class="pal-section">對話內容</h3>';
+  if (contentSearch.status === "loading") {
+    el.innerHTML = head + '<p class="work-empty working" role="status">搜尋對話內容…</p>';
+    return true;
+  }
+  if (contentSearch.status === "error") {
+    el.innerHTML = head + '<p class="work-empty">對話內容搜尋失敗（會話名稱的結果仍在上面）。</p>';
+    return true;
+  }
+  const notes = [];
+  if (contentSearch.truncated) notes.push("命中太多，只顯示最新的一批");
+  for (const g of contentSearch.gaps) notes.push(g);
+  el.innerHTML = head + (contentSearch.hits.length
+      ? contentSearch.hits.map(contentHitRow).join("")
+      : '<p class="work-empty">對話內容裡沒有符合的訊息。</p>') +
+    (notes.length ? '<p class="content-gaps">⚠️ ' + esc(notes.join("；")) + '</p>' : '');
+  el.querySelectorAll(".content-hit").forEach((n) => n.addEventListener("click", () => {
+    const hit = contentSearch.hits[Number(n.dataset.hit)];
+    if (hit) { onPick?.(); openContentHit(hit); }
+  }));
+  return true;
+}
+
+// 命中 → 開那條會話並捲到那則訊息。
+let pendingCardJump = null;
+function openContentHit(hit) {
+  pendingCardJump = hit.card_id ? { id: hit.card_id, session: hit.session_id } : null;
+  openSession(hit.session_id);
+  if (!hit.card_id) {
+    // transcript 命中沒有卡片 —— 不要假裝捲得到。講清楚它在哪裡。
+    toast("這則訊息在更早的歷史裡，請用卡片上方的「顯示更早的訊息」往上翻");
+  }
+}
+
+// 快照載完後消化跳轉。找不到就誠實說找不到,不要靜靜地停在底部。
+function consumeCardJump() {
+  const jump = pendingCardJump;
+  if (!jump) return;
+  pendingCardJump = null;
+  if (jump.session !== state.current) return;
+  if (!scrollToCard(jump.id)) toast("那則訊息不在已載入的範圍內，請往上翻");
+}
+
+function scrollToCard(cardId) {
+  const el = $("cards");
+  const findNode = () => Array.from(el.children).find(
+    (n) => Array.isArray(n._cards) && n._cards.some((c) => c.id === cardId));
+  let node = findNode();
+  if (!node) {
+    const ordered = orderedCards();
+    if (!ordered.some((c) => c.id === cardId)) return false;
+    const turn = groupTurns(ordered).find((t) => t.cards.some((c) => c.id === cardId));
+    if (!turn) return false;
+    // 視窗錨移到那個回合。先把 follow 關掉並對齊 cardScroll.top,否則
+    // `renderCards` 開頭的 trackCardScroll 會因為「人在底部」把起點又推回尾端,
+    // 把剛剛移進來的舊卡再踢出 DOM。
+    cardScroll.follow = false;
+    cardScroll.top = el.scrollTop;
+    cardRenderFirstId = turn.cards[0].id;
+    renderCards();
+    node = findNode();
+  }
+  if (!node) return false;
+  cardScroll.follow = false;
+  node.scrollIntoView({ block: "center" });
+  node.classList.add("card-hit");
+  setTimeout(() => node.classList.remove("card-hit"), 2400);
+  return true;
 }
 
 // ───────────────────────── P1:開新工作 ─────────────────────────
