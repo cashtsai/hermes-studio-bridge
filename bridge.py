@@ -12073,6 +12073,8 @@ async def pair_claim(request: Request, response: Response = None):
             extra.update(scope=CONSOLE_REMOTE_SCOPE, expires=issued + CONSOLE_REMOTE_TOKEN_TTL)
             if meta.get("relay_host"):
                 extra["relay_host"] = meta["relay_host"]
+    # P3-1:記下發放當下的 UA,裝置清單才分得出「哪一列是哪個瀏覽器」。
+    extra = {**(extra or {}), "user_agent": _pair_ua(request)}
     token, device = await asyncio.to_thread(
         _pair_issue_device_token, name, platform, claim_user_id, extra)
     if response is not None and console == CONSOLE_REMOTE_SCOPE and meta.get("relay_host"):
@@ -12441,10 +12443,44 @@ async def _line_delivery_startup():
     task.add_done_callback(_BG_TASKS.discard)
 
 
+#: `last_seen` 的落盤節流(工單 #30 P3-1)。
+#
+# `_check_auth` 刻意**只在記憶體裡**更新 last_seen(每次請求都寫檔 = 每次請求
+# 一次 fsync)。代價是 bridge 一重啟,清單上每一列的「最後使用」就退回發放時間
+# —— 而「裝置清單」這個功能的全部價值就在那一欄。
+#
+# 折衷:在**讀清單**的時候順手落盤一次(最多 5 分鐘一次)。讀清單是人按出來的
+# 動作,不是熱路徑;而且正好就是那一欄要被看的時刻。
+_DEVICE_SEEN_FLUSH = {"ts": 0.0}
+_DEVICE_SEEN_FLUSH_EVERY = 300.0
+
+
+def _pair_ua(request: Request) -> str:
+    """User-Agent,截短。清單上要能分辨「哪一列是我現在這台」——
+    名字全都叫 "Console" 的時候,UA 是唯一的線索。
+
+    截到 200 字:UA 字串本來就會長到荒謬,而且這個值會原樣進偏好/裝置清單
+    再送回瀏覽器。前端負責跳脫,這裡負責不讓它無界。
+    """
+    return str(request.headers.get("user-agent") or "")[:200]
+
+
+def _device_tokens_flush() -> None:
+    """把記憶體裡的 last_seen 落盤(**同步**,由 to_thread 呼叫)。"""
+    with _PAIR_LOCK:
+        _save_device_tokens(_DEVICE_TOKENS)
+    _DEVICE_SEEN_FLUSH["ts"] = time.time()
+
+
 @app.get("/pair/devices")
 async def pair_devices(request: Request):
     """List paired devices (desktop only). Tokens are returned hashed, not raw."""
     _check_auth(request)
+    # 呼叫端手上的 token → 它自己那一列要標出來。P3-1 的紅線是「撤銷只能撤
+    # 別人,撤自己要二次確認」,而前端要能執行那條規則就得先知道哪一列是自己。
+    auth = request.headers.get("authorization", "")
+    mine = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    mine_id = _short_hash(mine) if mine and not hmac.compare_digest(mine, BRIDGE_TOKEN) else ""
     with _PAIR_LOCK:
         out = [
             # scope/expires 一起吐出去:機主 2026-10-30 拍板「可撤銷比可觀察
@@ -12457,9 +12493,20 @@ async def pair_devices(request: Request):
              "scope": d.get("scope") or None,
              "is_remote_console": str(d.get("scope") or "") == CONSOLE_REMOTE_SCOPE,
              "expires": d.get("expires"),
-             "created": d.get("created"), "last_seen": d.get("last_seen")}
+             "created": d.get("created"), "last_seen": d.get("last_seen"),
+             # P3-1:UA 是「這列到底是誰」的唯一線索(名字全都叫 Console 時)。
+             "user_agent": d.get("user_agent") or "",
+             # 自己那一列。撤自己 = 當場登出,所以 UI 要能分辨並要求二次確認。
+             "is_current": bool(mine_id) and _short_hash(t) == mine_id}
             for t, d in _DEVICE_TOKENS.items()
         ]
+    if time.time() - _DEVICE_SEEN_FLUSH["ts"] > _DEVICE_SEEN_FLUSH_EVERY:
+        # 讀清單時順手把 last_seen 落盤(見 _DEVICE_SEEN_FLUSH 的註解)。
+        # 失敗不該讓清單讀不到 —— 清單是唯讀的事,落盤只是順手。
+        try:
+            await asyncio.to_thread(_device_tokens_flush)
+        except Exception as exc:  # noqa: BLE001
+            _log_exc("pair_devices.flush", exc, expected=True)
     return {"devices": out}
 
 
@@ -12502,7 +12549,24 @@ async def pair_revoke(request: Request):
         _log_exc("pair_revoke", _exc, expected=True)
         body = {}
     dev_id = (body.get("id") or "").strip()
+    # P3-1 紅線:**撤自己要二次確認**。前端已經會問一次,但伺服器這邊也要擋 ——
+    # 一次誤點就把自己登出、而且 token 是不可逆地從表裡刪掉(沒有「復原」),
+    # 這種操作不該只靠 UI 的一道閘。
+    #
+    # 用 master BRIDGE_TOKEN 呼叫的人**撤不到自己**(master 不在這張表裡),
+    # 所以這條規則只會擋到「拿 device token 撤自己那一列」的情況 —— 也就是
+    # 真的會把自己鎖在外面的那一種。
+    auth = request.headers.get("authorization", "")
+    mine = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if (mine and not hmac.compare_digest(mine, BRIDGE_TOKEN)
+            and _short_hash(mine) == dev_id and not body.get("confirm_self")):
+        raise http_err(409, "REVOKE_SELF_NEEDS_CONFIRM",
+                       "這是你現在用的憑證,撤銷後這台電腦會立刻登出",
+                       "確定要撤就再送一次並帶 confirm_self: true")
     removed = await asyncio.to_thread(_pair_revoke_locked, dev_id)
+    if removed:
+        _log_event("pair_revoked", device_id=dev_id, count=removed,
+                   self_revoke=bool(mine and _short_hash(mine) == dev_id))
     return {"revoked": removed}
 
 
@@ -15938,7 +16002,7 @@ async def pair_claim_voucher(request: Request):
     account_id = str(payload.get("account_id") or "")
     token, device = await asyncio.to_thread(
         _pair_issue_device_token, name, platform, None,
-        {"pocket_account_id": account_id})
+        {"pocket_account_id": account_id, "user_agent": _pair_ua(request)})
     _log_event("pair_claim_voucher",
                device=name, platform=platform,
                account_hash=_short_hash(account_id),
