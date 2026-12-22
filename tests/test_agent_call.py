@@ -90,7 +90,9 @@ class _Env:
             patch.object(bridge, "v2_session_input", self.dispatch),
             # 絕不代審:approval 核心全上哨兵,測試尾聲驗證零觸碰。
             patch.object(bridge, "_approval_decide_core", MagicMock()),
-            patch.object(bridge, "_cc_key_core", MagicMock()),
+            # ⚠️ P6(2026-12-22):原本這裡還有 `_cc_key_core` 哨兵(擋
+            # 「代按 TUI 鍵」)。那支隨 tmux 後端刪了;現在**唯一**的決議
+            # 入口是 `_approval_decide_core`,上面那顆哨兵就覆蓋全部。
             patch.object(bridge.CODEX_APP, "decide_thread_approval", MagicMock()),
         ]
 
@@ -105,7 +107,6 @@ class _Env:
 
     def assert_no_auto_approve(self, tc):
         bridge._approval_decide_core.assert_not_called()
-        bridge._cc_key_core.assert_not_called()
         bridge.CODEX_APP.decide_thread_approval.assert_not_called()
 
     def cards(self, sid):

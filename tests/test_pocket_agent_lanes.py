@@ -192,23 +192,10 @@ class TestPocketAgentLanes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(getattr(ctx.exception, "status_code", None), 409)
         self.assertEqual(reg.sessions, {}, "被擋下來還是建了 = 守門沒作用")
 
-    async def test_cc_question_choice_sends_digit_then_enter(self):
-        tmux = AsyncMock(return_value=(0, "", ""))
-        pane = "Choose a release lane\n  1. Stable\n  2. Preview\nEnter to select"
-        with (
-            patch.object(bridge, "_tmux_alive", AsyncMock(return_value=True)),
-            patch.object(bridge, "_tmux_capture_cached", AsyncMock(return_value=pane)),
-            patch.object(bridge, "_cc_conf_rows", return_value=[]),
-            patch.object(bridge, "_tmux_run", tmux),
-        ):
-            res = await bridge._cc_key_core("pocket-cc-test", "2")
-
-        self.assertTrue(res["ok"])
-        self.assertEqual(
-            [call.args for call in tmux.await_args_list],
-            [("send-keys", "-t", "pocket-cc-test", "-l", "2"),
-             ("send-keys", "-t", "pocket-cc-test", "Enter")],
-        )
+    # ⚠️ P6(2026-12-22):`test_cc_question_choice_sends_digit_then_enter`
+    # 刪了 —— 它驗的是「選第 2 個選項 = 送數字鍵 2 再送 Enter」,受測對象
+    # `_cc_key_core` 整支隨 pane 層退役。cc2 的選項是結構化審批的 key,
+    # 走 `POST /app/v1/approvals/{id}/decision`,不是按鍵。
 
     async def test_activate_codex_lane_uses_app_server_without_tmux(self):
         cwd = tempfile.mkdtemp(prefix="pocket-cx-cwd-")

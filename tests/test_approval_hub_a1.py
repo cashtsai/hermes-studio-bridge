@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 _TMP = tempfile.mkdtemp(prefix="a1-canon-")
 os.environ["POCKET_CANON_DB"] = os.path.join(_TMP, "canonical.db")
@@ -87,38 +87,40 @@ class TestWireShape(unittest.TestCase):
 
 class TestDecideCore(unittest.TestCase):
     def test_past_deadline_before_sweeper_never_dispatches(self):
+        """過了 deadline 但掃過期的還沒跑到 → 409,而且**一個 provider 都不碰**。
+
+        ⚠️ P6(2026-12-22):哨兵從 `_cc_status_core`(tmux)換成 cc2 的等待者
+        查表(`cc_sdk.registry()`)。守的事沒變:過期的審批不准被派送下去 ——
+        連「去看一眼有沒有等待者」都不該發生。
+        """
         aid = "late-device"
-        row = {"status": "pending", "expires_at": time.time() - 1, "source": "claude_code:qa"}
+        row = {"status": "pending", "expires_at": time.time() - 1, "source": "cc2:qa"}
         with patch.object(bridge, "_approval_get_row", return_value=row), \
-                patch.object(bridge, "_cc_status_core", AsyncMock()) as provider, \
+                patch.object(bridge.cc_sdk, "registry", MagicMock()) as provider, \
                 self.assertRaises(bridge.BridgeError) as expired:
             asyncio.run(bridge._approval_decide_core(aid, {"approve": True}))
         self.assertEqual(expired.exception.status_code, 409)
-        provider.assert_not_awaited()
+        provider.assert_not_called()
 
-    def test_phone_and_web_cannot_dispatch_two_keys_for_one_prompt(self):
-        aid, name = "qa-dual-device", "handoff-test"
+    def test_legacy_tmux_approval_is_expired_not_silently_swallowed(self):
+        """⚠️ P6(2026-12-22):`claude_code:` 前綴的審批只剩**舊列**。
+
+        原本這裡是 `test_phone_and_web_cannot_dispatch_two_keys_for_one_prompt`
+        —— 手機與網頁同時按、只准送一次 TUI 鍵。那個競態隨按鍵派送一起消失
+        (cc2 的決議是一次 API 呼叫,而且冪等收據在 `_approval_decide_core`
+        上游就擋掉第二下)。
+
+        現在要釘住的是**舊列怎麼死**:tmux 時代留在 DB 的 pending 列,等待者
+        (pane 上那個確認框)早就不在了。必須標成 expired 再回 409 ——
+        靜默吞掉會讓 app 一直顯示一張按不動的卡。
+        """
+        aid, name = "qa-legacy-tmux", "handoff-test"
         _insert_legacy(aid, "claude_code:" + name)
-        async def exercise():
-            entered, release = asyncio.Event(), asyncio.Event()
-            async def key(*args):
-                entered.set()
-                await release.wait()
-            with patch.dict(bridge._CC_APPROVAL_ACTIVE, {name: {"aid": aid}}), \
-                    patch.object(bridge, "_cc_status_core", AsyncMock(return_value={"prompt":{"title":"QA"}})), \
-                    patch.object(bridge, "_cc_key_core", AsyncMock(side_effect=key)) as send, \
-                    patch.object(bridge, "_cc_cards_feed_approval"):
-                phone = asyncio.create_task(bridge._approval_decide_core(aid, {"key":"1", "approve":True}))
-                await asyncio.wait_for(entered.wait(), 2)
-                web = asyncio.create_task(bridge._approval_decide_core(aid, {"key":"2", "approve":False}))
-                await asyncio.sleep(0)
-                release.set()
-                first, second = await asyncio.gather(phone, web)
-                send.assert_awaited_once_with(name, "1")
-                self.assertEqual(first["status"], "approved")
-                self.assertTrue(second["idempotent"])
-                self.assertEqual(second["status"], first["status"])
-        asyncio.run(exercise())
+        with patch.object(bridge, "_cc_cards_feed_approval"):
+            with self.assertRaises(bridge.BridgeError) as err:
+                asyncio.run(bridge._approval_decide_core(aid, {"approve": True}))
+        self.assertEqual(err.exception.status_code, 409)
+        self.assertEqual(bridge._approval_get_row(aid)["status"], "expired")
 
     def _decide(self, aid, body):
         return asyncio.run(bridge._approval_decide_core(aid, body))
@@ -209,24 +211,47 @@ class TestDecideCore(unittest.TestCase):
 
 
 class TestWritersKeepColumns(unittest.TestCase):
-    def test_cc_create_and_reupsert_keeps_new_cols(self):
-        prompt = {"kind": "menu", "semantic": "question", "title": "選一個",
-                  "options": [{"key": "1", "label": "甲"}, {"key": "2", "label": "乙"}]}
-        aid = bridge._cc_approval_create("Ops", prompt)
-        d = bridge._approval_get_row(aid)
+    # ⚠️ P6(2026-12-22):這兩支原本測的是 `_cc_approval_create(name, prompt)`
+    # —— 刮 TUI 畫面得到的 prompt dict → approvals 列,並由 bridge 從 label
+    # 猜 style(Allow=primary、Don't allow=danger)。那整條退役了。
+    # cc2 的寫入者是 `_cc2_approval_db_upsert(record)`,record 由 cc_sdk 組好
+    # (kind 與 style 在**誕生點**就標對,不靠 label 猜)。所以改測它。
+
+    def _cc2_record(self, aid, kind, options):
+        now = time.time()
+        return {"id": aid, "title": "t", "source": "cc2:Ops", "risk": "",
+                "detail": "d", "created_at": now, "expires_at": now + 600,
+                "session_id": "cc2:Ops", "kind": kind, "options": options}
+
+    def test_cc2_upsert_and_reupsert_keeps_new_cols(self):
+        rec = self._cc2_record("cc2-q1", "question",
+                               [{"key": "1", "label": "甲"},
+                                {"key": "2", "label": "乙"}])
+        with patch.object(bridge, "_cc2_approval_push"):
+            bridge._cc2_approval_db_upsert(rec)
+        d = bridge._approval_get_row("cc2-q1")
         self.assertEqual((d["provider"], d["kind"], d["session_id"]),
-                         ("claude_code", "question", "claude_code:Ops"))
-        # question 無 danger 語意
+                         ("cc2", "question", "cc2:Ops"))
+        # question 無 danger 語意(這正是 10-29 那個「提問被渲染成權限確認」
+        # 的反向守門:kind 不准被硬寫成 permission)
         self.assertTrue(all(o.get("style") is None for o in d["options"]))
 
-    def test_cc_permission_styles(self):
-        prompt = {"kind": "menu", "semantic": "permission", "title": "wants to run",
-                  "options": [{"key": "1", "label": "Allow"},
-                              {"key": "2", "label": "Allow always"},
-                              {"key": "3", "label": "Don't allow"}]}
-        aid = bridge._cc_approval_create("Ops", prompt)
-        styles = {o["key"]: o.get("style") for o in bridge._approval_get_row(aid)["options"]}
-        self.assertEqual(styles, {"1": "primary", "2": "primary", "3": "danger"})
+    def test_cc2_permission_styles_come_from_the_record(self):
+        rec = self._cc2_record("cc2-p1", "permission",
+                               [{"key": "approve", "label": "Allow",
+                                 "style": "primary"},
+                                {"key": "approve_for_session",
+                                 "label": "Allow always", "style": "primary"},
+                                {"key": "deny", "label": "Don't allow",
+                                 "style": "danger"}])
+        with patch.object(bridge, "_cc2_approval_push"):
+            bridge._cc2_approval_db_upsert(rec)
+        d = bridge._approval_get_row("cc2-p1")
+        styles = {o["key"]: o.get("style") for o in d["options"]}
+        self.assertEqual(styles, {"approve": "primary",
+                                  "approve_for_session": "primary",
+                                  "deny": "danger"})
+        self.assertEqual(d["kind"], "permission")
 
     def test_codex_upsert_style_canonicalized(self):
         rec = {"id": "codex-t1", "title": "t", "source": "codex:th-9", "risk": "high",

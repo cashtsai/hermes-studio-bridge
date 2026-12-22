@@ -19210,32 +19210,35 @@ def _cc_approvals_excluded() -> set:
         return set()
 
 
-def _cc_approval_scope_names() -> set:
-    """審核外送作用域 = (enabled ccsess ∪ app-owned) − 排除檔。"""
-    enabled = {name for name, _wd, en in _cc_conf_rows() if en == "1"}
-    return (enabled | _cc_app_owned_names()) - _cc_approvals_excluded()
+# ⚠️ P6(2026-12-22):`_cc_approval_scope_names` 刪了 —— 它算的是「哪些
+# session 的 TUI 確認框該被外送成審核」(= enabled 的 ccsess ∪ app 開的
+# − 排除檔)。刮畫面那條管線退役後沒有「要不要外送」這個問題:cc2 的審批是
+# SDK 主動回呼,每一筆都是真的、都要送。
 
 
 def _norm_cc_workdir(path: str) -> str:
     return os.path.realpath(os.path.abspath(os.path.expanduser(path or "")))
 
 
-def _cc_name_for_cwd(cwd: str | None):
-    if not cwd:
-        return None
-    target = _norm_cc_workdir(cwd)
-    for name, workdir, _enabled in _cc_conf_rows():
-        if _norm_cc_workdir(workdir) == target:
-            return name
-    return None
-
-
 def _cc_names_for_cwd(cwd: str | None) -> list:
-    """同 workdir 的所有 conf 名(撞 workdir 時 hook 需要用 session_id 消歧)。"""
-    if not cwd:
+    """同 workdir 的所有 CC session 名。
+
+    `/ccsessions/_hook` 在 sid 反查不到名字時靠它列候選(撞 workdir 時還要再
+    消歧)。⚠️ P6(2026-12-22):來源從 ccsess 設定檔改成 cc2 registry ——
+    設定檔那份已經沒有人維護了,再讀它會讓**所有** cc2 session 的 hook 在
+    「sid 還沒 pin」的第一則就被當成 no_candidates 丟掉。
+    """
+    if not cwd or not cc_sdk.enabled():
         return []
     target = _norm_cc_workdir(cwd)
-    return [n for n, w, _e in _cc_conf_rows() if _norm_cc_workdir(w) == target]
+    try:
+        reg = cc_sdk.registry()
+        return [n for n, sess in reg.sessions.items()
+                if not getattr(sess, "archived", False)
+                and _norm_cc_workdir(getattr(sess, "workdir", "") or "") == target]
+    except Exception as _exc:  # noqa: BLE001 — 列不出來就當沒候選,不要讓 hook 500
+        _log_exc("_cc_names_for_cwd", _exc, expected=True)
+        return []
 
 
 def _cc_fresh_hook_state(name: str):
@@ -21393,226 +21396,22 @@ async def cc_session_input(name: str, request: Request):
 # `_cc2_input_core` 裡。2026-10-25 換網雙送那個病灶還在,別再拔一次。
 
 
-async def _cc_capture_pane_fresh(name: str) -> str:
-    """Capture the tmux pane RIGHT NOW (no cache) — used where staleness would
-    lie, e.g. verifying an interrupt actually landed."""
-    _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-    return pane
-
-
-def _cc_pane_busy(pane: str, title: str | None = None) -> bool:
-    """CC pane 忙碌判讀的**唯一入口**(2026-08-16 起走 cc_detect manifest 引擎)。
-    舊版有 5 處 inline 的 `_CC_BUSY_RE.search(pane) or "esc to interrupt"`,
-    規則一漂移要改五個地方;現在規則是資料(cc_detect.DEFAULT_MANIFEST,
-    env `CC_DETECT_MANIFEST` 可覆寫熱更新),且預設 manifest 把舊的兩個訊號
-    (spinner 計時行 / esc to interrupt)都收為 working —— 行為是舊判讀的
-    嚴格超集。title(OSC 終端標題,braille spinner 比 pane 內容穩)有現成的
-    就傳;**不要**為了它在熱路徑多打一次 tmux round-trip。"""
-    return cc_detect.classify(pane, title)["state"] == "working"
-
-
-def _cc_pane_blocked(pane: str, title: str | None = None) -> bool:
-    """CC pane 卡審批判讀(權限/確認選單 → blocked)—— herdr 語意的新能力。
-
-    選單的**結構化解析**仍走 `_cc_prompt`(那邊要選項、不是 bool)。這支只回
-    「它在等人」這個事實,用在 `_cc_prompt` **解不出**選項的時候 —— 見
-    `_cc_status_core` 裡 `st["blocked"]` 的註解(2026-08-18 隱形卡住事故)。
-    2026-10-13 之前這支沒有任何生產呼叫點,所以那個事故的洞一直沒被補上。"""
-    return cc_detect.classify(pane, title)["state"] == "blocked"
-
-
-# ── 第二刀:hook 漏發終止事件時的 pane 兜底(2026-12-06 機主實機 build 257)──
-# `_cc_status_core` 原本只要 hook state 還在 `_CC_HOOK_TTL`(600s)內就**完全
-# 不看 pane**。Claude Code 的 Stop hook 會漏發 —— 同一份 bridge.out.log 當天
-# 470 次 UserPromptSubmit 只對上 413 次 Stop,漏發是常態不是意外 —— 漏掉那輪
-# app 的「回覆中」就一路亮到 TTL 到期才翻面(實測 604 秒)。
+# ⚠️ P6(2026-12-22):這裡整層刪了 —— `_cc_capture_pane_fresh`、
+# `_cc_pane_busy|blocked|clearly_idle`、`_cc_pane_captured_at`、
+# `_cc_pane_idle_streak`、`_cc_log_busy_fixup`、`_cc_busy_verdict`,以及
+# `_CC_PANE_IDLE_GRACE` / `_CC_BUSY_MIN_IDLE_SAMPLES` / `_CC_SOFT_IDLE_SOURCES`
+# 那組常數。
 #
-# 解法刻意**不是**把 TTL 調小:那只是把假忙碌縮短,沒解決「hook 遮蔽事實」這個
-# 結構問題(而且 TTL 另有用途,長回合要靠它撐住「它還活著」的訊號)。
-# 改成:**hook 說 busy、但 pane 連續 K 秒掃不到 spinner → 信 pane**。
+# 它們在做的事是**從畫面猜「現在到底忙不忙」**:hook 說忙、pane 連續 K 秒沒動
+# 就信 pane;hook 推論出來的 busy=False 又不能蓋過還在轉的 spinner……
+# 整個仲裁機制存在的唯一理由是「Claude Code 的 hook 會漏發」。
+# cc2 的回合邊界由 SDK 直接給(`turn_end`),沒有可漏的通道,也沒有畫面可看。
 #
-# K 怎麼定:
-#   ‧ 下限綁 `_PANE_CACHE_TTL`(pane 擷取有 5 秒快取)的兩倍 —— 不然「連續 K
-#     秒」可能從頭到尾都在看**同一張**快取 pane,一次擷取抖動就足以翻面。
-#     2×TTL 保證這段時間內至少換過一張新 pane。
-#   ‧ 工具長時間執行期間 spinner 仍在(cc_detect 判 working),所以跑半小時的
-#     Bash 不會被誤判;真正會停在 idle 的只有「回合已經結束」。
-#   ‧ 上限只要遠小於 600 秒就達到目的 —— 10 秒 vs 604 秒是兩個量級。
-_CC_PANE_IDLE_GRACE = max(8.0, _PANE_CACHE_TTL * 2)
-
-# 「連續 K 秒」在稀疏輪詢下**不等於**看了很多張畫面:沒有訂閱者時 follower 走
-# 低頻巡(見 `_cc_card_follower` 的 bg_watch 節奏),兩次取樣可能相隔十幾秒 ——
-# 於是「連續 10 秒閒置」實際只有兩個樣本,而 TUI 重繪中途、tmux 回半截畫面都是
-# 單張就夠騙人的東西。所以秒數之外再加一條硬條件:這段連續閒置必須是**N 張
-# 不同的 pane 擷取**都說閒置。N=2 是下限(一張都能翻面才是真的危險),搭配
-# 秒數門檻等於「至少兩次獨立取樣、且橫跨 ≥K 秒」。
-_CC_BUSY_MIN_IDLE_SAMPLES = 2
-
-_CC_PANE_IDLE_SINCE: dict[str, float] = {}      # name -> 連續閒置的起算 epoch
-_CC_PANE_IDLE_SAMPLES: dict[str, tuple] = {}    # name -> (張數, 最後計入的擷取戳)
-_CC_BUSY_FIXUP_LOGGED: dict[str, tuple] = {}    # name -> 已記過的 (事件, hook 戳)
-
-# 由 bridge **自己推論**出來的 busy=False(不是 CLI 發的 Stop hook)。
-# 推論不是事實,所以凡是來源落在這裡的 idle 都要留逃生門:
-#   ‧ `_cc_busy_verdict`:pane 還在轉就以 pane 為準(反向逃生門);
-#   ‧ `_cc_interrupt_core`:**不准**靠它走 already_idle 捷徑(否則停止鈕謊報);
-#   ‧ `busy_since` 不准在這種翻面時被清掉(撤銷後要還得回來)。
-_CC_SOFT_IDLE_SOURCES = ("api_error",)
+# ⚠️ `_CC_HOOK_STATE` / `_CC_TURN_GEN` / `_CC_TURN_STARTED_AT` **沒有**跟著刪:
+# `/ccsessions/_hook` 仍在線上(cc2 也會送 hook),`_cc_fresh_hook_state` 還有
+# 消費者。刪的只有「用 pane 覆寫 hook」那一層。
 
 
-def _cc_pane_clearly_idle(pane: str, title: str | None = None) -> bool:
-    """這張畫面**明確**閒置嗎? —— 注意「明確閒置」≠「不忙」,差別是兩種會騙人
-    的畫面,兩個呼叫端(兜底計時、停止鍵捷徑)都必須一樣保守:
-      ‧ `blocked`(卡權限/確認框)不算閒置 —— 那種回合還活著、還在等人;
-      ‧ 空畫面不算閒置 —— tmux 逾時 / capture 失敗都回 ""(見 `_tmux_run` 的
-        rc=124 路徑),而 cc_detect 把空字串判成 idle。
-    """
-    return (bool(str(pane or "").strip())
-            and cc_detect.classify(pane, title)["state"] == "idle")
-
-
-def _cc_pane_captured_at(name: str) -> float:
-    """這張快取 pane 是什麼時候擷取的(monotonic);沒有快取紀錄回 0.0。
-    用來分辨「兩次判讀看的是不同畫面」還是「同一張快取被看了兩次」。"""
-    hit = _PANE_CACHE.get(name)
-    try:
-        return float(hit[0]) if hit else 0.0
-    except (TypeError, ValueError, IndexError):
-        return 0.0
-
-
-def _cc_pane_idle_streak(name: str, pane: str, hook_state: dict | None,
-                         title: str | None = None, now: float | None = None,
-                         captured_at: float = 0.0, commit: bool = True) -> tuple:
-    """pane 連續「明確閒置」的 (秒數, 獨立取樣張數)。pane 一忙就整段歸零。
-
-    三個刻意的保守條款(每一條都是為了「寧可晚翻面,也不要誤翻」):
-      ‧ 「明確閒置」的定義見 `_cc_pane_clearly_idle` —— blocked 與空畫面都不算
-        (前者回合還活著、翻掉會把一個 turn 拆成兩段,而「它在等人」另有
-        `st["blocked"]` 在報;後者 tmux 打個嗝就能把真忙碌的回合翻成閒置)。
-      ‧ 計時起點不得早於 hook 說「開始忙」的那一刻。UserPromptSubmit 回來後
-        spinner 要 ~0.5-2.5s 才畫出來(見 `_cc_hook_deferred_disambiguate`),
-        沒這個下限的話,上一輪殘留的閒置計時會讓新回合一開跑就被翻掉。
-      ‧ 張數只在**擷取戳變了**才加一 —— 同一張快取 pane 被看兩次只算一個樣本
-        (呼叫端兩條路徑共用這份狀態,不然首頁列表與 status 互相幫對方湊數)。
-        擷取戳問不到(0.0,例如測試替身繞過 `_PANE_CACHE`)時退回「一次呼叫算
-        一個樣本」—— 秒數門檻仍在,不會因此變寬。
-
-    `commit=False` = 「不推進計時、只看一眼」,給「這次值不值得花一次 tmux 去抓
-    OSC 標題」那個決定用(見 `_cc_busy_verdict`)。同一份算式兩種用法,不另寫
-    一份偷看邏輯 —— 兩份一定會漂移。
-    """
-    now = time.time() if now is None else now
-    if not _cc_pane_clearly_idle(pane, title):
-        if commit:
-            _CC_PANE_IDLE_SINCE.pop(name, None)
-            _CC_PANE_IDLE_SAMPLES.pop(name, None)
-        return 0.0, 0
-    since = (_CC_PANE_IDLE_SINCE.setdefault(name, now) if commit
-             else _CC_PANE_IDLE_SINCE.get(name, now))
-    seen, last_at = _CC_PANE_IDLE_SAMPLES.get(name, (0, -1.0))
-    cap = float(captured_at or 0.0)
-    if cap <= 0.0 or cap != last_at:
-        seen += 1
-        if commit:
-            _CC_PANE_IDLE_SAMPLES[name] = (seen, cap)
-    floor = 0.0
-    if hook_state:
-        try:
-            floor = float(hook_state.get("updated_at") or 0.0)
-        except (TypeError, ValueError):
-            floor = 0.0
-    return max(0.0, now - max(since, floor)), seen
-
-
-def _cc_log_busy_fixup(name: str, event: str, hook_state: dict, **fields) -> None:
-    """同一個「被兜底修掉的 hook 狀態」只記一次 log。
-
-    卡片開著時 status 每 1.2~2.5 秒打一次,而被翻掉的 hook state 會一直留著
-    (兜底刻意不回寫),不節流就是每秒一行把 log 洗掉。"""
-    key = (event, str(hook_state.get("updated_at") or ""))
-    if _CC_BUSY_FIXUP_LOGGED.get(name) == key:
-        return
-    _CC_BUSY_FIXUP_LOGGED[name] = key
-    _log_event(event, session=name,
-               hook_source=str(hook_state.get("source") or ""), **fields)
-
-
-async def _cc_busy_verdict(name: str, pane: str, hook_state: dict | None,
-                           title: str | None = None,
-                           captured_at: float = 0.0,
-                           get_title=None) -> dict:
-    """**「hook 遮蔽 vs pane 兜底」的唯一判斷點。**
-
-    2026-12-06 的驗收抓到:這段邏輯原本在 `_cc_status_core` 與 `_cc_row_build`
-    各有一份一模一樣的拷貝,第一輪只修了 status —— app 首頁列表那行的 running
-    動畫因此照樣假忙碌到 TTL 到期。複製貼上第二份的代價就是「下次又只修一邊」,
-    所以兩條路一律走這支;要驗的話驗這支(見 tests/test_cc_busy_truth.py 的
-    `SharedVerdictTest`:同一份假 busy 的 hook state,兩條路徑必須同結論)。
-
-    OSC 標題(cc_detect 最高優先、最穩的忙碌訊號)**只在它能改變結論的那一刻才
-    抓**:`get_title` 是個 lazy 取得器,只有在我們正要拿推論蓋掉對方時才被
-    await —— 翻面的門檻都滿足了(秒數 + 張數)、或推論說 idle 而 pane 看起來
-    不忙。理由是成本:它要一次 tmux display-message,而 `_cc_status_core` 是
-    熱路徑(卡片 follower 每秒一圈、模式切換迴圈最多連按 6 次、審批決策也會打),
-    平常那些「hook 說 busy、pane 也在轉」的輪詢根本用不到它。沒有 hook state 時
-    維持 pane-only(= 修前行為,沒有推論要防);兩條路徑共用同一條規則,所以
-    結論一致。
-
-    回 dict:
-      busy       對外該報的忙碌狀態
-      reason     hook / pane / pane_override / soft_idle_revoked
-      soft_idle  這個 busy=False 是**推論**出來的(呼叫端不准拿它當事實,
-                 尤其不准因此清掉 `busy_since` —— 推論可能下一圈就被撤銷)
-      idle_s / idle_samples  連續閒置的秒數與獨立取樣張數(log/測試用)
-    """
-    if title is None and get_title is not None and hook_state:
-        # 兩個「意見相左」的方向,各給標題一次說話的機會,而且都挑在最後一刻:
-        #   ‧ 翻面的門檻(秒數 + 張數)都滿足了 → 抓一次標題當最後一道否決權
-        #     (標題還在轉就代表回合其實活著,`_cc_pane_idle_streak` 下面那次
-        #     正式計算會因此歸零,這一圈維持 busy);
-        #   ‧ 推論說 idle、pane 看起來不忙 → 標題還在轉就翻案。
-        if bool(hook_state.get("busy")):
-            peek_s, peek_n = _cc_pane_idle_streak(
-                name, pane, hook_state, captured_at=captured_at, commit=False)
-            want = (peek_s >= _CC_PANE_IDLE_GRACE
-                    and peek_n >= _CC_BUSY_MIN_IDLE_SAMPLES)
-        else:
-            want = (hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
-                    and not _cc_pane_busy(pane))
-        if want:
-            title = await get_title()
-    idle_s, samples = _cc_pane_idle_streak(
-        name, pane, hook_state, title=title, captured_at=captured_at)
-    if not hook_state:
-        return {"busy": _cc_pane_busy(pane, title), "reason": "pane",
-                "soft_idle": False, "idle_s": idle_s, "idle_samples": samples}
-    busy = bool(hook_state.get("busy"))
-    soft_source = hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
-    reason = "hook"
-    if busy and idle_s >= _CC_PANE_IDLE_GRACE and samples >= _CC_BUSY_MIN_IDLE_SAMPLES:
-        # 第二刀:hook 說 busy,但 pane 已經連續 _CC_PANE_IDLE_GRACE 秒、至少
-        # _CC_BUSY_MIN_IDLE_SAMPLES 張畫面明確閒置 → hook 漏發終止事件,信 pane。
-        # 刻意**不**回寫 _CC_HOOK_STATE:這是推論不是事實,寫進去會讓下一輪真的
-        # 忙起來時被自己的推論遮住(方向相反的同一個病)。不回寫也代表下一圈
-        # pane 一轉起來 busy 就自動回 True,不需要任何解除機制。
-        busy, reason = False, "pane_override"
-        _cc_log_busy_fixup(name, "cc_hook_busy_overridden", hook_state,
-                           pane_idle_s=round(idle_s, 1), samples=samples)
-    elif not busy and soft_source and _cc_pane_busy(pane, title):
-        # 反向逃生門:這個 busy=False 是 bridge 從 transcript 推論出來的
-        # (api_error),不是 CLI 發的 Stop。pane 還在轉就以 pane 為準 —— 否則
-        # 萬一 CC 自己重試成功、回合其實還活著,我們的推論會把它遮到 TTL 到期。
-        busy, reason = True, "soft_idle_revoked"
-        _cc_log_busy_fixup(name, "cc_soft_idle_revoked", hook_state)
-    return {"busy": busy, "reason": reason,
-            "soft_idle": (not busy) and (reason == "pane_override" or soft_source),
-            "idle_s": idle_s, "idle_samples": samples}
-
-
-# CC interrupt + busy status (parity with Codex's stop/active). The app uses
-# these to offer a stop button and to detect a running turn reliably instead of
-# guessing from stream silence (which mis-fires on long, quiet commands).
 @app.post("/ccsessions/{name}/interrupt")
 async def cc_session_interrupt(name: str, request: Request):
     """停止這條 session 正在跑的回合。
@@ -21633,318 +21432,16 @@ async def cc_session_interrupt(name: str, request: Request):
     return {"ok": True, "session": name, "interrupted": True}
 
 
-async def _cc_interrupt_core(name: str) -> dict:
-    """cc 中斷核心(Esc + 驗證重試 3 次)— v1 與 v2 統一路由共用。
-
-    P0 修復(2026-07-10,root cause #3 —「Escape 打錯 turn」):
-    之前這裡完全沒有機制確保 Escape 打中「當下正在跑的那個 turn」。3 次重試
-    迴圈横跨最多約 2.1 秒(3 × (送鍵 + 0.7s 觀察)),如果在這段時間裡原本的
-    turn 已經自然結束、且緊接著一個新 turn 開始了(UserPromptSubmit),後續的
-    Escape 就可能打進新 turn 的 Bash 工具執行期間,讓 CLI 誤判成「使用者中途
-    拒絕這次工具呼叫」,新 turn 因而進入無限期等待使用者回覆的假死狀態(過去
-    實測卡過 5.4 小時、13.5 小時)。
-
-    修法:兩層防護,擇一命中就不再盲送 Escape。
-      1) 送出第一個 Escape 前,若 hook 回報的 busy 狀態新鮮且為 False(代表
-         目前根本沒有活躍 turn),直接視為「沒有需要中斷的對象」並跳過整個
-         tmux 操作 —— 這同時涵蓋「使用者快速連按兩次停止鍵」:第一次已經真的
-         中斷成功並同步了 busy=False(見前次 P0 修復),第二次點擊此時應該
-         被判定為無事可做,而不是再送一個 Escape 去賭運氣。
-         **2026-12-06 補:這條捷徑只信 CLI 說的 busy=False**,bridge 自己推論
-         出來的(`_CC_SOFT_IDLE_SOURCES`)要先看一張現在的 pane —— 理由見下面
-         的行內註解(謊報「已停止」比假忙碌嚴重)。
-      2) 重試迴圈中,每次送出 Escape 之前、以及送出後等待驗證之前,都比對
-         _CC_TURN_GEN 的世代編號是否還等於呼叫開始時記下的 gen0。世代編號由
-         UserPromptSubmit hook 遞增,代表「一個新 turn 開始了」。只要世代變了
-         就代表原本要中斷的 turn 已經結束、新 turn 已經開始 —— 立刻停止重試,
-         不再送下一個 Escape,並在回應中標記 stale_turn=True 讓呼叫端知道這次
-         interrupt 沒有(也不應該)打中任何東西。
-    """
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    fresh = _cc_fresh_hook_state(name)
-    if fresh is not None and fresh.get("busy") is False:
-        # hook 有新鮮資料且明確說「不忙碌」→ 沒有活躍 turn 可中斷,不送 Escape。
-        #
-        # 但「不忙碌」有兩種成色,2026-12-06 驗收抓到的 blocker 就在這裡:
-        # `_cc_api_error_stop` 會把 bridge **自己推論**出來的
-        # `{busy: False, source: "api_error"}` 寫進 `_CC_HOOK_STATE`,而這條捷徑
-        # 原本照單全收 → 回合其實還活著時使用者按停止,我們回報
-        # `{interrupted: true}` 卻連一個 Escape 都沒送 =「使用者以為停了,其實
-        # 還在跑」。那是比假忙碌更嚴重的靜默失敗(假忙碌只是顯示錯,這個是
-        # 控制權失效)。頻率低不是理由:停止鈕是遠端遙控最後的安全閥。
-        #
-        # 所以推論來源(`_CC_SOFT_IDLE_SOURCES`)不足以放掉停止鍵 —— 回去看
-        # 一張**現在**的 pane(+ 原始 OSC 標題,兩者都不吃快取:5 秒前的畫面在
-        # 這裡會騙人)。門檻用 `_cc_pane_clearly_idle` 而不是「不忙」:卡在權限
-        # 框(blocked)的回合還活著、還在等人,空畫面則代表 capture 失敗 ——
-        # 這兩種都不足以放掉停止鍵,落下去照送 Escape(打不中有重試迴圈與
-        # `_CC_TURN_GEN` 世代比對擋著,比謊報成功安全得多)。
-        if fresh.get("source") not in _CC_SOFT_IDLE_SOURCES:
-            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
-                       reason="already_idle_per_hook")
-            return {"ok": True, "interrupted": True, "attempts": 0,
-                    "reason": "already_idle"}
-        pane_now = await _cc_capture_pane_fresh(name)
-        if _cc_pane_clearly_idle(pane_now, await _cc_pane_title_fresh(name)):
-            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
-                       reason="already_idle_soft_confirmed",
-                       hook_source=str(fresh.get("source") or ""))
-            return {"ok": True, "interrupted": True, "attempts": 0,
-                    "reason": "already_idle"}
-        _log_event("cc_interrupt_soft_idle_distrusted", session=name,
-                   hook_source=str(fresh.get("source") or ""))
-    gen0 = _CC_TURN_GEN.get(name, 0)
-    attempts = 0
-    interrupted = False
-    stale = False
-    for _ in range(3):
-        if _CC_TURN_GEN.get(name, 0) != gen0:
-            # 世代已變:原本要中斷的 turn 已結束、新 turn 已開始,不該再送 Escape。
-            stale = True
-            break
-        attempts += 1
-        rc, _, err = await _tmux_run("send-keys", "-t", name, "Escape")
-        if rc:
-            raise http_err(502, "TMUX_FAILED", "tmux send-keys failed",
-                           err[:200] or "interrupt failed")
-        _PANE_CACHE.pop(name, None)              # the cached pane is now stale
-        await asyncio.sleep(0.7)                 # let the TUI react before checking
-        if _CC_TURN_GEN.get(name, 0) != gen0:
-            # 送出後才變:接下來的 pane 忙碌判斷可能量到的是新 turn 的狀態,
-            # 不可信,不當作「打中原 turn」的證據,也不再送下一次 Escape。
-            stale = True
-            break
-        pane = await _cc_capture_pane_fresh(name)
-        if not _cc_pane_busy(pane):
-            interrupted = True
-            break
-    if interrupted:
-        # P0 修復(2026-07-10):interrupt 成功時 pane 已確認不忙,但 busy 的
-        # 權威真相來源是 _CC_HOOK_STATE(hook 沒發 Stop 事件就不會更新),
-        # 若這裡不主動同步,對外 busy 會維持 true 直到 600s TTL 到期才 fallback
-        # 去看 pane —— 這正是「interrupt 回真成功但 busy 卡好幾分鐘」的根因之一。
-        # 一併清掉可能殘留的 queued 提示文字,避免下次 status 誤讀成忙碌。
-        _CC_HOOK_STATE[name] = {
-            "busy": False,
-            "updated_at": time.time(),
-            "source": "interrupt",
-        }
-    _log_event("cc_interrupt", session=name, interrupted=interrupted,
-               attempts=attempts, stale_turn=stale)
-    return {"ok": True, "interrupted": interrupted, "attempts": attempts,
-            "stale_turn": stale}
-
-
-# Claude Code's TUI shows a working spinner like "· Fermenting… (1m 51s · ↓ 6.5k
-# tokens)" while a turn runs — capture the pane and look for it. Covers long,
-# silent commands (the spinner stays up), which a stream-silence heuristic misses.
-_CC_BUSY_RE = re.compile(r"\((?:\d+m\s*)?\d+(?:\.\d+)?s\s*·.*tokens", re.IGNORECASE)
-_CC_OPT_NUM_RE = re.compile(r"^(\d+)[.)]\s+(.{1,120})$")
-_CC_OPT_LABEL_RE = re.compile(r"^(allow once|always allow|don.t allow|allow|deny|yes,|yes\b|no,|no\b)", re.IGNORECASE)
-_CC_MARKER_CHARS = "❯>•· "
-
-
-def _cc_is_border(s: str) -> bool:
-    """整行只有框線字元(TUI 會在選單上下、甚至選項之間畫線)。"""
-    return bool(s) and set(s) <= {"─", "-", "═", "—", "_", "━", "╌"}
-
-
-def _cc_opt_match(raw: str):
-    return _CC_OPT_NUM_RE.match(raw.strip().lstrip(_CC_MARKER_CHARS).strip())
-
-
-_CC_CHECKBOX_RE = re.compile(r"^\[[ xX✔✓]?\]\s*")
-_CC_CHECKED_RE = re.compile(r"^\[[xX✔✓]\]")        # 已勾選(未勾選是 "[ ]")
-
-# ── AskUserQuestion 多選版面(multiSelect)的版面常數 ───────────────────────────
-# 全部經 Claude Code 2.1.207 實機驗證(2026-08-11,獨立 tmux session)並與該版
-# binary 內的 TUI 原始碼對照過:
+# ⚠️ P6(2026-12-22):`_cc_interrupt_core`(送 Escape + 重試迴圈 + 世代比對)
+# 與整個 **TUI 版面解析層** 都刪了:`_CC_BUSY_RE` / `_CC_OPT_*` /
+# `_cc_is_border` / `_cc_opt_match` / `_cc_indent` / `_cc_submit_row` /
+# `_cc_strip_sgr` / `_cc_tab_bar` / `_cc_menu_from_footer` 與 multiSelect
+# 版面常數。
 #
-#   ←  ☐ Fruits  ☐ Drinks  ☐ Desserts  ✔ Submit  →   ← 多題頁籤列(單題也有)
-#   問題本文
-#   ❯ 1. [ ] 選項一        數字鍵 = 切換勾選(不移動游標、不送出)
-#     2. [✔] 選項二
-#     4. [ ] Type something  自由輸入列(永遠是最後一列)
-#   ❯    Submit            內嵌送出鈕;聚焦時 "❯"+4 空格、未聚焦時 5 空格
-#   ────
-#     5. Chat about this   在送出鈕之外,不屬於多選清單
-#
-# 送出鈕文字:停在最後一題是 "Submit",還有後續題目時是 "Next"。
-_CC_SUBMIT_ROW_RE = re.compile(r"^(❯)?[ ]{4,6}(Submit|Next)[ ]*$")
-_CC_CHIP_ON = "☒☑"          # 該題已有作答(figures.checkboxOn 在此機器上是 ☒)
-_CC_CHIP_OFF = "☐"
-_CC_CHIP_ANY = _CC_CHIP_ON + _CC_CHIP_OFF
-_CC_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
-_CC_TAB_BAR_SCAN = 30       # 頁籤列離選單很近,不必掃整個 pane
-
-
-def _cc_indent(raw: str) -> int:
-    return len(raw) - len(raw.lstrip(" "))
-
-
-def _cc_submit_row(lines: list[str], footer_i: int):
-    """多選版面的內嵌送出鈕 → {"line","label","focused"};沒有回 None。
-
-    這一列是 bridge 對外唯一的送出途徑:它不帶編號(`_cc_opt_match` 不認),
-    舊版還會被當成「上一個選項的說明」黏進 description。
-    """
-    for i in range(max(0, footer_i - 20), footer_i):
-        m = _CC_SUBMIT_ROW_RE.match(lines[i].rstrip())
-        if m:
-            return {"line": i, "label": m.group(2), "focused": bool(m.group(1))}
-    return None
-
-
-def _cc_strip_sgr(s: str) -> str:
-    return _CC_SGR_RE.sub("", s)
-
-
-def _cc_tab_bar(raw: str) -> dict | None:
-    """頁籤列(形如 `←  ☒ Fruits  ☐ Drinks  ✔ Submit  →`)→ 題數/題號。
-
-    - `q_total` = 題目 chip 數,永遠可靠。
-    - `q_headers` = 每題的短標籤(同一個 ask 的各題之間穩定 → 拿來當 ask 簽名)。
-    - `q_index` **只在能確定時才給**:純文字擷取分不出「停在第 1 題但已作答」與
-      「停在第 2 題尚未作答」——兩者的 plain text 完全相同(2026-08-11 實機
-      對照確認)。真正的游標是 ANSI 背景色,只有 `capture-pane -pe` 才看得到;
-      呼叫端若餵帶跳脫碼的行,這裡就解得出精確題號,否則回 None(不猜)。
-    """
-    plain = _cc_strip_sgr(raw).strip()
-    if not plain:
-        return None
-    head = plain.lstrip("←").lstrip()
-    if not head or head[0] not in _CC_CHIP_ANY:
-        return None                      # 不是頁籤列
-    headers: list[str] = []
-    answered: list[bool] = []
-    for m in re.finditer(f"[{_CC_CHIP_ANY}] ", plain):
-        rest = plain[m.end():]
-        cut = re.search(f"\\s\\s+[{_CC_CHIP_ANY}✔]|\\s+→\\s*$", rest)
-        headers.append((rest[:cut.start()] if cut else rest).strip())
-        answered.append(plain[m.start()] in _CC_CHIP_ON)
-    if not headers:
-        return None
-    out = {"q_total": len(headers), "q_headers": headers,
-           "q_answered": answered, "q_index": None}
-    # ANSI 路徑:目前這一格有背景色(48;…)→ 就是所在題。
-    if "\x1b[" in raw:
-        bg = False
-        pos = 0
-        state = {"idx": None, "chip": -1}
-
-        def _eat(seg: str, on: bool) -> None:
-            for ch in seg:
-                if ch in _CC_CHIP_ANY:
-                    state["chip"] += 1
-                    if on and state["idx"] is None:
-                        state["idx"] = state["chip"]
-
-        for m in _CC_SGR_RE.finditer(raw):
-            _eat(raw[pos:m.start()], bg)
-            for p in (m.group(1) or "0").split(";"):
-                if p in ("", "0", "49"):
-                    bg = False                     # reset / 預設背景
-                elif p == "48" or (len(p) == 2 and p[0] == "4") or p[:3] in (
-                        "100", "101", "102", "103", "104", "105", "106", "107"):
-                    bg = True                      # 40-47 / 48;5;N / 100-107
-            pos = m.end()
-        _eat(raw[pos:], bg)
-        idx = state["idx"]
-        if idx is not None and idx < len(headers):
-            out["q_index"] = idx
-    if out["q_index"] is None and len(headers) == 1:
-        out["q_index"] = 0
-    return out
-
-
-def _cc_menu_from_footer(lines: list[str], footer_i: int):
-    """從 "Enter to select" footer 往上收選單區塊 → (title, options, multiselect)。
-
-    為什麼要這樣收:舊版固定往上掃 `lines[-28:]`,會掃進**對話正文**。2026-07-29
-    實際炸開 —— 我方訊息裡有「1. …2. …3. …4. 草稿存附件 …」的編號段落,整段被
-    當成選單選項,假選項還卡在真選項前面,害標題搜尋跑到更上面找不到東西,
-    退回通用字串「cc-65bc73e9 等待核准」→ App 上問題整句消失、選項多出垃圾。
-
-    真實 TUI 結構(實機擷取):
-        ────────────────
-         ☐ 優先序                ← header chip
-        (空行)
-        問題本文                  ← 非縮排普通文字
-        (空行)
-        ❯ 1. 選項一
-             說明第一行           ← 縮排 = 上一個選項的說明
-             說明第二行
-          2. 選項二
-        ────────────────         ← 框線也會出現在選項「之間」,不能當停止點
-          5. Chat about this
-        Enter to select · …
-
-    所以界線是「第一個非縮排、非編號、非框線的普通文字」= 問題本身,停在那。
-
-    縮排門檻是 **≥2 格**,不是舊版的 ≥4 格:AskUserQuestion 的多選版面
-    (multiSelect,選項帶 [ ] checkbox)說明行只縮 2 格,舊門檻把說明行誤判成
-    問題本文 → 往上掃提早停,標題變成某選項的說明、之上的選項全部丟失
-    (2026-08-11 實機炸開:六個選項只剩「[ ] Type something」+「Chat about
-    this」)。單選版面說明縮 5 格,兩種門檻都吃;問題本文與其折行永遠貼 0 格,
-    所以 2 格是安全界線。
-    """
-    i = footer_i - 1
-    block_start = footer_i
-    while i >= 0:
-        raw = lines[i]
-        s = raw.strip()
-        if (not s or _cc_is_border(s) or _cc_opt_match(raw)
-                or _cc_indent(raw) >= 2 or _CC_SUBMIT_ROW_RE.match(raw.rstrip())):
-            # 空行 / 框線 / 編號選項 / 縮排的說明行 / 內嵌送出鈕 —— 都還在選單
-            # 區塊裡。送出鈕被游標選到時長成「❯    Submit」= 0 格縮排,不列進來
-            # 的話往上掃會提早停,整個選單連同問題一起消失(游標一走到送出鈕,
-            # App 的卡片就整張不見)。
-            block_start = i
-            i -= 1
-            continue
-        break                                  # 撞到問題本文 → 區塊到此為止
-
-    # 問題可能折成多行:繼續往上收連續的普通文字,停在空行/框線/header chip
-    # (多題時 chip 長成「←  ☐ 標籤  ✔ Submit  →」的頁籤列,以 ← 或 ☐ 開頭)。
-    title_lines: list[str] = []
-    while i >= 0:
-        s = lines[i].strip()
-        if (not s or _cc_is_border(s) or s[0] in "☐☑←" or _cc_opt_match(lines[i])):
-            break
-        title_lines.insert(0, s)
-        i -= 1
-
-    # 區塊內正向掃一次:編號行 = 選項,其後縮排行 = 該選項的說明。
-    options: list[dict] = []
-    seen_keys: set[str] = set()
-    multiselect = False
-    for raw in lines[block_start:footer_i]:
-        m = _cc_opt_match(raw)
-        if m:
-            key = m.group(1)
-            if key in seen_keys:               # 同號重複 → 只留第一個
-                continue                       # (假選項與真選項撞號會顯示兩次)
-            seen_keys.add(key)
-            label = m.group(2).strip()
-            checked = None
-            if _CC_CHECKBOX_RE.match(label):   # 多選版面:label 帶 [ ]/[x] 勾選框
-                multiselect = True             # → 剝掉殘渣,App 端才不會把
-                checked = bool(_CC_CHECKED_RE.match(label))     # 目前的勾選狀態
-                label = _CC_CHECKBOX_RE.sub("", label).strip()  # 「[ ] …」當標籤渲染
-            opt = {"key": key, "label": label, "description": ""}
-            if checked is not None:
-                opt["checked"] = checked
-            options.append(opt)
-            continue
-        s = raw.strip()
-        if _CC_SUBMIT_ROW_RE.match(raw.rstrip()):
-            continue                           # 內嵌送出鈕不是誰的說明(舊版會把
-            # 「     Submit」黏成上一個選項的 description)
-        if s and not _cc_is_border(s) and _cc_indent(raw) >= 2 and options:
-            prev = options[-1]                 # 縮排續行 → 併進上一個選項的說明
-            prev["description"] = (prev["description"] + " " + s).strip()
-    return " ".join(title_lines)[:280], options, multiselect
+# 那一層是在**逆向工程 Ink 畫的畫面**:框線、縮排幾格、SGR 色碼、☒/☐ 勾選框、
+# 「Enter to select」footer 的位置。Claude Code 每次改版面它就可能失準
+# (08-11 多選版面 2 格縮排炸解析就是那樣來的)。cc2 拿到的是**結構化事件**,
+# 選項、工具名、參數都是欄位,不用從像素反推。
 
 
 def _cc_jsonl_sid(path: str | None) -> str:
@@ -21995,64 +21492,30 @@ def _cc_unique_names(names: list[str]) -> list[str]:
     return out
 
 
-async def _cc_busy_hook_candidates(names: list[str], *, attempts: int = 6,
-                                   delay: float = 0.35) -> list[str]:
-    """For same-cwd hooks, sample live panes briefly and return busy names.
-
-    UserPromptSubmit can reach the bridge just before the TUI paints its spinner,
-    so a short bounded poll is a better discriminator than a single cached pane.
-    """
-    for i in range(max(1, attempts)):
-        busy = []
-        for name in names:
-            try:
-                if _cc_pane_busy(await _cc_capture_pane_fresh(name)):
-                    busy.append(name)
-            except Exception as _exc:  # noqa: BLE001
-                _log_exc("_cc_busy_hook_candidates", _exc, expected=True)
-                continue
-        busy = _cc_unique_names(busy)
-        if busy or i == attempts - 1:
-            return busy
-        await asyncio.sleep(delay)
-    return []
-
-
 async def _cc_disambiguate_hook_name(body: dict, names: list[str],
-                                     hook_sid: str) -> tuple[str | None, str]:
-    names = _cc_unique_names(names)
+                                     hook_sid: str) -> tuple:
+    """同 cwd 多個 session 時,這則 hook 到底屬於誰。
+
+    唯一可靠的判據是 **transcript 路徑裡的 sid**:它綁的是那一條對話本身。
+    對得上就落定;對不上就是「不知道」—— 寧可丟掉一則 hook,也不要把 busy
+    與 sid 寫到錯的 session(2026-07-31 的 Main/cc-* 撞名案就是這樣來的)。
+
+    ⚠️ P6(2026-12-22):原本在 sid 對不上時還有兩條 pane 兜底 ——
+    「唯一一個 pane 在轉圈的就是事主」(`_cc_busy_hook_candidates`),以及
+    hook 回應後才開始輪詢的延後版(`_cc_hook_deferred_disambiguate`,連同
+    `_CC_HOOK_BUSY_POLL_*` 常數)。兩條都要擷取 pane,隨 tmux 後端退役。
+    結果是:**同 cwd 撞名且 sid 對不上時,hook 會被丟掉**(回
+    `ambiguous_no_sid`)—— 這是原本就有的保守分支,只是現在少了兩條救援。
+    真正的解法是別讓兩條 cc2 session 共用同一個 workdir(`ccsess` 的
+    same-workdir 守門與 12-01 的 4090 事故講的是同一件事)。
+    """
     if not names:
-        return None, "no_cwd_candidate"
+        return (None, "no_candidates")
     if len(names) == 1:
-        return names[0], "cwd_unique"
-    if hook_sid:
-        matched = []
-        for name in names:
-            cached_sid = (_CC_SID_CACHE.get(name) or (0, None))[1]
-            if (cached_sid == hook_sid or _CC_SID_PINS.get(name) == hook_sid
-                    or hook_sid in (_CC_SID_HISTORY.get(name) or [])):
-                matched.append(name)
-        matched = _cc_unique_names(matched)
-        if len(matched) == 1:
-            return matched[0], "sid_history"
-        if len(matched) > 1:
-            return None, "sid_history_ambiguous"
-    event = body.get("hook_event_name")
-    if event in _CC_TERMINAL_HOOK_EVENTS:
-        active = [n for n in names if (_cc_fresh_hook_state(n) or {}).get("busy")]
-        active = _cc_unique_names(active)
-        if len(active) == 1:
-            return active[0], "fresh_busy_state"
-        if len(active) > 1:
-            return None, "fresh_busy_state_ambiguous"
-    if event == "UserPromptSubmit":
-        # UserPromptSubmit 送達時 claude 行程還卡在等這個 hook 的 HTTP 回應
-        # (hook 是 turn 開跑前同步執行的),TUI spinner 根本還沒畫出來——在
-        # handler 裡同步輪詢 busy 永遠等不到(2026-07-15 實測:全數落
-        # ambiguous_same_cwd)。改成 hook 回應後的延後輪詢,見
-        # _cc_hook_deferred_disambiguate。
-        return None, "needs_busy_poll"
-    return None, "ambiguous_same_cwd"
+        return (names[0], "single_candidate")
+    # 走到這裡代表 `_cc_name_for_sid(hook_sid)` 已經試過而且沒中(呼叫端先做
+    # 的),所以 sid 這條路已經用完了 —— 不要在這裡再比一次 pin 假裝還有辦法。
+    return (None, "ambiguous_no_sid")
 
 
 def _cc_hook_commit(name: str, event: str, body: dict, hook_sid: str,
@@ -22102,182 +21565,10 @@ _CC_HOOK_BUSY_POLL_DELAY = 0.4
 _CC_HOOK_BG_TASKS: set = set()   # 防 GC;done_callback 自清
 
 
-async def _cc_hook_deferred_disambiguate(body: dict, names: list[str],
-                                         hook_sid: str) -> None:
-    """UserPromptSubmit 的同 cwd 消歧延後版:等 hook 已回應、TUI 真正開跑
-    畫出 busy 後再輪詢候選 pane;唯一 busy 者即為事主。"""
-    try:
-        busy = _cc_unique_names(await _cc_busy_hook_candidates(
-            names, attempts=_CC_HOOK_BUSY_POLL_ATTEMPTS,
-            delay=_CC_HOOK_BUSY_POLL_DELAY))
-        if len(busy) == 1:
-            _cc_hook_commit(busy[0], "UserPromptSubmit", body, hook_sid,
-                            "pane_busy_deferred")
-            return
-        _log_event("cc_hook_ambiguous",
-                   hook_event_name="UserPromptSubmit",
-                   candidate_count=len(names),
-                   reason=("pane_busy_deferred_ambiguous" if busy
-                           else "pane_busy_deferred_none"),
-                   hook_sid_hash=_short_hash(hook_sid),
-                   cwd_hash=_short_hash(str(body.get("cwd") or "")))
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_hook_deferred_error", error=type(e).__name__,
-                   error_message=str(e)[:160])
-
-
-def _cc_live_permission_prompt(pane: str):
-    """A bottom-anchored permission modal outranks stale progress above it."""
-    lines = pane.rstrip().splitlines()
-    # The ccs wrapper may append its branded rule after Claude's live footer.
-    # Never strip arbitrary trailing output: it can prove the modal is stale.
-    if lines and re.fullmatch(r"[─━═]{8,}\s+ccs\s+[─━═]+", lines[-1].strip()):
-        lines.pop()
-        while lines and not lines[-1].strip():
-            lines.pop()
-    if not lines or not re.fullmatch(
-            r"esc to cancel(?:\s*[·•].*)?", lines[-1].strip(), re.IGNORECASE):
-        return None
-    footer = len(lines) - 1
-    questions = [i for i, line in enumerate(lines[:footer])
-                 if re.match(r"\s*(?:do you want\b.*|allow this read outside the working directories)\?\s*$",
-                             line, re.IGNORECASE)]
-    if not questions:
-        return None
-    question = questions[-1]
-    options = []
-    for line in lines[question + 1:footer]:
-        match = _cc_opt_match(line)
-        if match:
-            key, label = match.groups()
-            if key != str(len(options) + 1):
-                return None
-            options.append({"key": key, "label": label.strip(), "description": ""})
-        elif line.strip():
-            if not options or _cc_indent(line) < 4:
-                return None
-            options[-1]["description"] = (
-                options[-1]["description"] + " " + line.strip()).strip()
-    if not 2 <= len(options) <= 8:
-        return None
-    if not (any(re.match(r"(?i)^(yes|allow)\b", o["label"]) for o in options)
-            and any(re.match(r"(?i)^(no|deny|don't allow)\b", o["label"]) for o in options)):
-        return None
-    # Include the operation/path, not just an indistinguishable "proceed?".
-    start = next((i + 1 for i in range(question - 1, -1, -1)
-                  if lines[i].strip() and set(lines[i].strip()) <= {"─", "━", "═"}), question)
-    subject = "\n".join(line.strip() for line in lines[start:question]
-                        if line.strip() and not _cc_is_border(line.strip()))
-    outside_read = lines[question].strip().lower() == "allow this read outside the working directories?"
-    heading = subject.split("\nAuto mode and the sandbox", 1)[0] if outside_read else subject
-    title = (heading.replace("\n", " ") + " · " if heading else "") + lines[question].strip()
-    result = {"kind": "menu", "semantic": "permission", "title": title,
-              "detail": subject, "options": options}
-    if outside_read:
-        result["requires_explicit_choice"] = True
-    return result
-
-
-def _cc_live_onboarding_prompt(pane: str):
-    """Recognize the live auto-mode setup form, exposing cancellation only."""
-    lines = pane.rstrip().splitlines()[-40:]
-    if not lines or not re.fullmatch(
-            r"↑/?↓ to navigate\s*[·•]\s*space to toggle\s*[·•]\s*esc to cancel",
-            lines[-1].strip(), re.IGNORECASE):
-        return None
-    start = next((i + 1 for i in range(len(lines) - 2, -1, -1)
-                  if re.fullmatch(r"[▔─━═]{8,}", lines[i].strip())), None)
-    if start is None:
-        return None
-    body = [line.strip() for line in lines[start:-1] if line.strip()]
-    if not body or body[0] != "Teach auto mode about your environment?":
-        return None
-    if not any(re.match(r"❯\s+(?:How you use Claude here|Also scan|Continue)\b", line)
-               for line in body):
-        return None
-    rows = [line.removeprefix("❯").strip() for line in body]
-    if not all(any(re.fullmatch(label + r"\s+(?:on|off)", line) for line in rows)
-               for label in ("Also scan shell history", "Also scan your other repos")):
-        return None
-    return {"kind": "menu", "semantic": "notice",
-            "title": "Claude Code 環境設定：等待操作",
-            "detail": "\n".join(rows) + "\n可取消此導覽；如需設定，請回桌面操作。",
-            "options": [{"key": "cancel_onboarding", "label": "取消導覽",
-                         "description": "只關閉導覽，不同意掃描或變更權限。"}]}
-
-
-def _cc_prompt(pane: str):
-    """Detect a Claude Code interactive choice prompt so the app can render real
-    buttons. Returns {kind,title,options:[{key,label}]} or None.
-    Two shapes: (1) AskUserQuestion / generic numbered menu — anchored on the
-    "Enter to select" footer, labels can be ANY language (a keyword filter here
-    made every Chinese question invisible to the app); (2) permission prompts —
-    the original STRICT keyword path, kept as fallback for older layouts.
-    Live permission modals take precedence over historical busy text."""
-    onboarding = _cc_live_onboarding_prompt(pane)
-    if onboarding:
-        return onboarding
-    permission = _cc_live_permission_prompt(pane)
-    if permission:
-        return permission
-    # A fresh composer below a historical permission must not resurrect it.
-    lines = pane.rstrip().splitlines()
-    if any(re.match(r"\s*❯(?:\s|$)", lines[i]) and not _cc_opt_match(lines[i])
-           and any("esc to cancel" in line.lower() for line in lines[:i])
-           for i in range(max(0, len(lines) - 4), len(lines))):
-        return None
-    low = pane.lower()
-    if "esc to interrupt" in low or _CC_BUSY_RE.search(pane):
-        return None
-    tail = lines[-16:]                  # the prompt always sits at the bottom
-    tail_low = "\n".join(tail).lower()
-    # (1) generic choice menu: the selection footer only exists while a menu is
-    # live, so numbered lines above it ARE the options — no keyword gate needed.
-    if "enter to select" in tail_low:
-        footer_i = max(i for i, ln in enumerate(lines)
-                       if "enter to select" in ln.lower())
-        title, opts, multiselect = _cc_menu_from_footer(lines, footer_i)
-        if len(opts) >= 2:
-            # A1 semantic:泛選單(AskUserQuestion 等)= Approval Hub 的 question,
-            # 不是 permission — app 端永不再用 label 猜語意。kind 欄位維持
-            # "menu"(app 現行相容),語意走新增的 semantic 欄位。
-            out = {"kind": "menu", "semantic": "question", "title": title,
-                   "options": opts[:8], "multiselect": multiselect}
-            # 送出鈕(多選版面才有)+ 頁籤列題號 —— jsonl 路徑在現行 CC 永遠不會
-            # 命中(CC 是答完才 flush transcript,掃過全部 jsonl:288 次
-            # AskUserQuestion 問答、0 筆懸空 tool_use),所以 q_index/q_total
-            # 只能從 pane 解,否則 runtime 永遠是空的。
-            sub = _cc_submit_row(lines, footer_i)
-            if sub:
-                out["submit_label"] = sub["label"]
-                out["submit_focused"] = sub["focused"]
-            for raw in reversed(lines[max(0, footer_i - _CC_TAB_BAR_SCAN):footer_i]):
-                bar = _cc_tab_bar(raw)
-                if bar:
-                    out["q_total"] = bar["q_total"]
-                    out["q_index"] = bar["q_index"]
-                    out["q_headers"] = bar["q_headers"]
-                    break
-            return out
-    has_context = any(k in tail_low for k in ("wants to", "do you want", "proceed?", "would you like"))
-    if has_context:
-        opts = []
-        for ln in tail:
-            s = ln.strip().lstrip("❯>•· ").strip()
-            m = _CC_OPT_NUM_RE.match(s)
-            if m and re.search(r"allow|deny|yes|no|proceed|don.t|reject|approve", s, re.IGNORECASE):
-                opts.append({"key": m.group(1), "label": m.group(2).strip()})
-            elif _CC_OPT_LABEL_RE.match(s):
-                opts.append({"key": str(len(opts) + 1), "label": s[:50]})
-        if opts:
-            title = next((ln.strip()[:140] for ln in tail
-                          if "wants to" in ln.lower() or "do you want" in ln.lower()), "")
-            return {"kind": "menu", "semantic": "permission", "title": title,
-                    "options": opts[:5]}
-    if re.search(r"\(y/n\)|press y\b|y to (confirm|continue|proceed)", tail_low):
-        return {"kind": "yesno", "semantic": "permission", "title": "",
-                "options": [{"key": "y", "label": "是"}, {"key": "n", "label": "否"}]}
-    return None
+# ⚠️ P6(2026-12-22):`_cc_live_permission_prompt` / `_cc_live_onboarding_prompt`
+# / `_cc_prompt` 刪了 —— 它們是**從 pane 文字認出「現在畫面上有一個確認框」**
+# 的那三支,整個刮取版審批的入口。cc2 的審批從 SDK 的 `can_use_tool` 回呼進來,
+# 帶著工具名與參數,不需要認畫面。
 
 
 def _log_hook_dropped(reason: str, event, body: dict) -> None:
@@ -22345,14 +21636,10 @@ async def cc_session_hook(request: Request):
         return {"ok": True, "ignored": True, "reason": "transcript_cwd_mismatch"}
     all_names = _cc_names_for_cwd(body.get("cwd"))
     name, resolution = await _cc_disambiguate_hook_name(body, all_names, hook_sid)
-    if not name and resolution == "needs_busy_poll":
-        # 同 cwd 多候選、快速判據都對不上 → 回應 hook 放行 claude 開跑,
-        # 背景任務等 spinner 出現後用「唯一 busy pane」認人。
-        task = asyncio.create_task(
-            _cc_hook_deferred_disambiguate(body, list(all_names), hook_sid))
-        _CC_HOOK_BG_TASKS.add(task)
-        task.add_done_callback(_CC_HOOK_BG_TASKS.discard)
-        return {"ok": True, "deferred": True, "reason": "busy_poll_deferred"}
+    # ⚠️ P6(2026-12-22):原本這裡還有一條「needs_busy_poll」分支 —— 先回
+    # 200 放行 claude 開跑,背景再輪詢候選 pane、用「唯一在轉圈的那個」認人。
+    # 沒有 pane 就沒有那條救援(見 `_cc_disambiguate_hook_name` 的註解),
+    # 對不上就老實丟掉這一則,不猜。
     if not name:
         _log_event("cc_hook_ambiguous",
                    hook_event_name=event,
@@ -22440,137 +21727,11 @@ async def tg_mirror_event(request: Request):
     return {"ok": ok, "session": session, "id": mid, "stored": ok}
 
 
-async def _cc_refine_q_index(name: str, prompt) -> None:
-    """多題 ask 的題號補件 —— 只在純文字解不出來時才多花一次 capture。
-
-    純文字的頁籤列在「停在 Q1 且已作答」與「停在 Q2 尚未作答」兩種狀態下
-    完全一樣(2026-08-11 實機對照:兩次都是 `←  ☒ Fruits  ☐ Drinks  ☐ Desserts
-    ✔ Submit  →`)。真正的游標是 ANSI 背景色,得用 `capture-pane -pe` 才看得到。
-    單題 / 最後一題的常見情形 `_cc_tab_bar` 已經解得出來,不會走到這裡。
-    """
-    if not isinstance(prompt, dict):
-        return
-    if (prompt.get("q_total") or 0) < 2 or prompt.get("q_index") is not None:
-        return
-    try:
-        rc, pane_e, _ = await _tmux_run("capture-pane", "-pe", "-t", name)
-        if rc:
-            return
-        for raw in reversed(pane_e.splitlines()):
-            bar = _cc_tab_bar(raw)
-            if bar and bar.get("q_index") is not None:
-                prompt["q_index"] = bar["q_index"]
-                return
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_qindex_refine_error", session=name, error=str(e)[:160])
-
-
-async def _cc_status_core(name: str) -> dict:
-    """CC session 的 busy/mode/prompt 判讀 — /ccsessions status 端點與
-    Phase 0 卡片 follower 共用同一份真相。"""
-    if not await _tmux_alive(name):
-        _CC_TURN_STARTED_AT.pop(name, None)
-        return {"busy": False, "running": False, "mode": None, "prompt": None}
-    pane = await _tmux_capture_cached(name)
-    hook_state = _cc_fresh_hook_state(name)
-    # OSC 標題的 spinner 是 cc_detect 最高優先、也最穩的忙碌訊號(優先序 1100),
-    # 兜底判斷直接受益 —— 但它要一次 tmux round-trip,所以傳 lazy 取得器:只有
-    # hook 與 pane 意見相左的那一刻才真的去抓(見 `_cc_busy_verdict`),抓到的
-    # 也有 `_CC_TITLE_CACHE`(與 pane 同 TTL)墊著。
-    verdict = await _cc_busy_verdict(
-        name, pane, hook_state, captured_at=_cc_pane_captured_at(name),
-        get_title=lambda: _tmux_pane_title_cached(name))
-    busy = verdict["busy"]
-    low = pane.lower()
-    # S3 (wave 2): this box's Claude Code cycles FOUR states on shift+tab —
-    # normal → accept edits → plan → auto mode → normal. "accept edits" and
-    # "auto mode" used to both report as "auto", which made the app's mode
-    # picker snap back; they are distinct now (contract: normal|acceptEdits|
-    # plan|auto).
-    if "plan mode on" in low:
-        mode = "plan"
-    elif "accept edits on" in low:
-        mode = "acceptEdits"
-    elif "auto mode on" in low or "bypass" in low:
-        mode = "auto"
-    elif busy:
-        # A running turn replaces the bottom bar with "esc to interrupt" — the
-        # mode marker is hidden, not absent. Claiming "normal" here made the app
-        # snap the user's pick back to 一般 on the next 1.2s reconcile.
-        mode = None
-    else:
-        mode = "normal"
-    prompt = _cc_prompt(pane)
-    if prompt and prompt.get("semantic") == "notice":
-        # This live form hides the mode bar and is waiting for the user, not
-        # executing the turn described by an earlier busy hook.
-        busy, mode = False, None
-    # wave 2: usage meter + full plan text from the transcript jsonl.
-    row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-    jsonl = await _cc_session_jsonl(name, row[1]) if row else None
-    # AskUserQuestion 完整內容(問題全文 + 選項 description)從 jsonl 讀,取代終端
-    # 截斷的螢幕擷取。pane-scrape 偵測到 question 選單 → 換成 jsonl 全文(修「太簡略」);
-    # pane 漏抓且沒在忙 → 也用 jsonl 補上(修「沒跳出來」);忙碌時不補,避免被跳脫的
-    # 殘留 ask 誤觸。權限 y/n(非 tool_use)仍走 pane-scrape。
-    if jsonl:
-        ask = _cc_pending_ask(jsonl, current=prompt if isinstance(prompt, dict) else None)
-        if ask and (
-            (isinstance(prompt, dict) and prompt.get("semantic") == "question")
-            or (prompt is None and not busy)
-        ):
-            prompt = ask
-    await _cc_refine_q_index(name, prompt)
-    st = {"busy": busy, "running": True, "mode": mode, "prompt": prompt}
-    # `model`:現用模型(新增欄,舊 app 不讀不受影響)。app 的設定面板模型
-    # picker 原本只在「切換成功回讀後」才有值 → 首次開面板三個選項全不亮、
-    # 看起來像點了沒反應(2026-11-02 機主回報)。model pin 是 session spawn 時
-    # 實際帶上 `--model` 的那個值(見 _cc_native_claude_cmd),就是權威來源;
-    # 沒 pin(跟隨 CLI 預設)時省略欄位,app 自己退回「未知」不亂標。
-    model = _cc_read_pin(_CC_MODEL_PIN_DIR, name)
-    if model:
-        st["model"] = model
-    # ── 兩個新增欄,舊 app 不讀不受影響 ────────────────────────────────
-    # `busy_since`:回合起算時間(epoch 秒)。app 的 WorkingBar 原本只有一顆
-    # 脈動點,在 2 秒與 20 分鐘看起來一模一樣 —— 遠端遙控最怕的就是這個:
-    # 使用者分不出「在跑」和「死了」。跳動的秒數是「還活著」最直接的訊號。
-    # 不知道就不報(省略欄位),不拿「我第一次看到它在忙」充當起算點 —— 那個
-    # 數字會對一個跑了半小時的回合說「已 2 秒」。
-    if busy:
-        started = _CC_TURN_STARTED_AT.get(name)
-        if started:
-            st["busy_since"] = started
-    elif not verdict["soft_idle"]:
-        # 防 Stop hook 漏掉:看到不忙就把起算點清掉,殘留最多活到下一次輪詢。
-        # 但**推論**出來的 idle 不算看到不忙(`soft_idle`)—— pop 掉就再也回不來,
-        # 下一圈 pane 一轉回來(兜底自動撤銷、或反向逃生門撤銷 api_error 推論)
-        # busy 變回 True 卻沒有 busy_since,app 的 WorkingBar 就退化成只有一顆
-        # 脈動點:使用者又分不出「在跑」與「死了」。推論期間留著它完全無害 ——
-        # `busy_since` 只在 busy 為真時才外送,而真正的回合結束有 hook
-        # (`_cc_hook_commit` 的終止事件)與「hook state 過期後走 pane」兩條路
-        # 都會把它清掉。
-        _CC_TURN_STARTED_AT.pop(name, None)
-    # `blocked`:**它在等人,但我解不出選項**。
-    # 2026-08-18 的「session 叫不起來」事故就是這個狀態:pane 停在一個 Pocket
-    # 的結構化解析接不住的確認框 → hook 沒在忙、`_cc_prompt` 回 None → 回給
-    # app 的狀態與「真的閒置」逐欄相同,畫面上完全看不出差別。當時得靠
-    # scripts/cc-stuck-scan.sh 掃出來、再請人走到電腦前按鍵。
-    # 這裡只回報「在等人」這個事實,**不猜選項** —— 猜了就是替使用者按鈕。
-    # 保守性來自 cc_detect.classify 的預設 fallback 是 idle:沒有規則明確命中
-    # blocked 就不會亮,所以不會對正常閒置的 session 誤報。
-    st["blocked"] = bool(prompt is None and not busy and _cc_pane_blocked(pane))
-    if jsonl:
-        usage, plan = _cc_scan_jsonl(jsonl)
-        if usage:
-            # P2-F5:併累計 token/估算花費(新增欄;used/size 以即時掃描為準)。
-            # v2 session.status 直接帶這顆 dict(見 cc card follower),
-            # 舊 app 只讀 used/size,不受影響。
-            cum = _cc_cum_usage_cached(jsonl)
-            st["usage"] = {**cum, **usage} if cum else usage
-        if prompt and plan and "plan" in low:
-            # The live prompt is a plan approval — hand the app the COMPLETE
-            # plan markdown (the pane preview is truncated by the TUI).
-            prompt["plan"] = plan
-    return st
+# ⚠️ P6(2026-12-22):`_cc_status_core`(v1 status 與卡片流 follower 共用的
+# 那份「真相」)與 `_cc_refine_q_index` 刪了。前者要擷取 pane、判 spinner、
+# 認確認框、對 transcript 的 pending ask;後者是在多題 ask 的情況下回頭去
+# 數「現在停在第幾題」。cc2 的狀態就是 registry 裡的欄位
+# (`_cc2_status_compat` / `CC2Digest._status()`)。
 
 
 @app.get("/ccsessions/{name}/status")
@@ -22605,168 +21766,12 @@ async def cc_session_key(name: str, request: Request):
                    "POST /app/v1/approvals/{id}/decision")
 
 
-# ── 同一個 tmux pane 的「多鍵送出序列」互斥 ─────────────────────────────
-# `/answer` 的送出序列最壞要按十幾個鍵、花二十幾秒(toggle → 導覽 → Enter →
-# 確認頁),中間完全沒有互斥。兩台裝置、卡片 vs 輸入列、`/answer` 撞 `/key`
-# —— 都會把按鍵交錯打進**同一個 pane**:數字是 toggle,交錯的結果是勾錯
-# 選項,最糟的情況是在確認頁按到 Cancel、或多按一次 Down 把提問整個取消。
-# 搶不到就 **409**,不排隊:排隊只會讓第二個請求撐到 app 端 timeout 之後
-# 再重送一次,問題更大。
-_CC_SEQ_LOCKS: dict = {}
-
-
-def _cc_seq_lock(name: str) -> asyncio.Lock:
-    lock = _CC_SEQ_LOCKS.get(name)
-    if lock is None:
-        lock = asyncio.Lock()
-        _CC_SEQ_LOCKS[name] = lock
-    return lock
-
-
-@contextlib.asynccontextmanager
-async def _cc_seq_guard(name: str, what: str = "keys"):
-    """取得該 session 的按鍵序列鎖;已被佔用就 409。
-
-    `lock.locked()` 檢查與 `acquire()` 之間沒有讓權點(未競爭的
-    `Lock.acquire()` 不會 yield),所以在單執行緒事件圈上這是原子的。
-    """
-    lock = _cc_seq_lock(name)
-    if lock.locked():
-        raise http_err(409, "SESSION_BUSY_TYPING",
-                       "這個 session 正在送出另一組按鍵，請稍候再試",
-                       f"another key sequence is in flight (wanted: {what})")
-    await lock.acquire()
-    try:
-        yield
-    finally:
-        lock.release()
-
-
-def _cc_pane_tab_bar(pane: str) -> dict | None:
-    """掃 pane 找 AskUserQuestion 頁籤列(`←  ☒ Fruit  ☐ Drink  … ✔ Submit  →`)
-    → _cc_tab_bar 結果(q_total / q_answered / …);非多題/找不到回 None。
-
-    用**送鍵前**就已在手的 pane 判斷版面,不依賴送鍵後的即時重繪 —— 那在 production
-    負載下會延遲、快取還可能回舊畫面,正是條件式-Enter 第一版在真機失敗的根因
-    (送鍵後抓到尚未前進的舊畫面 → 誤判沒前進 → 補了那個會多吃一題的 Enter)。
-    沿用已驗證的 _cc_tab_bar 解析(q_total / q_answered 純文字就可靠)。"""
-    for raw in pane.splitlines()[:80]:
-        bar = _cc_tab_bar(raw)
-        if bar:
-            return bar
-    return None
-
-
-# tmux pane 的控制鍵名對照。⚠️ P6 批次註記:v1 `/ccsessions/{name}/key` 已經
-# 改成恆 409(沒有 pane 可按),但 v2 統一路由的 cc 分支還會打到 `_cc_key_core`
-# —— 這張表與它同生共死,等 v2 門面那一批(B5)一起收。
-_CC_KEYS = {
-    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
-    "enter": "Enter", "escape": "Escape", "esc": "Escape",
-    "tab": "Tab", "btab": "BTab", "shift-tab": "BTab", "space": "Space",
-}
-
-
-async def _cc_key_core(name: str, raw: str, *, expected_prompt_sig: str | None = None) -> dict:
-    """cc 控制鍵核心 — v1 與 v2 統一路由(key/approve)共用。"""
-    async with _cc_seq_guard(name, f"key:{raw}"):
-        return await _cc_key_core_locked(name, raw, expected_prompt_sig=expected_prompt_sig)
-
-
-async def _cc_key_core_locked(name: str, raw: str, *, expected_prompt_sig: str | None = None) -> dict:
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    args = ["send-keys", "-t", name]
-    mapped = _CC_KEYS.get(raw.lower())
-    submit_after_key = False
-    need_enter = False                       # 只有問答路徑會設 True(見下)
-    if raw == "cancel_onboarding":
-        # A semantic key keeps a stale card from sending Escape to a new turn.
-        # Validate inside the same session lock as the actual keystroke.
-        _PANE_CACHE.pop(name, None)
-        pane_now = await _tmux_capture_cached(name)
-        if not _cc_live_onboarding_prompt(pane_now):
-            raise http_err(409, "PROMPT_STALE", "onboarding is no longer open")
-        args.append("Escape")
-    elif mapped:
-        args.append(mapped)                  # named control key
-    elif len(raw) == 1 and raw.isprintable():
-        # 選單/是否題的單字元答案(y/n/1-9)—— 送出前先拿「現在」的畫面重驗一次
-        # 是不是真的還有相符的選項在等。App 端的選單清單可能是稍早抓的:如果
-        # CLI 這段時間自己把提示解掉了(auto-accept、逾時、或已經被別的方式
-        # 回掉),畫面上其實已經沒有選單、focus 落在自由輸入框 —— 這時候盲送
-        # 字元只會變成打進聊天框的垃圾字(而且送不出去,因為沒送 Enter),使用
-        # 者會看到同一顆「核准」不斷冒出來、字元越疊越多卻永遠沒有真的解掉。
-        # 沒有相符選項就直接拒絕,好過默默打錯地方。
-        _PANE_CACHE.pop(name, None)           # 強制拿最新畫面,不吃快取
-        pane_now = await _tmux_capture_cached(name)
-        prompt_now = _cc_prompt(pane_now)
-        if expected_prompt_sig is not None and (
-                not prompt_now or _cc_prompt_sig(prompt_now) != expected_prompt_sig):
-            raise http_err(409, "PROMPT_STALE", "the permission request has changed")
-        # Keep key validation in sync with /status: AskUserQuestion details may
-        # only be visible in the transcript jsonl, while the pane has a trimmed
-        # or transient rendering. Still avoid resurrecting stale asks mid-turn.
-        busy_now = _cc_pane_busy(pane_now)
-        row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-        if row and (
-            (isinstance(prompt_now, dict) and prompt_now.get("semantic") == "question")
-            or (prompt_now is None and not busy_now)
-        ):
-            jsonl = await _cc_session_jsonl(name, row[1])
-            ask = _cc_pending_ask(
-                jsonl, current=prompt_now if isinstance(prompt_now, dict) else None
-            ) if jsonl else None
-            if ask:
-                prompt_now = ask
-        valid_keys = {str(o.get("key") or "").lower()
-                      for o in (prompt_now or {}).get("options", [])}
-        if not prompt_now or raw.lower() not in valid_keys:
-            raise http_err(409, "PROMPT_STALE", "no matching live prompt right now",
-                           "the on-screen menu may already be resolved — refresh and retry")
-        # AskUserQuestion / generic question menus need a real submit. Sending
-        # only "1"/"2"/"3" leaves the digit in the TUI selection field on some
-        # Claude Code layouts; permission prompts keep the old single-key path.
-        submit_after_key = (prompt_now or {}).get("semantic") == "question"
-        # 2026-08-19 多題 ask 修復:送鍵**前**就用已在手的 pane 判斷版面。
-        #   ‧ 多題「題目」版面(頁籤還有 ☐ 未答題):現行 CC 數字鍵本身就「選定+前進
-        #     到下一題」,**絕不能補 Enter** —— 補了會多前進一題、把下一題用預設值默默
-        #     答掉(「只點第一題卻連下一題被吃掉→app 題號失步→卡住」的真兇)。
-        #   ‧ 多題「review/送出」版面(頁籤全 ☒、Ready to submit):是一般確認選單,
-        #     數字只選不成交,**要補 Enter** 才送得出去。
-        #   ‧ 單題:沿用數字+Enter(某些版面數字停在選取欄需 Enter;無下一題可污染)。
-        _tab = _cc_pane_tab_bar(pane_now) if submit_after_key else None
-        _multi_q = bool(_tab) and (_tab.get("q_total") or 0) >= 2
-        if _multi_q:
-            # 還有幾題沒答(含當前這題)。>=2 題未答 → 數字鍵自己前進到下一題,
-            # **不補 Enter**(補了會多吃一題)。只剩最後一題(或已在全 ☒ 的 review
-            # 頁)→ 補 Enter:數字答掉最後一題後 TUI 會進 review 頁,Enter 直接送出。
-            # 好處:手機端答完最後一題就完成,不必再顯示/點一次「送出」頁(那頁
-            # /status 根本回 prompt=None、app 看不到 → 是「答完卻卡在最後」的真兇)。
-            _answered = sum(1 for a in (_tab.get("q_answered") or []) if a)
-            _unanswered = (_tab.get("q_total") or 0) - _answered
-            need_enter = _unanswered <= 1
-        else:
-            need_enter = submit_after_key   # 單題:沿用數字+Enter
-        args += ["-l", raw]                  # literal single char (y / n / 1-3)
-    else:
-        raise HTTPException(status_code=400, detail="unsupported key")
-    rc, _, err = await _tmux_run(*args)
-    if rc:
-        raise http_err(502, "TMUX_FAILED", "tmux send-keys failed",
-                       err[:200] or "send-keys failed")
-    # 只有「單題」或「多題的 review/送出頁」才補 Enter;多題的題目版面數字自己前進,
-    # 補 Enter 會多吃一題(見上方 need_enter 計算)。
-    if need_enter:
-        await asyncio.sleep(0.08)
-        rc_enter, _, err_enter = await _tmux_run("send-keys", "-t", name, "Enter")
-        if rc_enter:
-            raise http_err(502, "TMUX_FAILED", "tmux send-keys enter failed",
-                           err_enter[:200] or "send-keys Enter failed")
-    # The key just changed the TUI (mode toggle, menu pick) — a cached pane
-    # would feed the app a pre-keystroke mode/prompt for up to TTL seconds.
-    _PANE_CACHE.pop(name, None)
-    return {"ok": True}
+# ⚠️ P6(2026-12-22):`_CC_SEQ_LOCKS` / `_cc_seq_lock` / `_cc_seq_guard` /
+# `_cc_pane_tab_bar` / `_CC_KEYS` / `_cc_key_core(_locked)` 全刪。
+#
+# 那組在解的是「同一個 pane 上兩條送鍵序列互相插隊」—— `/answer` 的多選送出
+# 最壞要按十幾個鍵、花二十幾秒,中間兩台裝置各按一次就會把鍵送進錯的畫面。
+# 沒有 pane 就沒有這個競態:cc2 的回答是一次 API 呼叫,不是一串按鍵。
 
 
 @app.post("/ccsessions/{name}/answer")
@@ -22784,130 +21789,23 @@ async def cc_session_answer(name: str, request: Request):
     return await _cc2_answer_unsupported(name)
 
 
-# ─────────── 批次 3 斷點③:CC waiting_approval → approval feed + 推播 ────────
-# persona(Approval Center)/CX(app-server request)本來就有 approval 記錄;CC 的
-# 「審核」是 TUI prompt,這裡補一個常駐 watcher:prompt 出現 → 建記錄+推播,
-# prompt 消失 → 過期。decide 回流在 _approval_decide_core 的 claude_code 分支
-# (送 TUI 鍵),三線同一條 approval 管線(批次 3 完成判準)。
-
-_CC_APPROVAL_ACTIVE: dict = {}      # name -> {"aid": str, "sig": str}
-_CC_APPROVAL_POLL_SECS = 1.5   # 4.0→1.5:審核偵測延遲主項;只巡 app-owned,可負擔
-_CC_APPROVAL_TTL = 900.0
-
-_CC_ALLOW_RE = re.compile(r"^(always allow|allow|yes)", re.IGNORECASE)
-_CC_DENY_RE = re.compile(r"^(don.t allow|deny|no)", re.IGNORECASE)
-
-
-def _cc_prompt_sig(prompt: dict) -> str:
-    """同一個 prompt 的穩定簽名 — watcher 每 tick 都看到它,不能重複建。"""
-    raw = json.dumps([prompt.get("title"),
-                      [(o.get("key"), o.get("label"))
-                       for o in prompt.get("options") or []]],
-                     ensure_ascii=False, sort_keys=True)
-    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
-
-
-def _cc_ask_sig(prompt: dict) -> str:
-    """「同一個 AskUserQuestion」的簽名 —— 跨題目穩定,答完 Q1 換 Q2 也不變。
-
-    用頁籤列的題目短標籤(`←  ☒ Fruits  ☐ Drinks  ✔ Submit  →`)+ 題數:
-    這兩者在整個 ask 的生命週期裡固定,只有勾選記號會變(已排除)。單題 ask
-    回空字串 —— 單題沒有「推進到下一題」的情境,走原本的建卡路徑就好。
-    """
-    total = prompt.get("q_total") or 0
-    headers = prompt.get("q_headers") or []
-    if total < 2 or not headers:
-        return ""
-    raw = json.dumps([total, headers], ensure_ascii=False)
-    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
-
-
-def _cc_find_pending_aid(name: str, sig: str) -> str | None:
-    """重啟/記憶體遺失後,認領 DB 裡同一 live prompt 的既有 pending 審核。
-    背景:`_CC_APPROVAL_ACTIVE` 是行程內狀態,重啟即清空,但 DB 的 pending 列
-    還在;watcher 若 active=None 就盲建新 aid,App 手上的舊 aid 立刻變孤兒——
-    按了 `active.aid != aid` 吃 409、鍵送不進 TUI(2026-07-16 使用者回報「在
-    Pocket 按 CC 審核沒反應,得回 CC 裡按」的根因)。這裡以重建的 prompt sig
-    對映既有 pending 列;找到就認領該 aid(不另建),找不到回 None。"""
-    import sqlite3
-    try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            rows = con.execute(
-                "SELECT id,title,options FROM approvals "
-                "WHERE source=? AND status='pending' ORDER BY created_at DESC",
-                (f"claude_code:{name}",)).fetchall()
-            con.close()
-        finally:
-            con.close()
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_approval_adopt_query_error", session=name, error=str(e)[:160])
-        return None
-    for rid, title, options in rows:
-        try:
-            opts = json.loads(options) if options else []
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_find_pending_aid", _exc, expected=True)
-            opts = []
-        if _cc_prompt_sig({"title": title, "options": opts}) == sig:
-            return rid
-    return None
-
-
-def _cc_reseed_approvals_from_db() -> int:
-    """啟動時把 DB 的 pending CC 審核重新灌回 `_CC_APPROVAL_ACTIVE`,補上重啟
-    清空記憶體與 watcher 首巡(≤1.5s)之間的空窗。同一 session 多筆 pending 時
-    留最新一筆、其餘標 expired(收孤兒重複列)。回重灌筆數。"""
-    import sqlite3
-    try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            rows = con.execute(
-                "SELECT id,source,title,options FROM approvals "
-                "WHERE source LIKE 'claude_code:%' AND status='pending' "
-                "ORDER BY created_at DESC").fetchall()
-            con.close()
-        finally:
-            con.close()
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_approval_reseed_error", error=str(e)[:160])
-        return 0
-    seen: set = set()
-    n = 0
-    for rid, source, title, options in rows:
-        name = source.split(":", 1)[1] if ":" in source else source
-        if name in seen:
-            _cc_approval_set_status(rid, "expired")   # 同 session 舊的重複列 → 收掉
-            continue
-        seen.add(name)
-        try:
-            opts = json.loads(options) if options else []
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_reseed_approvals_from_db", _exc, expected=True)
-            opts = []
-        sig = _cc_prompt_sig({"title": title, "options": opts})
-        _CC_APPROVAL_ACTIVE[name] = {"aid": rid, "sig": sig}
-        n += 1
-    if n:
-        _log_event("cc_approval_reseeded", count=n)
-    return n
-
-
-def _cc_choice_key(prompt: dict, approve: bool) -> str:
-    """approve 布林 → prompt option key。認得 allow/deny 字樣就精準選;
-    認不得時 approve=第一個選項、deny=Esc(TUI 的通用取消)。"""
-    if prompt.get("requires_explicit_choice"):
-        raise http_err(400, "EXPLICIT_CHOICE_REQUIRED",
-                       "請選擇明確選項；這個確認包含永久權限設定，不能只傳允許或拒絕")
-    options = prompt.get("options") or []
-    pat = _CC_ALLOW_RE if approve else _CC_DENY_RE
-    for o in options:
-        if pat.match(str(o.get("label") or "").strip()):
-            return str(o.get("key") or "")
-    if approve and options:
-        return str(options[0].get("key") or "")
-    return "esc"
-
+# ─────────── CC 審批:P6(2026-12-22)之後只剩 cc2 那條 ────────────────────
+# 這裡原本是**刮 TUI 畫面**的審批管線:常駐 watcher 每 1.5 秒擷取 pane,認出
+# 權限確認框 → 建 approval 記錄 + 推播,框消失 → 標過期;決議回流靠對 pane
+# 送按鍵。整組(`_CC_APPROVAL_ACTIVE` / `_cc_prompt_sig` / `_cc_ask_sig` /
+# `_cc_find_pending_aid` / `_cc_reseed_approvals_from_db` / `_cc_choice_key` /
+# `_cc_approval_kind|payload|create|update` / `_cc_approval_watcher` /
+# `_start_cc_approval_watcher`)隨 tmux 後端退役。
+#
+# cc2 走的是**結構化**審批:SDK 的 `can_use_tool` 回呼帶著工具名與參數進來
+# (`cc_sdk` 的 `_approval_request`),bridge 這邊只負責鏡進 DB
+# (`_cc2_approval_db_upsert` / `_cc2_approval_db_mark`,見 `cc_sdk.configure()`)。
+# 不用猜畫面、不會把「always allow」的 label 看成按鈕,也沒有 pane 快取造成的
+# 「框已經消失但我們還以為在」那類鬼影。
+#
+# ⚠️ 留下來的 `_cc_approval_set_status` 名字裡有 cc,但它**與 provider 無關**
+# (一句 UPDATE approvals SET status)。grok(`_gk_approval_set_status` 就是它
+# 的別名)、opencode、`_approval_decide_serial` 都在用 —— 不要跟著刪。
 
 def _cc_approval_set_status(aid: str, status: str) -> bool:
     import sqlite3
@@ -22922,119 +21820,6 @@ def _cc_approval_set_status(aid: str, status: str) -> bool:
             if cur.rowcount:
                 _approval_resolved_broadcast(aid, status)   # B2:終局即廣播
             return bool(cur.rowcount)
-        finally:
-            con.close()
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_approval_db_error", approval_id=aid, error=str(e)[:160])
-        return False
-
-
-def _cc_approval_kind(prompt: dict) -> str:
-    # A1:語意在誕生點標好 — _cc_prompt 的分支即分類(泛選單=question、
-    # 權限/yesno=permission);permission 的鍵由 bridge 標 style,app 只渲染,
-    # 不再用 label 猜「哪顆是拒絕」。question 無 danger 語意(spec §2)。
-    semantic = prompt.get("semantic")
-    return semantic if semantic in ("question", "notice") else "permission"
-
-
-def _cc_approval_payload(name: str, prompt: dict) -> dict:
-    """prompt → 審核記錄的可變欄位(title/detail/options/meta)。
-
-    2026-08-11:options 以前只寫 {key,label,style},把 `description` 整段丟掉,
-    而 CC 卡片流預設開,使用者在 Pocket 看到的就是這張卡 —— 等於「選項說明」
-    在最常走的那條路上永遠是空的。多選還多了 multiselect/q_index/q_total
-    三個決定 app 該畫單選還是複選、要不要顯示「第 2/3 題」的欄位。
-    """
-    title = (prompt.get("title") or "").strip() or f"{name} 等待核准"
-    opts_txt = " / ".join(str(o.get("label") or "")[:30]
-                          for o in (prompt.get("options") or [])[:4])
-    detail = f"session: {name}\n{title}" + (f"\n選項: {opts_txt}" if opts_txt else "")
-    if prompt.get("detail") and prompt["detail"] not in title:
-        detail += "\n" + str(prompt["detail"])[:4000]
-    kind = _cc_approval_kind(prompt)
-    options = []
-    for o in (prompt.get("options") or [])[:8]:
-        okey = str(o.get("key") or "").strip()
-        if not okey:
-            continue
-        ent = {"key": okey, "label": str(o.get("label") or "")[:80]}
-        desc = str(o.get("description") or "").strip()
-        if desc:
-            ent["description"] = desc[:400]
-        if o.get("checked") is not None:
-            ent["checked"] = bool(o.get("checked"))
-        if kind == "permission":
-            lab = ent["label"].strip()
-            if _CC_DENY_RE.match(lab):
-                ent["style"] = "danger"
-            elif _CC_ALLOW_RE.match(lab):
-                ent["style"] = "primary"
-            else:
-                ent["style"] = "secondary"
-        options.append(ent)
-    meta = {}
-    if prompt.get("requires_explicit_choice"):
-        meta["requires_explicit_choice"] = True
-    if kind == "question":
-        meta["multiselect"] = bool(prompt.get("multiselect"))
-    for k in ("q_index", "q_total"):
-        if prompt.get(k) is not None:
-            meta[k] = prompt[k]
-    if prompt.get("q_headers"):
-        meta["q_headers"] = prompt["q_headers"]
-    return {"title": title, "detail": detail, "kind": kind, "options": options,
-            "meta": meta}
-
-
-def _cc_approval_create(name: str, prompt: dict) -> str:
-    import sqlite3
-    aid = "cc-" + uuid.uuid4().hex[:24]
-    p = _cc_approval_payload(name, prompt)
-    now = time.time()
-    con = sqlite3.connect(CANON_DB, timeout=30)
-    try:
-        con.execute("INSERT OR REPLACE INTO approvals"
-                    "(id,title,source,risk,detail,created_at,expires_at,status,decided_at,result,callback,"
-                    "session_id,provider,kind,options,meta) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (aid, p["title"], f"claude_code:{name}",
-                     "high" if p["kind"] == "permission" else "low", p["detail"],
-                     now, now + _CC_APPROVAL_TTL, "pending", None, None, None,
-                     f"claude_code:{name}", "claude_code", p["kind"],
-                     json.dumps(p["options"], ensure_ascii=False) if p["options"] else None,
-                     json.dumps(p["meta"], ensure_ascii=False) if p["meta"] else None))
-        con.commit()
-        con.close()
-        return aid
-    finally:
-        con.close()
-
-
-def _cc_approval_update(aid: str, name: str, prompt: dict) -> bool:
-    """就地換掉 pending 審核的內容(同一個 ask 推進到下一題時用)。
-
-    為什麼不重建:`_cc_prompt_sig` 只吃 title+options,多題 ask 每答完一題,
-    畫面上的題目與選項就整組換掉 → sig 變 → 舊卡標 expired、新開一張卡、
-    再推播一次。三題 = 三次推播 + 兩張過期灰卡,而使用者從頭到尾只是在回答
-    同一個提問。同一個 ask 沿用同一個 approval id,App 手上的卡也不會變孤兒。
-    """
-    import sqlite3
-    p = _cc_approval_payload(name, prompt)
-    try:
-        # 只 close 一次(finally),而且 `cur.rowcount` 在 close **之前**讀 ——
-        # 舊碼 try 內 close 完再讀 rowcount,是在已關閉的 cursor 上取值。
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            cur = con.execute(
-                "UPDATE approvals SET title=?,detail=?,kind=?,options=?,meta=? "
-                "WHERE id=? AND status='pending'",
-                (p["title"], p["detail"], p["kind"],
-                 json.dumps(p["options"], ensure_ascii=False) if p["options"] else None,
-                 json.dumps(p["meta"], ensure_ascii=False) if p["meta"] else None,
-                 aid))
-            changed = bool(cur.rowcount)
-            con.commit()
-            return changed
         finally:
             con.close()
     except Exception as e:  # noqa: BLE001
@@ -23220,104 +22005,6 @@ async def _hp_choices_watcher():
             _log_event("hp_choices_watcher_error", error=str(e)[:160])
 
 
-async def _cc_approval_watcher():
-    """常駐:每 1.5s 巡一輪 owned CC sessions,強制拿新 pane(不吃 5s 快取)。
-    舊配置(4s 間隔 + 5s 舊 pane)讓「prompt 出現→建 approval」最壞 ~9 秒;
-    現在 ≤1.5s。只巡 app-owned(通常 1-7 條),capture-pane 一次 ~10-20ms,
-    可負擔;順帶把新鮮 pane 回填快取給首頁清單用。"""
-    while True:
-        await asyncio.sleep(_CC_APPROVAL_POLL_SECS)
-        # 作用域 v2:enabled ccsess 一律掃(訂閱制),排除靠 approvals-exclude.txt。
-        # 舊制只掃 app-owned,那批 session 死光後名單空,watcher 靜默斷炊六天
-        # (2026-07-10~16 零 approval)——聊天窗選項卡/審核中心/推播整條跟著死。
-        scope = _cc_approval_scope_names()
-        for name, _workdir, enabled in _cc_conf_rows():
-            if enabled != "1":
-                continue
-            if name not in scope:
-                continue
-            try:
-                _PANE_CACHE.pop(name, None)   # 審核偵測不能吃舊畫面
-                st = await _cc_status_core(name)
-                prompt = st.get("prompt")
-                active = _CC_APPROVAL_ACTIVE.get(name)
-                if prompt:
-                    sig = _cc_prompt_sig(prompt)
-                    if active and active["sig"] == sig:
-                        continue                     # 同一個 prompt,已建過
-                    ask_sig = _cc_ask_sig(prompt)
-                    if (active and ask_sig and active.get("ask_sig") == ask_sig
-                            and (await asyncio.to_thread(
-                                _cc_approval_update, active["aid"], name,
-                                prompt))):
-                        # 同一個 ask 的下一題 → 就地換內容,不過期、不重建、不重推
-                        active["sig"] = sig
-                        try:
-                            _cc_cards_feed_approval(
-                                name, (await asyncio.to_thread(
-                                    _approval_get_row, active["aid"])) or {})
-                        except Exception as e:  # noqa: BLE001
-                            _log_event("cc_cards_feed_error", error=str(e)[:160])
-                        _log_event("cc_approval_question_advanced", session=name,
-                                   approval_id=active["aid"],
-                                   q_index=prompt.get("q_index"),
-                                   q_total=prompt.get("q_total"))
-                        continue
-                    if active:
-                        await asyncio.to_thread(
-                            _cc_approval_set_status, active["aid"], "expired")
-                        try:
-                            _cc_cards_feed_approval(
-                                name, (await asyncio.to_thread(
-                                    _approval_get_row, active["aid"])) or {},
-                                resolved="expired")
-                        except Exception as e:  # noqa: BLE001
-                            _log_event("cc_cards_feed_error", error=str(e)[:160])
-                    # 記憶體沒有(常見於重啟後)→ 先認領 DB 既有的同一 prompt
-                    # pending 列,別另建新 aid 讓 App 手上的舊 aid 變孤兒(按了
-                    # 吃 409、TUI 收不到鍵)。認領到就沿用該 aid,不重推。
-                    adopted = await asyncio.to_thread(
-                        _cc_find_pending_aid, name, sig)
-                    if adopted:
-                        _CC_APPROVAL_ACTIVE[name] = {"aid": adopted, "sig": sig,
-                                                     "ask_sig": ask_sig}
-                        _log_event("cc_approval_adopted", session=name,
-                                   approval_id=adopted)
-                        continue
-                    aid = await asyncio.to_thread(
-                        _cc_approval_create, name, prompt)
-                    _CC_APPROVAL_ACTIVE[name] = {"aid": aid, "sig": sig,
-                                                 "ask_sig": ask_sig}
-                    opts = " / ".join(str(o.get("label") or "")[:20]
-                                      for o in (prompt.get("options") or [])[:3])
-                    _approval_push(aid, prompt.get("title") or f"{name} 等待核准",
-                                   f"{name}" + (f" · {opts}" if opts else ""),
-                                   f"claude_code:{name}")
-                    try:
-                        # A3:CC 卡片流補齊 — pending → approval 卡(三 provider
-                        # 同一組 wire shape,見 carddigest.ApprovalCardMixin)。
-                        _cc_cards_feed_approval(name, (await asyncio.to_thread(
-                            _approval_get_row, aid)) or {})
-                    except Exception as e:  # noqa: BLE001
-                        _log_event("cc_cards_feed_error", error=str(e)[:160])
-                    _log_event("cc_approval_created", session=name,
-                               approval_id=aid)
-                elif active:
-                    # prompt 消失(TUI 上被回掉/回合結束)→ 記錄過期,feed 不留殭屍
-                    rec = (await asyncio.to_thread(
-                        _approval_get_row, active["aid"])) or {}
-                    await asyncio.to_thread(
-                        _cc_approval_set_status, active["aid"], "expired")
-                    try:
-                        _cc_cards_feed_approval(name, rec, resolved="expired")
-                    except Exception as e:  # noqa: BLE001
-                        _log_event("cc_cards_feed_error", error=str(e)[:160])
-                    _CC_APPROVAL_ACTIVE.pop(name, None)
-            except Exception as e:  # noqa: BLE001
-                _log_event("cc_approval_watch_error", session=name,
-                           error=str(e)[:160])
-
-
 @app.post("/ccsessions/{name}/mode")
 async def cc_session_mode(name: str, request: Request):
     """切換 CC 的權限模式。body {"mode": "normal"|"acceptEdits"|"plan"|"auto"}。
@@ -23335,25 +22022,10 @@ async def cc_session_mode(name: str, request: Request):
     return await _v2_cc2_mode_compat(name, request)
 
 
-def _cc_model_switch_key(pane: str) -> str | None:
-    """直接從畫面認 CC 的「Switch model?」確認框,回「Yes, switch…」那顆的數字鍵。
-
-    為什麼不走 `_cc_prompt`:這個框**沒有** "Enter to select" footer、標題也不含
-    權限關鍵字(wants to / do you want / proceed?),所以 `_cc_prompt` 一律回 None
-    —— 2026-10-25 實測:模型選了沒反應的真因就在這裡,偵測器根本看不到這個框,
-    於是沒人去按它、還謊報切換成功。這支專認它,認不出回 None(不盲按)。"""
-    tail = pane.splitlines()[-14:]
-    if "switch model?" not in "\n".join(tail).lower():
-        return None
-    for ln in tail:
-        s = ln.strip().lstrip("❯>•· ").strip()
-        m = _CC_OPT_NUM_RE.match(s)
-        if m and re.search(r"yes|switch", s, re.IGNORECASE) \
-                and not re.search(r"\bno\b|go back|cancel|keep", s, re.IGNORECASE):
-            k = m.group(1)
-            if len(k) == 1 and k.isdigit():
-                return k
-    return None
+# ⚠️ P6(2026-12-22):`_cc_model_switch_key` 刪了 —— 它專門從畫面尾端認
+# 「Switch model?」那個確認框、找出「Yes, switch…」是第幾顆。那個框連
+# `_cc_prompt` 都看不到(沒有 footer、標題不含權限關鍵字),所以得另外寫一支
+# 專認它。SDK 後端換模型是 `apply_runtime_settings` 的一次呼叫,沒有框要按。
 
 
 @app.post("/ccsessions/{name}/model")
@@ -37631,10 +36303,11 @@ def _approval_response_capability(aid: str, provider: str, src: str,
     if status != "pending":
         return "none"
     try:
+        # ⚠️ P6(2026-12-22):`claude_code:` 前綴的 CC 審批只可能是 tmux
+        # 刮取版留下的歷史列(那條管線已退役),等待者必然不在 →
+        # 直接 not_resumable,讓 app 把按鈕灰掉而不是讓人按出 409。
         if src.startswith("claude_code:"):
-            name = src.split(":", 1)[1]
-            a = _CC_APPROVAL_ACTIVE.get(name)
-            return "live" if a and a.get("aid") == aid else "not_resumable"
+            return "not_resumable"
         if src.startswith("cc2:"):
             w = cc_sdk.registry().pending_approvals.get(aid)
             return "live" if w and w.get("decision") is None else "not_resumable"
@@ -38354,68 +37027,20 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
         return await _guest_message_decide(aid, d, b)
     src = str((d or {}).get("source") or "")
     if d and src.startswith("claude_code:"):
-        # 批次 3 斷點③:CC 審核決議 → 回流 TUI 鍵。以「當下 pane 的 prompt」
-        # 為準(推播到點按之間 prompt 可能已被回掉——過時就 409,不盲送鍵)。
+        # ⚠️ P6(2026-12-22):這裡原本是「CC 審核決議 → 回流 TUI 鍵」——
+        # 以當下 pane 的 prompt 為準、比對簽章、再對 pane 送按鍵。整條隨 tmux
+        # 後端退役(pane、`_cc_status_core`、`_cc_key_core` 都已不存在)。
+        #
+        # 還會走到這裡的只有**舊列**:tmux 時代建的 `claude_code:` 審批,在 DB
+        # 裡還掛著 pending。它們的等待者早就不在了(那是 pane 上的一個確認框),
+        # 所以標成過期再回 409 —— 不是靜默吞掉,app 會看到一個說得通的狀態。
+        # cc2 的審批 source 前綴是 `cc2:`,走下面 cc2 那條,不經過這裡。
         name = src.split(":", 1)[1]
-        active = _CC_APPROVAL_ACTIVE.get(name)
-        st = await _cc_status_core(name)
-        prompt = st.get("prompt")
-        if not prompt or not active or active.get("aid") != aid:
-            await asyncio.to_thread(_cc_approval_set_status, aid, "expired")
-            raise HTTPException(status_code=409, detail="already decided or expired")
-        if d.get("kind") == "notice" or prompt.get("semantic") == "notice":
-            # Onboarding cancel-only notice(本分支):先於 explicit_choice 攔,
-            # 兩者互斥——notice 沒有可選項,只有一顆 cancel。
-            if (d.get("kind") != "notice" or prompt.get("semantic") != "notice"
-                    or _cc_prompt_sig(d) != _cc_prompt_sig(prompt)):
-                await asyncio.to_thread(
-                    _cc_approval_set_status, aid, "expired")
-                raise http_err(409, "PROMPT_STALE", "onboarding is no longer open")
-            # Shipped CC card clients send only an approve bool. For this
-            # single-action notice either value means cancel, never Continue.
-            if not key and isinstance(b.get("approve"), bool):
-                key = "cancel_onboarding"
-            if key != "cancel_onboarding":
-                raise http_err(400, "UNKNOWN_KEY", "choose the offered cancel action")
-            decision = "acknowledged"
-            await _cc_key_core(name, key)
-        else:
-            explicit_choice = bool(prompt.get("requires_explicit_choice")
-                                   or (d.get("meta") or {}).get("requires_explicit_choice"))
-            if explicit_choice:
-                if _cc_prompt_sig(prompt) != _cc_prompt_sig(d):
-                    await asyncio.to_thread(
-                        _cc_approval_set_status, aid, "expired")
-                    raise http_err(409, "PROMPT_STALE", "the permission request has changed")
-                if not key:
-                    raise http_err(400, "EXPLICIT_CHOICE_REQUIRED",
-                                   "請選擇明確選項；不能將單次讀取與永久權限混為一談")
-                if key not in {str(o.get("key")) for o in prompt.get("options") or []}:
-                    raise http_err(400, "UNKNOWN_KEY", "choose one of the offered options")
-            key = key or _cc_choice_key(prompt, bool(b.get("approve")))
-            # 決議語意:帶 approve bool 用 bool;只給 {key} 時由該鍵的 style 判斷
-            # (danger/esc=否決)— 之前 {key} 決定一律被記成 rejected 是誤標。
-            if "approve" in b and not explicit_choice:
-                decision = "approved" if b.get("approve") else "denied"
-            else:
-                styles = {str(o.get("key") or ""): o.get("style")
-                          for o in (d.get("options") or [])}
-                decision = "denied" if (key == "esc" or styles.get(key) == "danger") \
-                    else "approved"
-            if explicit_choice:
-                await _cc_key_core(name, key, expected_prompt_sig=_cc_prompt_sig(d))
-            else:
-                await _cc_key_core(name, key)
-        await asyncio.to_thread(_cc_approval_set_status, aid, decision)
-        _CC_APPROVAL_ACTIVE.pop(name, None)
-        try:
-            # A3:決定發生時也要收尾卡片流(同一決定路徑,三 provider 一致)。
-            _cc_cards_feed_approval(name, d, resolved=decision)
-        except Exception as e:  # noqa: BLE001
-            _log_event("cc_cards_feed_error", error=str(e)[:160])
-        _log_event("cc_approval_decision", session=name, approval_id=aid,
-                   status=decision, key=key)
-        return {"id": aid, "status": decision, "key": key}
+        await asyncio.to_thread(_cc_approval_set_status, aid, "expired")
+        _log_event("cc_approval_legacy_tmux_expired", session=name,
+                   approval_id=aid)
+        raise http_err(409, "APPROVAL_NOT_PENDING",
+                       "這是舊版 tmux 後端留下的核准請求,已經無法回答")
     if d and src.startswith("gemini:"):
         # 真相在 _gm_on_request 的等待者手上(同 cc2 seam)——這裡只叫醒。
         return _gm_approval_decide(aid, b)
@@ -43932,17 +42557,14 @@ async def _reseed_cc_resume_pins():
     # cmdline 解到凍結舊 sid(見 _cc_reseed_pins_from_files 註解)。
     n = _cc_reseed_pins_from_files()
     _log_event("cc_resume_pins_reseeded", count=n)
-    # 同源盲窗:`_CC_APPROVAL_ACTIVE` 也是行程內狀態,重啟即清空 → watcher
-    # 首巡前的空窗會把 App 手上舊 aid 的 CC 審核決議打成 409。先從 DB 灌回。
-    await asyncio.to_thread(_cc_reseed_approvals_from_db)
 
 
 @app.on_event("startup")
 async def _start_cc_approval_watcher():
-    # 批次 3 斷點③:CC waiting_approval → approval feed + 推播(常駐)
-    task = asyncio.create_task(_cc_approval_watcher())
-    _BG_TASKS.add(task)
-    task.add_done_callback(_BG_TASKS.discard)
+    # ⚠️ P6(2026-12-22):原本第一件事是起 `_cc_approval_watcher`(每 1.5 秒
+    # 擷取每個 pane 找確認框)。那條退役了 —— cc2 的審批由 SDK 回呼推過來,
+    # 不需要巡。函式名留著(它現在負責下面這兩個常駐巡邏),改名要連 log
+    # 與任何外部監看一起改,不值得。
     # M1:CC 委派完成偵測(15s;codex 走 turn/completed 事件不用巡)
     dtask = asyncio.create_task(_delegation_cc_watcher())
     _BG_TASKS.add(dtask)

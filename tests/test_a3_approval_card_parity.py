@@ -160,8 +160,6 @@ bridge._cc2_card_store = _orig_cc_store_fn
 bridge._HP_CARD_DIGESTS = _orig_hp_digests
 
 
-# ─────────────── 2a. _approval_decide_core 的 claude_code: 分支接線 ─────────
-
 _cc_feed_calls = []
 
 
@@ -169,44 +167,34 @@ def _fake_cc_feed(name, record, resolved=""):
     _cc_feed_calls.append((name, record.get("id") if record else None, resolved))
 
 
-async def _fake_cc_status_core(name):
-    return {"busy": True, "running": True, "mode": None,
-            "prompt": {"kind": "menu", "options": [
-                {"key": "1", "label": "Allow", "style": "primary"},
-                {"key": "2", "label": "Don't allow", "style": "danger"}]}}
-
-
-_cc_key_calls = []
-
-
-async def _fake_cc_key_core(name, key):
-    _cc_key_calls.append((name, key))
-    return {"ok": True}
-
+# ─────────────── 2a. `claude_code:` 舊列的收尾(P6 之後只剩這條)──────────
+#
+# ⚠️ P6(2026-12-22):原本這裡驗的是「決議 → 回流 TUI 鍵 → resolve 卡片」整條
+# 接線(mock 掉 `_cc_status_core` 與 `_cc_key_core`)。那條路退役了:cc2 的
+# 決議走 `cc2:` 分支,叫醒 SDK 的 `can_use_tool` 等待者,不按鍵。
+#
+# `claude_code:` 前綴現在只可能是 tmux 時代留在 DB 的 pending 舊列。它們的
+# 等待者(pane 上那個確認框)早就不在,所以必須**標成 expired 再回 409** ——
+# 靜默吞掉會讓 app 一直掛著一張按不動的卡。這裡就釘住這件事。
 
 _insert_row("cc-int1", "claude_code:Ops", "claude_code", kind="permission",
             options=[{"key": "1", "label": "Allow", "style": "primary"},
                      {"key": "2", "label": "Don't allow", "style": "danger"}],
             source="claude_code:Ops")
-bridge._CC_APPROVAL_ACTIVE["Ops"] = {"aid": "cc-int1", "sig": "sig1"}
 
 _orig_cc_feed = bridge._cc_cards_feed_approval
-_orig_cc_status_core = bridge._cc_status_core
-_orig_cc_key_core = bridge._cc_key_core
 bridge._cc_cards_feed_approval = _fake_cc_feed
-bridge._cc_status_core = _fake_cc_status_core
-bridge._cc_key_core = _fake_cc_key_core
 try:
-    r = asyncio.run(bridge._approval_decide_core("cc-int1", {"key": "1"}))
-    check("CC 分支決定回傳 approved", r["status"] == "approved")
-    check("CC 分支真的送了 tmux 鍵(mock)", _cc_key_calls == [("Ops", "1")])
-    check("CC 分支決定後觸發 resolve 卡片呼叫",
-          _cc_feed_calls == [("Ops", "cc-int1", "approved")])
+    try:
+        asyncio.run(bridge._approval_decide_core("cc-int1", {"key": "1"}))
+        check("claude_code 舊列必須被拒(不准假裝答得動)", False)
+    except Exception as exc:   # noqa: BLE001 — BridgeError/HTTPException 都接
+        check("claude_code 舊列回 409",
+              getattr(exc, "status_code", None) == 409)
+    check("claude_code 舊列被標成 expired(不是靜默吞掉)",
+          bridge._approval_get_row("cc-int1")["status"] == "expired")
 finally:
     bridge._cc_cards_feed_approval = _orig_cc_feed
-    bridge._cc_status_core = _orig_cc_status_core
-    bridge._cc_key_core = _orig_cc_key_core
-    bridge._CC_APPROVAL_ACTIVE.pop("Ops", None)
 
 
 # ─────────────── 2b. _approval_decide_core 的 fallback(hermes)分支接線 ─────

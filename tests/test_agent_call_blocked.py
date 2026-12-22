@@ -88,7 +88,9 @@ class _Env:
             patch.object(bridge, "_v2_card_store", side_effect=_store_for),
             patch.object(bridge, "v2_session_input", self.dispatch),
             patch.object(bridge, "_approval_decide_core", MagicMock()),
-            patch.object(bridge, "_cc_key_core", MagicMock()),
+            # ⚠️ P6(2026-12-22):原本這裡還有 `_cc_key_core` 哨兵(擋
+            # 「代按 TUI 鍵」)。那支隨 tmux 後端刪了;現在**唯一**的決議
+            # 入口是 `_approval_decide_core`,上面那顆哨兵就覆蓋全部。
             patch.object(bridge.CODEX_APP, "decide_thread_approval",
                          MagicMock()),
         ]
