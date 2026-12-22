@@ -130,6 +130,8 @@ class OpsMatrixCoverageTest(unittest.TestCase):
         from fastapi import HTTPException
 
         class _Req:  # 最小 Request 替身:_check_auth 只讀 headers
+            client = None
+            url = type("_U", (), {"path": "/test"})()
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {}
 
@@ -256,6 +258,8 @@ class GrokOpsBehaviorTest(unittest.TestCase):
             self.gk.transcript_append("k1", "user", f"m{i}")
 
         class _Req:
+            client = None
+            url = type("_U", (), {"path": "/test"})()
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {"limit": "10", "offset": "0"}
 
@@ -273,6 +277,8 @@ class GrokOpsBehaviorTest(unittest.TestCase):
         import asyncio
 
         class _Req:
+            client = None
+            url = type("_U", (), {"path": "/test"})()
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {"limit": "10", "offset": "0"}
 
@@ -302,6 +308,8 @@ class GrokOpsBehaviorTest(unittest.TestCase):
         self.gk.transcript_append("k1", "user", "hi")
 
         class _Req:
+            client = None
+            url = type("_U", (), {"path": "/test"})()
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {"limit": "10", "offset": "0"}
 
@@ -318,6 +326,8 @@ class GrokOpsBehaviorTest(unittest.TestCase):
         import asyncio
 
         class _Req:
+            client = None
+            url = type("_U", (), {"path": "/test"})()
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {"limit": "2", "offset": "0"}
 
@@ -400,6 +410,8 @@ class MuseOpsBehaviorTest(unittest.TestCase):
             self.mu.transcript_append("k1", "user", f"m{i}")
 
         class _Req:
+            client = None
+            url = type("_U", (), {"path": "/test"})()
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {"limit": "10", "offset": "0"}
 
@@ -412,6 +424,8 @@ class MuseOpsBehaviorTest(unittest.TestCase):
         import asyncio
 
         class _Req:
+            client = None
+            url = type("_U", (), {"path": "/test"})()
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {"limit": "10", "offset": "0"}
 

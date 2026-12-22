@@ -26,6 +26,8 @@ TID = "019ffe50-8072-74c0-9e71-e4082e247861"
 
 
 class FakeRequest:
+    client = None
+    url = type("_U", (), {"path": "/test"})()
     def __init__(self, body=None):
         self._body = body or {}
 

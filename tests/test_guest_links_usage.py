@@ -87,6 +87,7 @@ class TestUsageSummary(unittest.TestCase):
         import asyncio
 
         class _Req:
+            url = type("_U", (), {"path": "/test"})()
             client = None    # 限流路徑會讀 request.client(同倉替身慣例)
             headers = {"authorization": "Bearer test-unit-token"}
             query_params = {}

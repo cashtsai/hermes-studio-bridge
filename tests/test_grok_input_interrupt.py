@@ -24,6 +24,8 @@ import grok_sdk  # noqa: E402
 
 
 class _Req:
+    client = None
+    url = type("_U", (), {"path": "/test"})()
     headers = {"authorization": "Bearer test-unit-token"}
     query_params = {}
 

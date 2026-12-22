@@ -15,6 +15,8 @@ import bridge  # noqa: E402
 
 
 class FakeRequest:
+    client = None
+    url = type("_U", (), {"path": "/test"})()
     def __init__(self, archived):
         self.archived = archived
 

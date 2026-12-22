@@ -77,6 +77,8 @@ class TestValidateGate(unittest.TestCase):
             # handler 會在寫入前 raise —— 用 handler 的程式路徑驗證
             async def run():
                 class FakeReq:
+                    client = None
+                    url = type("_U", (), {"path": "/test"})()
                     headers = {"authorization": "Bearer test-unit-token"}
                     async def json(self):
                         return {"api_key": "bad"}

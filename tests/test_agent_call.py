@@ -43,6 +43,7 @@ def _write_policy(rules) -> str:
 
 
 class FakeRequest:
+    url = type("_U", (), {"path": "/test"})()
     headers = {"authorization": "Bearer test-unit-token"}
     client = None
 

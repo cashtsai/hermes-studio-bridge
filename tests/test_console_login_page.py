@@ -426,6 +426,7 @@ class TestClaimCookie(_LoginBase):
         from starlette.responses import Response as _Resp
 
         class _Req:
+            client = None
             def __init__(self, scheme):
                 self.url = type("U", (), {"scheme": scheme})()
         for scheme, want in (("http", False), ("https", True)):
