@@ -95,7 +95,9 @@ SRC = os.path.join(ROOT, "bridge.py")
 #: 2026-12-22(P6 刪碼刀)還掉一處:tmux CC 列表那一整層(`_cc_row_build` /
 #: `_cc_sessions`)隨 tmux 後端一起刪除 → 21 降 20。這筆是**刪碼還的債**,
 #: 不是改寫 —— 沒有新的非阻塞寫法要維護。
-BASELINE = 20
+#: 2026-12-22(P6-B5)再還一處:tmux CC 卡片管線(`_cc_card_seed` 讀 jsonl
+#: 尾端那一處整檔同步讀)隨管線一起刪除 → 20 降 19。同樣是刪碼還的債。
+BASELINE = 19
 
 #: 2026-12-06 凍結,2026-12-07 收到 1。**只准往下調。** 剩下的一處:
 #: 1. `_stream_agent` 的 `_subsession_persist`,只在

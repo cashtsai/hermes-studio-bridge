@@ -158,15 +158,20 @@ class _Req:
 
 
 def _base_patches(**over):
-    """預設把 live 源(cc/cx)靜音,單測各源不互相干擾。"""
+    """預設把 live 源(cc/cx)靜音,單測各源不互相干擾。
+
+    ⚠️ P6(2026-12-22):CC 源從「ccsess 設定檔 + 每個名字一次 `_cc_status_core`
+    (tmux 擷取)」改成 cc2 registry 的記憶體列 —— 列本身就帶 `busy`,所以
+    `cc_rows` 現在直接給列(dict),不再需要另一個 status 替身。
+    """
     return [
         patch.object(bridge, "_check_auth", return_value=None),
         patch.object(bridge, "STATE_DB",
                      over.get("state_db", STATEDB_FIXTURE)),
-        patch.object(bridge, "_cc_conf_rows",
-                     return_value=over.get("cc_rows", [])),
-        patch.object(bridge, "_cc_status_core",
-                     over.get("cc_status", _cc_idle)),
+        patch.object(bridge.cc_sdk, "enabled", lambda: True),
+        patch.object(bridge, "_cc2_rows_for_cc_list",
+                     over.get("cc_rows_fn")
+                     or (lambda *a, **k: over.get("cc_rows", []))),
         patch.object(bridge, "_codex_v2_visible_threads",
                      over.get("cx_threads", _no_cx)),
     ]
@@ -421,14 +426,13 @@ class TestRegistryAndLiveColumns(_FreshNow):
         _clear_canon()
         _clear_registry()
 
-        async def busy(name):
-            return {"busy": name == "alpha", "running": True,
-                    "mode": None, "prompt": None}
-
-        res = await _board(cc_rows=[("alpha", "/w/a", "1"),
-                                    ("beta", "/w/b", "1"),
-                                    ("gamma", "/w/c", "0")],
-                           cc_status=busy)
+        res = await _board(cc_rows=[
+            {"name": "alpha", "workdir": "/w/a", "busy": True},
+            {"name": "beta", "workdir": "/w/b", "busy": False},
+            # 封存的那條也不該上板(busy 必為 False)
+            {"name": "gamma", "workdir": "/w/c", "busy": False,
+             "status": "archived"},
+        ])
         self.assertEqual(_col_ids(res, "running"), ["cc:alpha"])
         self.assertEqual(res["columns"]["running"][0]["session_ref"],
                          "claude_code:alpha")
@@ -538,10 +542,10 @@ class TestDegradation(_FreshNow):
         _clear_canon()
         _clear_registry()
 
-        async def cc_boom(_name):
-            raise RuntimeError("tmux 炸了")
+        def cc_boom(*_a, **_k):
+            raise RuntimeError("cc2 registry 炸了")
 
-        res = await _board(cc_rows=[("alpha", "/w/a", "1")], cc_status=cc_boom)
+        res = await _board(cc_rows_fn=cc_boom)
         self.assertFalse(res["sources_ok"]["cc"])
         self.assertTrue(res["sources_ok"]["kanban"])
 

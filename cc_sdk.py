@@ -1277,10 +1277,15 @@ class CCSdkSession:
                 bad += 1
                 continue
             try:
-                for card in carddigest.cc_event_to_cards(
-                        d, _seed_card_uid(d, path, off),
-                        turn_id="",          # 歷史不掛回合
-                        image_sink=sink):
+                batch = carddigest.cc_event_to_cards(
+                    d, _seed_card_uid(d, path, off),
+                    turn_id="",              # 歷史不掛回合
+                    image_sink=sink)
+                # 原生血緣(uuid / parentUuid / 穿過隱藏事件的祖先)——
+                # LINE 的回覆串接靠這三欄。P6 之前這段長在 tmux 的
+                # `_cc_digest_lines` 裡,已搬進 carddigest 共用。
+                carddigest.tag_native_ancestry(self.digest.store, d, batch)
+                for card in batch:
                     card["final"] = True     # 歷史一律定稿(不是草稿)
                     self.digest.store.upsert_card(card)
                     cards += 1

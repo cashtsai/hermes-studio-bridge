@@ -223,20 +223,20 @@ class ConsoleRemoteUsableTest(unittest.TestCase):
             self.assertEqual(diff("x.txt").status_code,403)
 
     def test_attachment_reference_shell_and_persistent_options_are_not_inputs(self):
-        with patch.object(bridge, "_cc_input_core") as provider:
+        with patch.object(bridge, "_cc2_input_core") as provider:
             for body in [{"content":"test","attachments":[{"path":"/tmp/stored"}]},
                          {"text":"!ls"},{"text":"/permissions"},{"text":"a","config":{}}]:
                 self.assertEqual(self.http.post(self.base+"/input",headers=self._hdr(),json=body).status_code,403)
             provider.assert_not_awaited()
 
-    def test_cc_foreground_check_rejects_background_claude_and_shell(self):
-        with patch.object(bridge,"_tmux_run",return_value=(0,"%4 /dev/ttys000","")), \
-             patch.object(bridge,"_capture_stdout",return_value=(0,"4 4 zsh\n5 4 claude")):
-            with self.assertRaises(bridge.HTTPException):
-                asyncio.run(bridge._cc_console_pane("demo"))
-        with patch.object(bridge,"_tmux_run",return_value=(0,"%4 /dev/ttys000","")), \
-             patch.object(bridge,"_capture_stdout",return_value=(0,"4 5 zsh\n5 5 claude")):
-            self.assertEqual(asyncio.run(bridge._cc_console_pane("demo")), "%4")
+    # ⚠️ P6(2026-12-22):原本這裡有
+    # `test_cc_foreground_check_rejects_background_claude_and_shell`,釘的是
+    # `_cc_console_pane` —— console 送字進 pane 之前先確認「前景真的是 claude、
+    # 不是殼層」(不然 `!ls` 那類輸入會直接打進 shell)。
+    # SDK 後端沒有 pane、沒有前景行程這回事,`_cc_console_pane` 整支刪掉,
+    # 這個風險從「要檢查」變成「不存在」。真正還在的那條守門是上面那支
+    # (`!`/`/` 前綴一律擋),它守的是 **Claude Code 自己的** shell 逃逸,
+    # 與前景判定無關 —— 那一條不准拿掉。
 
     def test_grants_are_not_shared_between_browsers_or_retained_after_refresh(self):
         with patch.dict(bridge._DEVICE_TOKENS, {"other-browser":dict(bridge._DEVICE_TOKENS[self.TOKEN])}):

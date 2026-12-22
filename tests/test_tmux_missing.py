@@ -6,7 +6,9 @@
 「要裝 tmux」,但桌面端與安裝器都不檢查,所以 bridge 至少要給出明確、可行動的錯誤。
 
 釘住的契約:
-  1. _tmux_run / _tmux_run_stdin 找不到 tmux → 回 rc=127,**不丟例外**。
+  1. _tmux_run 找不到 tmux → 回 rc=127,**不丟例外**。
+     (P6/2026-12-22:`_tmux_run_stdin` 隨 tmux CC 貼字層一起刪除,原本的
+      第二半契約跟著走;`_tmux_run` 這條仍然要在 —— 終端機持久化還靠它。)
   2. 沒有自己接例外的呼叫者(如 _tmux_capture_cached)因此降級成空字串,而不是炸掉。
   3. 建立 session 缺 tmux → 424 TMUX_MISSING,hint 含可直接照做的指令。
   4. **而且在動設定檔之前就擋下**(否則名單已登記、session 起不來,之後每次 ensure
@@ -46,10 +48,6 @@ class TmuxRunDegradesTest(TmuxMissingBase):
         self.assertEqual(rc, 127)
         self.assertEqual(out, "")
         self.assertIn("tmux", err)
-
-    async def test_run_stdin_returns_127_instead_of_raising(self):
-        res = await bridge._tmux_run_stdin(["load-buffer", "-"], b"x")
-        self.assertEqual(res[0], 127)
 
     async def test_uncaught_caller_degrades_instead_of_crashing(self):
         """_tmux_capture_cached 自己沒接例外 —— 修之前缺 tmux 會直接 FileNotFoundError

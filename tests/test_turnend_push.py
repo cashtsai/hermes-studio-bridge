@@ -276,76 +276,52 @@ class CxTurnEndPushTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0]["body"], "context limit exceeded")
 
 
-class CcFollowerBackgroundEndTest(unittest.IsolatedAsyncioTestCase):
-    """CC follower 整圈:subscribers==0、回合在跑 → 低頻巡 busy,busy→idle
-    收尾時發 turn end 事件 + 推播;有人在看則只發事件不推。"""
+class Cc2TurnEndPushTest(unittest.IsolatedAsyncioTestCase):
+    """cc2 回合完成:沒人在看才推播。
 
-    def _setup_store(self, name):
+    ⚠️ P6(2026-12-22):原本這裡是 `CcFollowerBackgroundEndTest` —— 驅動 tmux
+    的 `_cc_card_follower` 整圈(低頻巡 `_cc_status_core` 看 busy→idle、收尾發
+    turn end 事件再推播)。follower 與 `_cc_turn_end_push` 都隨 tmux 後端退役。
+
+    守的那件事沒變:**沒人在看才推、有人在看不推**。改變的是誰判訂閱數 ——
+    tmux 版由 follower 在呼叫前判,cc2 版在 `_cc2_turn_end_push` 自己判
+    (它沒有 follower 可以靠)。所以這裡直接測那支出口。
+    """
+
+    NAME = "turnend-cc2-test"
+
+    def setUp(self):
         bridge._TURNEND_PUSH_LAST.clear()
-        store = bridge._cc_card_store(name)
-        store.seeded = True
-        store.queued_until = time.time() + 60
-        store.upsert_card(_assistant_card("跑完了,結果在 /tmp/out", f"card-{name}"))
-        return store
 
-    async def _drive(self, name, subscribers):
-        store = self._setup_store(name)
+    def _reg(self, subscribers):
+        store = carddigest.SessionCardStore()
         store.subscribers = subscribers
+        digest = type("_D", (), {"store": store})()
+        sess = type("_S", (), {"digest": digest})()
+        return patch.object(bridge.cc_sdk, "registry",
+                            lambda: type("_R", (), {
+                                "get": staticmethod(lambda _n: sess)})())
+
+    async def _run(self, subscribers):
         rec = PushRecorder()
-        busy_seq = [True]          # 第一巡 busy,之後 idle → 收尾
-
-        async def fake_status(_name):
-            return {"busy": busy_seq.pop(0) if busy_seq else False,
-                    "mode": None, "prompt": None}
-
-        async def fake_jsonl(_name, _workdir):
-            return ""
-
-        old_every = bridge._TURNEND_BG_POLL_EVERY
-        bridge._TURNEND_BG_POLL_EVERY = 1
-        try:
-            with patch.object(bridge, "push_notify", rec), \
-                    patch.object(bridge, "_cc_status_core", fake_status), \
-                    patch.object(bridge, "_cc_session_jsonl", fake_jsonl), \
-                    patch.object(bridge, "_turnend_delegation_covers",
-                                 return_value=False):
-                task = asyncio.create_task(
-                    bridge._cc_card_follower(name, "/tmp"))
-                deadline = time.time() + 8
-                try:
-                    while time.time() < deadline:
-                        ended = any(
-                            e["type"] == "turn" and e["data"].get("state") == "end"
-                            for e in store.events)
-                        if ended and (rec.calls or subscribers > 0):
-                            break
-                        await asyncio.sleep(0.1)
-                finally:
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
-        finally:
-            bridge._TURNEND_BG_POLL_EVERY = old_every
-            bridge._CC_CARD_STORES.pop(name, None)
-        return store, rec
+        with self._reg(subscribers), \
+                patch.object(bridge, "push_notify", rec), \
+                patch.object(bridge, "_turnend_delegation_covers",
+                             return_value=False):
+            bridge._cc2_turn_end_push(self.NAME, "跑完了,結果在 /tmp/out")
+            await asyncio.sleep(0)
+        return rec.calls
 
     async def test_unwatched_completion_pushes(self):
-        store, rec = await self._drive("turnend-bg-test", subscribers=0)
-        self.assertTrue(any(
-            e["type"] == "turn" and e["data"].get("state") == "end"
-            for e in store.events), "背景巡邏要能發出 turn end 事件")
-        self.assertEqual(len(rec.calls), 1)
-        self.assertEqual(rec.calls[0]["title"], "✅ turnend-bg-test")
-        self.assertEqual(rec.calls[0]["body"], "跑完了,結果在 /tmp/out")
+        calls = await self._run(subscribers=0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["title"], f"✅ {self.NAME}")
+        self.assertEqual(calls[0]["body"], "跑完了,結果在 /tmp/out")
 
     async def test_watched_completion_does_not_push(self):
-        store, rec = await self._drive("turnend-fg-test", subscribers=1)
-        self.assertTrue(any(
-            e["type"] == "turn" and e["data"].get("state") == "end"
-            for e in store.events))
-        self.assertEqual(rec.calls, [], "有人在看畫面就不推")
+        self.assertEqual(await self._run(subscribers=1), [],
+                         "有人在看畫面就不推")
+
 
 
 if __name__ == "__main__":

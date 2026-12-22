@@ -183,12 +183,12 @@ class HookShapesArePinnedTest(unittest.TestCase):
     除非有東西釘住那個形狀。這三支就是證據;掛點被拿掉時它們會紅。
     """
 
-    def test_claude_code_hooked_through_digest_lines(self):
-        i = _BRIDGE.index("def _cc_digest_lines(")
-        body = _BRIDGE[i:_BRIDGE.index("\ndef ", i + 10)]
-        self.assertIn("_schedule_media_attach(store, sid)", body,
-                      "tmux CC 的媒體掛點不見了 —— 這正是 postmortem 0003 "
-                      "那隻 bug 的原狀:CC 產出的檔案在 Pocket 只是裸路徑")
+    # ⚠️ P6(2026-12-22):原本這裡還有一支
+    # `test_claude_code_hooked_through_digest_lines`,釘的是 tmux CC 的
+    # `_cc_digest_lines` 尾端那個 `_schedule_media_attach(store, sid)`。
+    # tmux 後端退役、那支函式整個刪掉,所以這個掛點也跟著走 —— CC 的媒體掛點
+    # 現在**只剩一條**(下面那支 cc2 的注入),這正是「單一路徑」想要的結果。
+    # postmortem 0003 的防線沒有變弱:守的人從兩支變一支,但那一支是出貨路徑。
 
     def test_cc2_hooked_through_sdk_injection(self):
         self.assertRegex(

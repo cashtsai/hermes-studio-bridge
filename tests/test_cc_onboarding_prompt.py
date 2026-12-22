@@ -110,11 +110,10 @@ class OnboardingFlowTests(unittest.IsolatedAsyncioTestCase):
         status = await bridge._cc_status_core("qa-onboarding")
         self.assertEqual(status["prompt"]["semantic"], "notice")
 
-    async def test_paste_is_rejected_without_sending_any_keys(self):
-        with self.assertRaises(bridge.BridgeError) as err:
-            await bridge._cc_paste_text_locked("qa-onboarding", "continue my work")
-        self.assertEqual(err.exception.status_code, 409)
-        self.send.assert_not_awaited()
+    # ⚠️ P6-B5(2026-12-22):`test_paste_is_rejected_without_sending_any_keys`
+    # 刪了 —— 它驗的是「確認框開著時貼字要被擋下、而且一個鍵都不准送」,
+    # 受測對象 `_cc_paste_text_locked` 整支隨貼字層退役。cc2 沒有 TUI 確認框
+    # 擋在輸入前面,`sess.submit()` 也不會「把字打進開著的對話框」。
 
     async def test_cancel_sends_only_escape(self):
         await bridge._cc_key_core("qa-onboarding", CANCEL)
@@ -211,36 +210,11 @@ class OnboardingFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.status_code, 502)
         self.assertEqual(bridge._approval_get_row(aid)["status"], "pending")
 
-    async def test_follower_reports_waiting_not_queued_or_finished(self):
-        store = carddigest.SessionCardStore()
-        store.subscribers = 1
-        store.queued_until = time.time() + 120
-        self.mock("_cc_card_store", return_value=store)
-        self.mock("_cc_card_seed", AsyncMock())
-        self.mock("_cc_token_stream_enabled", return_value=False)
-        self.mock("_cc_status_core", AsyncMock(side_effect=[
-            {"busy": True, "prompt": None},
-            {"busy": False, "prompt": bridge._cc_prompt(ONBOARDING)},
-        ]))
-        ticks = 0
-
-        async def sleep(_):
-            nonlocal ticks
-            ticks += 1
-            store.queued_until = time.time() + 120
-            if ticks >= 2:
-                raise asyncio.CancelledError
-
-        self.stack.enter_context(patch.object(bridge.asyncio, "sleep", sleep))
-        with self.assertRaises(asyncio.CancelledError):
-            await bridge._cc_card_follower("qa-onboarding", "/tmp")
-        self.assertEqual(store.status["phase"], "blocked")
-        self.assertEqual(store.status["label"], "等待操作")
-        self.assertFalse(store.status["busy"])
-        self.assertFalse(any(e["type"] == "turn.end" for e in store.events))
-        self.assertEqual(store.snapshot()["status"], store.status)
-        self.assertEqual([e["data"] for e in store.events if e["type"] == "session.status"][-1],
-                         store.status)
+    # ⚠️ P6-B5(2026-12-22):`test_follower_reports_waiting_not_queued_or_finished`
+    # 刪了 —— 它驅動的是 tmux 的 `_cc_card_follower`,驗「確認框出現時狀態要
+    # 是『等待操作』而不是『已排入佇列』或『已完成』」。follower 與整條卡片
+    # 管線退役,cc2 的等待狀態由 `CC2Digest._status()` 自己算(見
+    # test_cc_sdk_provider)。
 
     async def test_http_status_cards_and_cancel_contract(self):
         import httpx

@@ -701,6 +701,32 @@ class CCNativeAncestry:
         return parent
 
 
+def tag_native_ancestry(store, d: dict, cards: list) -> None:
+    """把原生 transcript 的血緣(uuid / parentUuid / 穿過隱藏事件的祖先)寫進
+    這一批卡的 body。LINE 的 `ReplyTracker` 靠這三個欄位把「哪一則回覆對應
+    哪一則提問」接起來 —— 沒有它,CC 的回覆在 LINE 串不回原訊息。
+
+    ⚠️ P6(2026-12-22):這段原本長在 bridge 的 `_cc_digest_lines`(tmux 專屬)
+    裡,隨那條路退役。搬進來是為了**保功能對等** —— cc2 的歷史 seed 走的是同
+    一支 `cc_event_to_cards`,所以血緣標記也該在同一層,而不是哪個後端自己抄
+    一份。ancestry 物件掛在 store 上,跨批次(tail 一次讀一段)仍然連得起來。
+
+    已知落差(不是這裡能補的):cc2 的**即時**卡片來自 SDK 事件,沒有
+    transcript 的 uuid/parentUuid,所以只有歷史 seed 這段有血緣。
+    """
+    ancestry = getattr(store, "_cc_native_ancestry", None)
+    if ancestry is None:
+        ancestry = store._cc_native_ancestry = CCNativeAncestry()
+    ancestry.observe(d, rendered=bool(cards))
+    if not d.get("uuid"):
+        return
+    raw_parent = str(d.get("parentUuid") or "")
+    for card in cards:
+        card["body"]["native_message_id"] = str(d["uuid"])
+        card["body"]["native_parent_id"] = raw_parent
+        card["body"]["native_link_parent_id"] = ancestry.parent(raw_parent)
+
+
 def cc_event_to_cards(d: dict, uid: str, turn_id: str = "",
                       image_sink=None) -> list[dict]:
     """一行 CC transcript jsonl 事件 → 0..n 張卡。

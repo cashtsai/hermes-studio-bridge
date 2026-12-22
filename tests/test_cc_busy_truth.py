@@ -120,69 +120,17 @@ class _StoreHarness(unittest.TestCase):
         bridge._CC_TURN_STARTED_AT[NAME] = now - started_ago
 
 
-class ApiErrorStopTest(_StoreHarness):
-    """第一刀:transcript 的終止旗標 → hook state 立刻打平。"""
-
-    def test_api_error_line_is_recognised(self):
-        self.digest(_api_error_line(_iso(time.time())))
-        self.assertGreater(getattr(self.store, "api_error_at", 0.0), 0.0,
-                           "這一行自帶終止旗標,不能再像以前一樣整個丟掉")
-        self.assertEqual(self.store.api_error_kind, "connection_failed")
-
-    def test_timestamp_comes_from_the_line_not_from_now(self):
-        """起算點必須是**那一行自己的** timestamp。
-
-        冷啟 seed 會掃到 transcript 尾端的歷史錯誤;拿 now 當起算點,會讓一個
-        真的在跑的回合被一行三天前的錯誤翻掉。
-        """
-        ts = time.time() - 86400
-        self.digest(_api_error_line(_iso(ts)))
-        self.assertAlmostEqual(self.store.api_error_at, ts, delta=1.0)
-
-    def test_flattens_a_busy_hook_state(self):
-        self.mark_busy()
-        self.digest(_api_error_line(_iso(time.time())))
-        self.assertTrue(bridge._cc_api_error_stop(NAME, self.store))
-        st = bridge._CC_HOOK_STATE[NAME]
-        self.assertFalse(st["busy"])
-        self.assertEqual(st["source"], "api_error",
-                         "要與真 hook 區分 —— 這是推論,不是 CLI 說的")
-        self.assertIn(NAME, bridge._CC_TURN_STARTED_AT,
-                      "推論翻面**不准**清掉 busy_since 的起算點:反向逃生門隨時"
-                      "會撤銷這個推論,清掉就再也回不來(WorkingBar 退化成一顆"
-                      "分不出死活的脈動點)")
-
-    def test_flatten_is_idempotent(self):
-        """同一行只准翻一次 —— follower 每秒跑一圈,不然每圈都在重寫狀態。"""
-        self.mark_busy()
-        self.digest(_api_error_line(_iso(time.time())))
-        self.assertTrue(bridge._cc_api_error_stop(NAME, self.store))
-        self.mark_busy()                      # 假裝下一輪真的開始忙了
-        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store),
-                         "舊的那一行不准再翻掉新回合")
-        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"])
-
-    def test_historic_error_does_not_kill_the_current_turn(self):
-        """seed 掃到的歷史錯誤比這輪的起算點還早 → 不准翻。"""
-        self.mark_busy(started_ago=30.0)
-        self.digest(_api_error_line(_iso(time.time() - 3600)))
-        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store))
-        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"])
-
-    def test_non_error_line_is_ignored(self):
-        """`isApiErrorMessage: false` 的合成助手訊息是**正常**的 —— 實機
-        transcript 裡兩種都有,把 false 當真就會把好端端的回合砍斷。"""
-        self.mark_busy()
-        self.digest(_api_error_line(_iso(time.time()), flagged=False))
-        self.assertEqual(getattr(self.store, "api_error_at", 0.0), 0.0)
-        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store))
-        self.assertTrue(bridge._CC_HOOK_STATE[NAME]["busy"])
-
-    def test_idle_session_needs_no_fixup(self):
-        bridge._CC_HOOK_STATE[NAME] = {"busy": False, "updated_at": time.time(),
-                                       "source": "hook"}
-        self.digest(_api_error_line(_iso(time.time())))
-        self.assertFalse(bridge._cc_api_error_stop(NAME, self.store))
+# ⚠️ P6-B5(2026-12-22):`ApiErrorStopTest` 整個類別刪了。它驗的是
+# 「transcript 那一行自帶的終止旗標(`isApiErrorMessage` / `apiError`)被
+# `_cc_digest_lines` 認下來 → `_cc_api_error_stop` 把假忙碌打平」。
+#
+# 那整條在解 tmux 獨有的病:Claude Code 的 Stop hook 在 API 串流中斷那一輪
+# **不發**,而 tmux 後端只能靠 hook 或 pane 猜忙碌,於是卡在「回覆中」十分鐘。
+# cc2 的回合結束由 SDK 直接告訴我們(`turn_end`),沒有「hook 漏發」這回事 ——
+# 所以守門對象與受測函式(`_cc_digest_lines` / `_cc_api_error_stop`)一起退役。
+#
+# 下面 `_StatusHarness` 那一系列(hook vs pane 的真相仲裁)仍然屬於 tmux 的
+# `_cc_status_core`,會在 P6 的下一批一起處理。
 
 
 class _StatusHarness(unittest.TestCase):
@@ -704,11 +652,9 @@ class FollowerWiringTest(unittest.TestCase):
         with open(os.path.join(root, "bridge.py"), encoding="utf-8") as f:
             self.src = f.read()
 
-    def test_follower_flattens_before_reading_status(self):
-        i = self.src.find("_cc_api_error_stop(name, store)")
-        j = self.src.find("st = await _cc_status_core(name)", i)
-        self.assertGreater(i, 0, "follower 必須呼叫 _cc_api_error_stop")
-        self.assertGreater(j, i, "且必須在取 st 之前 —— 順序反了就慢一圈")
+    # ⚠️ P6-B5:`test_follower_flattens_before_reading_status` 刪了 ——
+    # 它釘的是 tmux follower 裡「先打平再讀 status」的呼叫順序,follower 與
+    # `_cc_api_error_stop` 都已退役。
 
     def test_status_core_consults_the_pane_even_with_a_fresh_hook(self):
         """修之前 `_cc_status_core` 只要 hook state 新鮮就**完全不看 pane**。
@@ -734,10 +680,9 @@ class FollowerWiringTest(unittest.TestCase):
                         body.find('"reason": "already_idle"'),
                         "判斷要在回報成功之前")
 
-    def test_the_terminal_flags_are_actually_consumed(self):
-        """這些欄位在修之前兩個 repo grep 命中 0。別再變成沒人消費的旗標。"""
-        self.assertIn('d.get("isApiErrorMessage")', self.src)
-        self.assertIn('d.get("apiError")', self.src)
+    # ⚠️ P6-B5:`test_the_terminal_flags_are_actually_consumed` 刪了 ——
+    # 那兩個 transcript 旗標只有 tmux 的 `_cc_digest_lines` 在讀,整段已退役。
+    # (cc2 不靠 transcript 猜回合結束,SDK 會直接說。)
 
 
 class TerminalHookEventsTest(unittest.TestCase):

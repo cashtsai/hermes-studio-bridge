@@ -103,7 +103,10 @@ class VoiceTranscribeLangTest(unittest.TestCase):
         # `_cc_input_core_locked` 是 CC 輸入**真正做事**的那一層;外面的
         # `_cc_input_core` 自 2026-10-25 起只做冪等閘門(換網雙送修復),不碰語音。
         # 跟著改名不是放寬檢查 —— 漏傳語言照樣會紅在下面的 args==4 斷言。
-        must_pass_lang = {"_cc_input_core_locked", "_codex_input_items"}
+        # ⚠️ P6(2026-12-22):`_cc_input_core_locked`(tmux 貼字)整支刪掉,
+        # CC 的輸入核心換成 `_cc2_input_core`。名字換了、契約沒換:使用者
+        # 送的語音一定要帶著介面語言進 STT。
+        must_pass_lang = {"_cc2_input_core", "_codex_input_items"}
         checked = set()
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
