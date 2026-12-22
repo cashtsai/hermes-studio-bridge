@@ -3836,6 +3836,14 @@ const VOICE_LANG_KEY = "pocket-console-voice-lang";
 // 問一次,而且要可以撤回(撤回入口在「已配對的裝置與憑證」面板,
 // 那裡本來就是這個 console 的隱私/安全面)。
 const VOICE_CONSENT_KEY = "pocket-console-voice-consent";
+// 借來的瀏覽器(console-remote)**不記住**這個同意,只存在這個分頁的記憶體裡。
+// 兩個理由:
+//   1. 撤回入口在「已配對的裝置與憑證」面板,而那個面板在遠端範圍下根本
+//      不存在(取不到 /pair/devices)—— 記住一個**撤不掉**的同意,等於同意框
+//      裡「隨時可以撤回」那句話是假的。
+//   2. 別人的電腦正是最不該留下「可以把音訊送到 Google」這種記憶的地方。
+//      代價只是每次重開分頁要再按一次同意,而借用本來就是短暫的。
+let voiceConsentSession = false;
 const VOICE_LANGS = [
   {code: "zh-TW", label: "中文", short: "中"},
   {code: "en-US", label: "English", short: "EN"},
@@ -3856,11 +3864,16 @@ function speechCtor() {
 }
 
 function voiceConsented() {
+  if (borrowed()) return voiceConsentSession;
   try { return localStorage.getItem(VOICE_CONSENT_KEY) === "1"; } catch (_) { return false; }
 }
 function setVoiceConsent(on) {
+  voiceConsentSession = !!on;
   try {
-    if (on) localStorage.setItem(VOICE_CONSENT_KEY, "1");
+    // 借用範圍只動記憶體那一份 —— 連「寫了又刪」都不要,免得在別人的瀏覽器
+    // 裡留下痕跡。
+    if (borrowed()) { /* 刻意不碰 localStorage */ }
+    else if (on) localStorage.setItem(VOICE_CONSENT_KEY, "1");
     else localStorage.removeItem(VOICE_CONSENT_KEY);
   } catch (_) {}
   renderVoiceBar();
@@ -3874,6 +3887,13 @@ function voiceRequest() {
   if (voiceConsented()) { voiceStart(); return; }
   const dlg = $("voice-consent");
   if (!dlg) return;                        // 對話框不在 → 寧可不啟動
+  // 借用範圍沒有那個面板,所以也不要承諾去那裡撤回(見 voiceConsentSession)。
+  const note = $("voice-consent-revoke-note");
+  if (note) {
+    note.textContent = borrowed()
+      ? "這台是借用授權，所以同意只對這個分頁有效 —— 關掉分頁就失效，下次會再問一次。"
+      : "隨時可以在「已配對的裝置與憑證」面板裡取消同意。";
+  }
   if (!dlg.open) dlg.showModal();
   $("voice-consent-ok")?.focus();
 }

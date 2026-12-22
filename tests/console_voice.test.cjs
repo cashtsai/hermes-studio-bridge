@@ -35,7 +35,8 @@ function fakeInput(value, caret) {
   };
 }
 
-function harness({speech = true, stored = null, value = '', caret = null} = {}) {
+function harness({speech = true, stored = null, value = '', caret = null,
+                 borrowed = false} = {}) {
   const input = fakeInput(value, caret);
   const nodes = {input};
   const store = {};
@@ -66,6 +67,7 @@ function harness({speech = true, stored = null, value = '', caret = null} = {}) 
       removeItem: (k) => { delete store[k]; },
     },
     setTimeout: () => {},
+    borrowed: () => borrowed,
   });
   vm.runInContext(section('function clipText(', 'function toast('), c);
   vm.runInContext('function draftFor(id){ if(!drafts.has(id)) drafts.set(id,{text:""}); return drafts.get(id); }', c);
@@ -153,6 +155,33 @@ test('聆聽中再按一次麥克風是停止,不是重新問同意', () => {
   assert.equal(c.voice.active, false);
   assert.equal(dlg.open, false, '停止卻跳出同意框');
   assert.equal(recs.length, 1, '停止時不該再生一個辨識器');
+});
+
+test('借用授權(遠端):同意只活在這個分頁,不寫進 localStorage', () => {
+  const {c, store, recs} = harness({borrowed: true});
+  c.setVoiceConsent(true);
+  assert.equal('pocket-console-voice-consent' in store, false,
+               '在別人的瀏覽器裡留下了同意記錄');
+  assert.equal(c.voiceConsented(), true, '這個分頁內應該算同意過');
+  c.voiceRequest();
+  assert.equal(recs.length, 1, '同意過了卻沒開始聆聽');
+});
+
+test('借用授權:localStorage 裡就算有同意記錄也不算數(撤回入口不在那裡)', () => {
+  const {c, recs} = harness({borrowed: true,
+                             stored: ['pocket-console-voice-consent', '1']});
+  assert.equal(c.voiceConsented(), false,
+               '借用範圍吃了本機的同意記錄 —— 那個同意在這裡撤不掉');
+  c.voiceRequest();
+  assert.equal(recs.length, 0);
+});
+
+test('借用授權:同意框不會承諾「去面板撤回」(那個面板在遠端範圍不存在)', () => {
+  const {c} = harness({borrowed: true});
+  const note = c.$('voice-consent-revoke-note');
+  c.voiceRequest();
+  assert.match(note.textContent, /分頁/);
+  assert.doesNotMatch(note.textContent, /面板/);
 });
 
 // ───────────────────────── 接縫空白 ─────────────────────────
