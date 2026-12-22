@@ -175,3 +175,71 @@ registry)、`test_pocket_agent_lanes`(resume 改接 cc2)、
 (`SharedVerdictTest` → 只留結構防線 `SingleVerdictCopyTest`)、
 `test_openclaw_provider`(假件改 `_cc2_rows_for_cc_list`)。
 `test_async_blocking_open` 的 `BASELINE` 21→20(刪碼還的債)。
+
+## A-6 B2–B7 施工紀錄與收工盤點(2026-12-22,執刀 Pocket-branch)
+
+逐批的細節寫在各自的 commit message(那裡才有「為什麼這樣切」的完整理由),
+這節只留**接手的人需要先知道的事**。
+
+### 批次與落點
+
+| 批次 | commit | 切的東西 |
+| --- | --- | --- |
+| B1 | `4b4220e` | `/ccsessions` 生命週期(list/create/rename/archive/compress/login/stream/history) |
+| B2 | `c9e31d4` | 互動端點(input/interrupt/status/key/answer/mode/model),抽出 `_cc2_input_core` |
+| B3 | `dce39be` | v2 門面(`v2_sessions` / `_v2_card_source` / approve / compact / interrupt) |
+| B4 | `a4bc280` | 委派、registry、Pocket CC 分頁綁定(`_pocket_activate_cc_lane` 重寫) |
+| B5 | `08dbd56` | 卡片管線 + 貼字/送出驗證層(−3281 行) |
+| B6 | `78a2656` | 螢幕擷取式審批 + status/interrupt/key cores + TUI 版面解析器(−4206 行) |
+| B7 | `b415aa9` | ccsess 設定檔層、原生 spawn 層、pane 殘骸(−1346 行) |
+
+### 收工驗證(✅已驗,本 session 親自跑)
+
+- `scripts/run-tests.sh` → **252 綠 / 0 紅**(動刀前基線 271 綠 / 0 紅;
+  差額 19 檔是**刪掉的純 tmux 測試檔**,不是變紅的)。
+- `python3 scripts/ratchet/check.py` → 「沒有新違規」。B7 在 `--update`
+  **之前**就是乾淨的,更新後 baseline 115→109(三個檔各少 2 處,條目數不變)。
+- 每批切完都跑一次 AST 未定義名稱檢查,`_cc_*` / `_tmux_*` / `_CC_*` 零殘留。
+
+### ⚠️ 已知落差(照實記,給接手的人判斷要不要補)
+
+1. **RC 接手做不到。** Agent SDK 不吃 `--remote-control`,所以「官方 Claude App
+   與 Pocket 同時看同一條對話」在 cc2 路徑上**無解**,不是這一刀弄丟的。
+   `_pocket_activate_cc_lane` 現在是「把那條 sid 綁進一條 cc2 session」。
+   這是獨立待辦(RC 保母 + P1/P2),不要當成 P6 的回歸。
+2. **cc2 的 live 卡片沒有 native ancestry。** `native_message_id` /
+   `native_parent_id` 只有歷史種子那段帶得出來(B5 把它移進
+   `carddigest.tag_native_ancestry`,由 `cc_sdk._seed_history` 呼叫)——
+   SDK 事件本身沒有 transcript 的 uuid/parentUuid。LINE 的回覆串接
+   (`line_sessions.ReplyTracker`)因此只在歷史那半是準的。
+3. **同 cwd 撞名、又沒有 sid pin 的 hook 會被丟掉。** B6 把
+   `_cc_disambiguate_hook_name` 簡化成 `no_candidates` / `single_candidate` /
+   `ambiguous_no_sid` 三態,原本那條「忙碌輪詢消歧」沒有 pane 可輪。
+4. **新 workdir 不會自動裝 `/ccsessions/_hook`。** 唯一的寫入者
+   `_cc_native_hooks` 隨 B7 走。**這個落差 P6 之前就存在**(cc2 的建立路徑
+   本來就沒呼叫它),hook 端點本身還在線上。
+5. **`_CC_HOOK_STATE` 在 bridge 這邊實質上只寫不讀。** 唯一的讀者
+   `_cc_fresh_hook_state` 自己也沒有呼叫者了。兩個都**刻意保留**:hook 端點
+   還活著,我沒有證據證明外面沒有人靠它,所以留著並在這裡報告,不靠推論刪。
+6. **發現面的 workdir 現在跟著 pane 走。** 以前名單裡登記的 workdir 是權威,
+   使用者 `cd` 到別處不會污染它;名單沒了之後唯一來源是 pane。收編本來就只是
+   記帳,workdir 偏掉不影響任何驅動路徑(bridge 驅動不了 tmux 裡的 claude)。
+   這條在 `test_host_discovery` 裡有一條**明寫退化**的測試釘著。
+7. **`/ccsessions` 仍在事件迴圈上讀 transcript。** `_cc_usage_for_transcript`
+   那三支讀取器是同步函式,`test_async_blocking_open` 照設計數不到它們。
+   三支都有 mtime 快取(檔案沒動就零讀取)。要徹底還這筆債得把
+   `_cc2_rows_for_cc_list` 整支丟 `to_thread`,那是另一個題目。
+
+### 刻意保留、不要「順手」掃掉的東西
+
+- `agents_in_flight["cc"]`(恆 0)—— `scripts/bridge-safe-restart.sh` 讀它,
+  鍵不見會被當成「不確定 → 別重啟」。
+- `claude_code:{name}` 這個相容前綴 —— app 對 CC 卡片一律送這個。
+- `POST /ccsessions/{name}/login`(恆 409 `CC2_LOGIN_UNSUPPORTED`)、
+  `/key`(409 `CC2_KEYS_UNSUPPORTED`)、`PUT /app/v1/owned-cc-sessions`
+  (`stored: False`)—— 路由在、語意誠實,比 404 對舊 app 友善。
+- `CCSESS_CONF`(只剩 dirname 在用)、`_pretrust_claude_dir`、
+  `_cc_read_spawn_config` / `_cc_write_spawn_pins`(harness 在用)、
+  `_cc_approval_set_status`(provider 無關,opencode 也在用)、
+  終端機持久化那整組 tmux(`capabilities.terminal` / `_terminal_*` /
+  `_tmux_run` / `_tmux_alive`)。
