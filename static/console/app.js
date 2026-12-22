@@ -318,6 +318,7 @@ async function loadSessions(resetOrder = false) {
       } else if (canUse("follow") && !state.stopStream) subscribeCards(state.current, state.view);
     }
     renderSessions();
+    autoAssignFolders();   // 新 session 落進 workdir 對得上的資料夾
     renderHome();
     renderAwaiting();
     renderApproval();
@@ -376,22 +377,208 @@ function stickyRank(s, now) {
   return raw;
 }
 
-// 釘選:存 localStorage,置頂於所屬 provider 群組。手機沒有「釘選」概念,這是
-// 桌面大螢幕的便利——常盯的那幾條固定在上面,不被其他列推走。
+// 釘選:置頂於所屬 provider 群組。手機沒有「釘選」概念,這是桌面大螢幕的
+// 便利——常盯的那幾條固定在上面,不被其他列推走。
+//
+// ⚠️ 2026-12-22(工單 #30 P2-2):真相從 localStorage **搬到伺服器**
+//(`/app/v2/console/prefs`)。以前換一台電腦、換個瀏覽器、清一次快取就全沒了。
+//
+// localStorage **留著當本機快取**,不是備份:
+//   ‧ 開頁的第一幀就要畫對 —— 等伺服器回來才畫會看到釘選列「跳一下」。
+//   ‧ 遠端(relay/console-remote)授權**讀不到也寫不到** prefs 端點
+//     (`_console_remote_allowed` 的白名單不含它,這是刻意的:借來的瀏覽器
+//     不該改主機的偏好)。那種情況下 localStorage 就是唯一的真相,功能照舊
+//     只是不跨裝置 —— 比整個不能釘好。
 const PIN_KEY = "pocket-console-pins";
 let pinnedIds = null;
+let prefsReady = false;        // 伺服器那份是否已經接手
 function pins() {
   if (pinnedIds) return pinnedIds;
   try { pinnedIds = new Set(JSON.parse(localStorage.getItem(PIN_KEY)) || []); }
   catch (_) { pinnedIds = new Set(); }
   return pinnedIds;
 }
+function cachePins() {
+  try { localStorage.setItem(PIN_KEY, JSON.stringify(Array.from(pins()))); }
+  catch (_) {}
+}
 function isPinned(id) { return pins().has(id); }
 function togglePin(id) {
   const p = pins();
   if (p.has(id)) p.delete(id); else p.add(id);
-  try { localStorage.setItem(PIN_KEY, JSON.stringify(Array.from(p))); } catch (_) {}
+  cachePins();
+  renderSessions();            // 先畫,不等網路 —— 釘選要「按下去就動」
+  void savePrefs({pins: Array.from(p)});
+}
+
+// ── 伺服器端偏好(P2-1 資料夾 / P2-2 釘選 / P2-3 Prompt 模板)──────────
+// 一份檔、一支讀、一支寫。三個各開一套的下場是三份幾乎一樣的讀寫程式碼。
+const prefs = {folders: [], assignments: {}, templates: [], limits: {}};
+async function loadPrefs() {
+  try {
+    const d = await apiJSON("/app/v2/console/prefs", {cache: "no-store"});
+    prefs.folders = Array.isArray(d.folders) ? d.folders : [];
+    prefs.assignments = (d.assignments && typeof d.assignments === "object") ? d.assignments : {};
+    prefs.templates = Array.isArray(d.templates) ? d.templates : [];
+    prefs.limits = d.limits || {};
+    // 伺服器那份是真相 —— 但只在**真的拿到**之後才接手。拿不到就繼續用
+    // 本機快取那份,不要把使用者既有的釘選清成空的。
+    pinnedIds = new Set(Array.isArray(d.pins) ? d.pins : []);
+    prefsReady = true;
+    cachePins();
+    renderSessions();
+    autoAssignFolders();   // 開頁時清單可能已經先到了,這裡補跑一次
+  } catch (err) {
+    // 403 = 遠端授權讀不到 prefs(預期中,見上面的註解);其餘才算意外。
+    if (err.status !== 401 && err.status !== 403) reportConsoleError("loadPrefs", err);
+  }
+}
+async function savePrefs(patch) {
+  if (!prefsReady) return;     // 沒接手過就不要往上寫,免得拿本機快取蓋掉主機
+  try {
+    await apiJSON("/app/v2/console/prefs", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(patch),
+    });
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) return;
+    // 寫失敗要講 —— 使用者以為釘好了、換台電腦卻沒有,比當場報錯更難查。
+    toast("偏好存到主機失敗（這台電腦上仍然有效）", true);
+    reportConsoleError("savePrefs", err);
+  }
+}
+
+
+// ── P2-1 資料夾/專案分組(工單 #30,2026-12-22)────────────────────────
+//
+// 資料夾是 **console 自己的分組**,不是主機上的目錄:它只回答「把常一起看的
+// 會話放在一起」。`workdir` 只拿來**猜**新 session 該落在哪一格 —— 所以
+// bridge 那邊刻意不驗證這條路徑存不存在(驗了就等於拿偏好檔去探測主機檔案
+// 系統,而那支端點的授權等級不該有那個能力)。
+//
+// 分組方式本身(依工具/依資料夾)存 localStorage 而**不是**伺服器:那是
+// 「這個螢幕現在想怎麼看」,不是跨裝置的資產。釘選/資料夾/模板才是資產。
+const GROUP_KEY = "pocket-console-group";
+const FOLDER_UNASSIGNED = "folder:";
+function groupMode() {
+  try { return localStorage.getItem(GROUP_KEY) === "folder" ? "folder" : "provider"; }
+  catch (_) { return "provider"; }
+}
+function setGroupMode(mode) {
+  try { localStorage.setItem(GROUP_KEY, mode); } catch (_) {}
+  $("sess-groups").querySelectorAll(".sf-chip").forEach((n) =>
+    n.classList.toggle("active", n.dataset.group === mode));
+  const el = $("session-list");
+  el._provGroups = null; el.innerHTML = "";   // 換分組 = 換群組身分,整組重建
   renderSessions();
+}
+function folderOf(s) {
+  return prefs.assignments[s.id] ? "folder:" + prefs.assignments[s.id] : FOLDER_UNASSIGNED;
+}
+function folderName(id) {
+  return prefs.folders.find(f => f.id === id)?.name || "";
+}
+
+// 新 session 自動落到對的資料夾(交辦單:「資料夾預設值由新 session 繼承」)。
+// 比對 workdir **正規化後**的字串:同一個專案在不同列上可能一個帶結尾斜線、
+// 一個不帶,不正規化就會各自落在不同格(而且使用者看不出為什麼)。
+function normDir(p) { return String(p || "").replace(/\/+$/, "").toLowerCase(); }
+function autoAssignFolders() {
+  if (!prefsReady || !prefs.folders.length) return;
+  const byDir = new Map(prefs.folders.filter(f => f.workdir)
+    .map(f => [normDir(f.workdir), f.id]));
+  if (!byDir.size) return;
+  const patch = {};
+  for (const s of state.sessions) {
+    if (prefs.assignments[s.id]) continue;        // 使用者手動放過的不碰
+    const fid = byDir.get(normDir(s.meta?.workdir));
+    if (fid) patch[s.id] = fid;
+  }
+  if (!Object.keys(patch).length) return;
+  Object.assign(prefs.assignments, patch);
+  void savePrefs({assignments: prefs.assignments});
+  renderSessions();
+}
+
+function assignFolder(sessionId, folderId) {
+  if (folderId) prefs.assignments[sessionId] = folderId;
+  else delete prefs.assignments[sessionId];
+  void savePrefs({assignments: prefs.assignments});
+  if (groupMode() === "folder") {
+    const el = $("session-list");
+    el._provGroups = null; el.innerHTML = "";    // 列換了群組 → 重建
+  }
+  renderSessions();
+}
+
+async function createFolder(name, workdir) {
+  const clean = String(name || "").trim();
+  if (!clean) return null;
+  const max = prefs.limits.folders || 100;
+  if (prefs.folders.length >= max) { toast("資料夾已達上限 " + max + " 個", true); return null; }
+  // id 用時間戳 + 亂數:名稱可以改、可以重複,id 不行。拿名稱當 id 的話
+  // 改個名字就等於把裡面的 session 全丟出去(assignments 指向舊名)。
+  const id = "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  prefs.folders.push(workdir ? {id, name: clean, workdir} : {id, name: clean});
+  await savePrefs({folders: prefs.folders});
+  return id;
+}
+async function removeFolder(folderId) {
+  prefs.folders = prefs.folders.filter(f => f.id !== folderId);
+  for (const [sid, fid] of Object.entries(prefs.assignments))
+    if (fid === folderId) delete prefs.assignments[sid];
+  // 兩個鍵一起送 —— 分開送的話中間那一瞬間 assignments 會指向已不存在的
+  // 資料夾,而伺服器會把那些分派整批丟掉(它的清洗規則正是如此)。
+  await savePrefs({folders: prefs.folders, assignments: prefs.assignments});
+  const el = $("session-list");
+  el._provGroups = null; el.innerHTML = "";
+  renderSessions();
+}
+
+function openFolderPick(s) {
+  if (!s) return;
+  const dlg = $("folder-pick"), body = $("folder-pick-body");
+  if (!dlg) return;
+  const current = prefs.assignments[s.id] || "";
+  body.replaceChildren();
+  const head = document.createElement("p");
+  head.className = "usage-empty";
+  head.textContent = "「" + (s.title || s.id) + "」要放進哪個資料夾？";
+  body.append(head);
+  const list = document.createElement("div");
+  list.className = "folder-list";
+  const row = (fid, label, note) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "folder-row" + (fid === current ? " on" : "");
+    b.innerHTML = '<span class="folder-name">' + esc(label) + '</span>' +
+      (note ? '<small>' + esc(note) + '</small>' : '');
+    b.addEventListener("click", () => { assignFolder(s.id, fid); dlg.close(); });
+    return b;
+  };
+  list.append(row("", "未分類", current ? "從目前的資料夾移出" : ""));
+  for (const f of prefs.folders) list.append(row(f.id, f.name, f.workdir || ""));
+  body.append(list);
+  const add = document.createElement("button");
+  add.type = "button"; add.className = "btn-ghost";
+  add.textContent = "＋ 新增資料夾並放進去";
+  add.addEventListener("click", async () => {
+    const name = prompt("資料夾名稱");
+    if (!name) return;
+    // 預設用這條 session 的 workdir —— 同一個專案的下一條新 session 就會
+    // 自己落進來(這正是交辦單要的「預設值由新 session 繼承」)。
+    const fid = await createFolder(name, s.meta?.workdir || "");
+    if (fid) { assignFolder(s.id, fid); dlg.close(); }
+  });
+  body.append(add);
+  if (prefs.folders.length) {
+    const manage = document.createElement("p");
+    manage.className = "usage-gaps";
+    manage.textContent = "ⓘ 要刪資料夾:在「依資料夾」檢視下，群組標頭右側有刪除鈕。" +
+      "刪資料夾不會刪對話，只是把它們放回「未分類」。";
+    body.append(manage);
+  }
+  if (!dlg.open) dlg.showModal();
 }
 
 // 清單篩選/搜尋:all=全部、attn=需要我(actionable/needs_input=rank 0)、unread=未讀。
@@ -428,6 +615,12 @@ const PROVIDER_NAV = {
   opencode: { code: "OP", name: "OpenCode" },
 };
 function providerIdentity(provider) {
+  // 群組鍵在「依資料夾」檢視下是 `folder:<id>`(或 `folder:` = 未分類)——
+  // 群組標頭的渲染與 reconciler 完全共用,所以身分也從同一個入口出。
+  if (String(provider || "").startsWith("folder:")) {
+    const id = String(provider).slice(7);
+    return { code: id ? "▣" : "—", name: id ? (folderName(id) || "（已刪除）") : "未分類" };
+  }
   const key = provider === "cc2" ? "claude_code" : provider;
   return Object.hasOwn(PROVIDER_NAV, key) ? PROVIDER_NAV[key]
     : { code: "?", name: String(provider || "未知來源") };
@@ -474,6 +667,14 @@ function bindSessionListClicks(el) {
         c.classList.toggle("active", (c.dataset.filter || "all") === "all"));
       renderSessions(); return;
     }
+    const del = ev.target.closest(".folder-del");  // 群組標頭上的刪資料夾鈕
+    if (del && el.contains(del)) {
+      ev.preventDefault(); ev.stopPropagation();
+      const fid = del.dataset.folder;
+      if (confirm("刪除資料夾「" + (folderName(fid) || fid) + "」？\n" +
+                  "對話不會被刪除，只會回到「未分類」。")) void removeFolder(fid);
+      return;
+    }
     const pin = ev.target.closest(".sess-pin");   // 釘選鈕也是 .session-row 的兄弟,先攔
     if (pin && el.contains(pin)) { ev.preventDefault(); ev.stopPropagation(); togglePin(pin.dataset.id); return; }
     const btn = ev.target.closest(".sess");   // ops 選單鈕是 .session-row 的兄弟,不在 .sess 內 → 不會誤觸
@@ -513,12 +714,22 @@ function renderSessions() {
   // FLIP 前置:記住每列現在的位置,重畫後只對「真的移動了」的列補一段位移動畫。
   const oldTops = new Map(Array.from(el.querySelectorAll(".session-row"),
     (n) => [n.dataset.id, n.getBoundingClientRect().top]));
-  const byProv = filtering ? new Map()
+  const folders = groupMode() === "folder";
+  // 固定的空群組只在「依工具」檢視下預置(四個常駐工具,空的也要看得到)。
+  // 依資料夾時不預置空資料夾 —— 一個沒有任何會話的資料夾在清單上只是噪音,
+  // 它仍然存在(指派對話框裡找得到),只是不佔一格。
+  const byProv = filtering || folders ? new Map()
     : new Map(["hermes", "claude_code", "codex", "gemini"].map(p => [p, []]));
   for (const s of visible) {
-    const p = s.provider === "cc2" ? "claude_code" : s.provider;
+    const p = folders ? folderOf(s)
+      : (s.provider === "cc2" ? "claude_code" : s.provider);
     if (!byProv.has(p)) byProv.set(p, []);
     byProv.get(p).push(s);
+  }
+  if (folders) {
+    // 未分類排最後 —— 它是「還沒整理的那堆」,不該擋在整理好的前面。
+    const rest = byProv.get(FOLDER_UNASSIGNED);
+    if (rest) { byProv.delete(FOLDER_UNASSIGNED); byProv.set(FOLDER_UNASSIGNED, rest); }
   }
   const now = Date.now();
   for (const rows of byProv.values()) sortSessions(rows, now);
@@ -577,10 +788,16 @@ function reconcileSessionList(el, byProv) {
     // 群組標頭(降級態)
     const dim = state.degraded.includes(prov) || (prov === "claude_code" && state.degraded.includes("cc2"));
     const provider = providerIdentity(prov);
+    // 依資料夾檢視時,真的資料夾(不是「未分類」)標頭帶一顆刪除鈕。
+    // 刪資料夾**不刪對話** —— 文案要講,否則沒人敢按。
+    const folderId = prov.startsWith("folder:") ? prov.slice(7) : "";
     const headHTML = '<span class="prov-code" aria-hidden="true">' + esc(provider.code) +
       '</span><span class="prov-name">' + esc(provider.name) + '</span>' +
       '<span class="prov-count" aria-label="' + rows.length + ' 個對話">' + rows.length + '</span>' +
-      (dim ? '<span class="prov-warning" role="img" aria-label="連線異常，清單可能不完整" title="連線異常，清單可能不完整">⚠</span>' : "");
+      (dim ? '<span class="prov-warning" role="img" aria-label="連線異常，清單可能不完整" title="連線異常，清單可能不完整">⚠</span>' : "") +
+      (folderId ? '<button type="button" class="folder-del" data-folder="' + esc(folderId) +
+        '" title="刪除這個資料夾（不會刪對話，裡面的會話會回到「未分類」）"' +
+        ' aria-label="刪除資料夾">×</button>' : "");
     const headCls = "prov-head" + (dim ? " degraded" : "");
     if (g._head.className !== headCls) g._head.className = headCls;
     if (g._head._sig !== headHTML) { g._head.innerHTML = headHTML; g._head._sig = headHTML; }
@@ -2186,6 +2403,16 @@ function setConn(ok, text) {
   $("conn").className = "conn " + (ok ? "ok" : "bad");
   $("conn-text").textContent = text;
 }
+// 顯示用的截斷:按 **code point**,而且被截到了就留省略號。
+// 為什麼不直接 `.slice(0, n)` —— 那是按 UTF-16 code unit 切,emoji 與
+// surrogate pair 會被切成半個字(畫面出現 ``);而沒有省略號的話,使用者
+// 看不出來是「被截斷」還是「本來就這麼短」。`tail` 給檔名之類不該帶省略號的
+// 場合用。
+function clipText(value, max, tail = "…") {
+  const cps = Array.from(String(value == null ? "" : value));
+  return cps.length > max ? cps.slice(0, Math.max(0, max - tail.length)).join("") + tail
+    : cps.join("");
+}
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function toast(msg, error = false) {
@@ -2291,6 +2518,12 @@ function wire() {
       c.classList.toggle("active", c === chip));
     renderSessions();
   });
+  $("sess-groups")?.addEventListener("click", (e) => {
+    const chip = e.target.closest(".sf-chip");
+    if (chip) setGroupMode(chip.dataset.group === "folder" ? "folder" : "provider");
+  });
+  setGroupMode(groupMode());        // 還原上次的分組方式(chip 的 active 也要對)
+  $("folder-pick-close")?.addEventListener("click", () => $("folder-pick").close());
   $("sc-close").addEventListener("click", hideShortcuts);
   $("shortcuts").addEventListener("click", (e) => { if (e.target.id === "shortcuts") hideShortcuts(); });
   $("awaiting").addEventListener("click", jumpToAwaiting);
@@ -2326,6 +2559,7 @@ function wire() {
       if (!d.pending) { d.notice = ""; $("delivery").classList.add("hidden"); }
     }
     autosize();
+    if (tplOpen) tplRender();        // 打字即時過濾;移出那一行就自己收起來
   });
   $("check-delivery").addEventListener("click", checkDelivery);
   $("retry-delivery").addEventListener("click", retryDelivery);
@@ -2335,12 +2569,263 @@ function wire() {
       finishInput(id, d, "");
   });
   $("input").addEventListener("keydown", (e) => {
+    // 模板選單開著時先吃掉導航鍵 —— 不先攔的話 Enter 會直接把 "/" 送出去。
+    if (tplOpen && !imeKey(e)) {
+      if (e.key === "Escape") { e.preventDefault(); tplClose(); return; }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (tplRows.length) {
+          tplIndex = (tplIndex + (e.key === "ArrowDown" ? 1 : tplRows.length - 1)) % tplRows.length;
+          tplRender();
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey && tplRows[tplIndex]) {
+        e.preventDefault(); tplApply(tplRows[tplIndex]); return;
+      }
+    }
+    // Tab 在佔位符之間跳。找不到下一個就讓 Tab 照常移動焦點 —— 把 Tab 永遠
+    // 吃掉等於讓鍵盤使用者被困在輸入框裡。
+    if (!tplOpen && e.key === "Tab" && !e.shiftKey && tplNextPlaceholder()) {
+      e.preventDefault(); return;
+    }
     if (!imeKey(e) && !e.shiftKey && !e.altKey && e.key === "Enter") {
-      e.preventDefault(); if (!e.repeat) sendInput($("input").value);
+      e.preventDefault(); if (!e.repeat) sendInput($("input").value); return;
+    }
+    // "/" 只有在**行首**才叫選單 —— 不然每個路徑、每個日期都會彈一次。
+    if (!imeKey(e) && e.key === "/" && !tplOpen) {
+      const el = $("input");
+      const before = el.value.slice(0, el.selectionStart);
+      if (!before || before.endsWith("\n")) {
+        tplIndex = 0;
+        setTimeout(tplRender, 0);    // 等這個 "/" 真的進到 value 裡再算
+      }
     }
   });
+  $("input").addEventListener("blur", () => setTimeout(tplClose, 120));
+  $("tpl-manage-close")?.addEventListener("click", () => $("tpl-manage").close());
 }
 
+
+
+// ── P2-3 Prompt 快捷庫(工單 #30,2026-12-22)────────────────────────────
+//
+// 輸入框打 `/` 叫出模板選單。`{{變數}}` 是佔位符,插入後游標落在**第一個**上
+// 並選取它 —— 直接打字就蓋掉,Tab 跳下一個。
+//
+// 兩個刻意的限制:
+//   ‧ 只有「`/` 是這一行的第一個字」才叫選單。不然每個路徑(`/Users/...`)、
+//     每個日期(`12/22`)都會彈一次。
+//   ‧ 佔位符的語意**完全在前端**。bridge 原樣存著不解讀 —— 它不該懂也不該
+//     改寫使用者的模板內容。
+const PLACEHOLDER_RE = /\{\{[^{}\n]{1,40}\}\}/;
+let tplOpen = false, tplIndex = 0, tplRows = [];
+
+function tplClose() {
+  if (!tplOpen) return;
+  tplOpen = false; tplRows = [];
+  $("tpl-menu").classList.add("hidden");
+  $("tpl-menu").replaceChildren();
+}
+// 游標所在那一行在 `/` 之後打的字 —— 拿來即時過濾。
+function tplQuery() {
+  const el = $("input");
+  const upto = el.value.slice(0, el.selectionStart);
+  const m = /(?:^|\n)\/([^\n]*)$/.exec(upto);
+  return m ? m[1] : null;
+}
+function tplRender() {
+  const q = tplQuery();
+  if (q === null) { tplClose(); return; }
+  const needle = foldSearchText(q);
+  tplRows = prefs.templates.filter(t =>
+    !needle || foldSearchText(t.title).includes(needle) ||
+    foldSearchText(t.body).includes(needle));
+  tplIndex = Math.min(tplIndex, Math.max(0, tplRows.length - 1));
+  const menu = $("tpl-menu");
+  menu.replaceChildren();
+  if (!prefs.templates.length) {
+    const p = document.createElement("p");
+    p.className = "tpl-empty";
+    p.textContent = prefsReady ? "還沒有模板。" : "模板讀取中…";
+    menu.append(p);
+  } else if (!tplRows.length) {
+    const p = document.createElement("p");
+    p.className = "tpl-empty";
+    p.textContent = "沒有符合「" + q + "」的模板。";
+    menu.append(p);
+  }
+  tplRows.forEach((t, i) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.role = "option";
+    b.className = "tpl-row" + (i === tplIndex ? " sel" : "");
+    b.setAttribute("aria-selected", i === tplIndex ? "true" : "false");
+    const title = document.createElement("strong");
+    title.textContent = t.title;
+    const prev = document.createElement("small");
+    prev.textContent = clipText(t.body.replace(/\s+/g, " "), 90);
+    b.append(title, prev);
+    b.addEventListener("mousedown", (e) => {   // mousedown:click 之前焦點就會跑掉
+      e.preventDefault(); tplApply(t);
+    });
+    menu.append(b);
+  });
+  const manage = document.createElement("button");
+  manage.type = "button"; manage.className = "tpl-manage-link";
+  manage.textContent = prefs.templates.length ? "管理模板…" : "＋ 新增第一個模板";
+  manage.addEventListener("mousedown", (e) => { e.preventDefault(); tplClose(); openTplManage(); });
+  menu.append(manage);
+  menu.classList.remove("hidden");
+  tplOpen = true;
+}
+function tplApply(t) {
+  const el = $("input");
+  // 把觸發這次選單的那段(`/` 到游標)換成模板本體 —— 不是整個輸入框:
+  // 使用者可能已經打了前文,`/` 只是在句中另起一行叫出來的。
+  const before = el.value.slice(0, el.selectionStart);
+  const at = Math.max(before.lastIndexOf("\n/"), before.startsWith("/") ? 0 : -1);
+  const head = at <= 0 ? "" : before.slice(0, at + 1);
+  const tail = el.value.slice(el.selectionStart);
+  el.value = head + t.body + tail;
+  tplClose();
+  // 游標落在第一個 {{變數}} 上並**選取**它 —— 直接打字就蓋掉。
+  const m = PLACEHOLDER_RE.exec(t.body);
+  const base = head.length;
+  if (m) el.setSelectionRange(base + m.index, base + m.index + m[0].length);
+  else el.setSelectionRange(base + t.body.length, base + t.body.length);
+  el.focus();
+  autosize();
+  if (state.current) draftFor(state.current).text = el.value;
+}
+// Tab 跳下一個佔位符(從游標之後找;找不到就讓 Tab 照常跳焦點)。
+function tplNextPlaceholder() {
+  const el = $("input");
+  const from = el.selectionEnd;
+  const m = PLACEHOLDER_RE.exec(el.value.slice(from));
+  if (!m) return false;
+  el.setSelectionRange(from + m.index, from + m.index + m[0].length);
+  return true;
+}
+
+function openTplManage() {
+  const dlg = $("tpl-manage"), body = $("tpl-manage-body");
+  if (!dlg) return;
+  const draw = () => {
+    body.replaceChildren();
+    if (!prefsReady) {
+      const p = document.createElement("p");
+      p.className = "usage-empty";
+      p.textContent = "這台電腦目前是借用（遠端）授權，模板存不到主機。";
+      body.append(p);
+    }
+    const list = document.createElement("div");
+    list.className = "folder-list";
+    for (const t of prefs.templates) {
+      const row = document.createElement("div");
+      row.className = "tpl-manage-row";
+      const text = document.createElement("span");
+      text.className = "archived-text";
+      const name = document.createElement("strong");
+      name.textContent = t.title;
+      const prev = document.createElement("small");
+      prev.textContent = clipText(t.body.replace(/\s+/g, " "), 120);
+      text.append(name, prev);
+      const del = document.createElement("button");
+      del.type = "button"; del.className = "icon-btn";
+      del.textContent = "×"; del.title = "刪除這個模板";
+      del.setAttribute("aria-label", "刪除模板 " + t.title);
+      del.addEventListener("click", async () => {
+        prefs.templates = prefs.templates.filter(x => x.id !== t.id);
+        await savePrefs({templates: prefs.templates});
+        draw();
+      });
+      row.append(text, del);
+      list.append(row);
+    }
+    if (!prefs.templates.length) {
+      const p = document.createElement("p");
+      p.className = "usage-empty";
+      p.textContent = "還沒有模板。在輸入框打 / 就能叫出它們。";
+      list.append(p);
+    }
+    body.append(list);
+
+    const form = document.createElement("form");
+    form.className = "tpl-form";
+    const title = document.createElement("input");
+    title.placeholder = "模板名稱"; title.required = true;
+    title.maxLength = 60;
+    const text = document.createElement("textarea");
+    text.placeholder = "內容。用 {{變數}} 當佔位符，插入後游標會落在第一個上面。";
+    text.rows = 4; text.required = true;
+    text.maxLength = prefs.limits.template_body || 4000;
+    const add = document.createElement("button");
+    add.type = "submit"; add.className = "btn btn-primary"; add.textContent = "新增模板";
+    form.append(title, text, add);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const max = prefs.limits.templates || 100;
+      if (prefs.templates.length >= max) { toast("模板已達上限 " + max + " 個", true); return; }
+      // id 與資料夾同理:名稱可以改、可以重複,id 不行。
+      prefs.templates.push({id: "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+                            title: title.value.trim(), body: text.value});
+      await savePrefs({templates: prefs.templates});
+      draw();
+    });
+    body.append(form);
+  };
+  draw();
+  if (!dlg.open) dlg.showModal();
+}
+
+// ── P2-4 對話匯出 Markdown(工單 #30)──────────────────────────────────
+//
+// 純前端:材料就是 `state.cards`(已經在手上的那份),不打任何新端點。
+// ⚠️ 誠實面:匯出的是**已載入的範圍**,不是整條歷史 —— 卡片庫有上限、而且
+// 使用者可能還沒往上翻。所以檔案開頭就寫明匯出了幾則、以及「更早的訊息要先
+// 往上翻再匯出」。不寫的話,使用者會以為手上這份是完整備份。
+function exportMarkdown(s) {
+  const cards = orderedCards();
+  if (!cards.length) { toast("這條對話還沒有可匯出的訊息", true); return; }
+  const stamp = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  const lines = [
+    "# " + (s?.title || state.current),
+    "",
+    "- 會話 ID：`" + state.current + "`",
+    "- 主機：" + (state.host || "（未知）"),
+    "- 匯出時間：" + stamp.getFullYear() + "-" + pad(stamp.getMonth() + 1) + "-" +
+      pad(stamp.getDate()) + " " + pad(stamp.getHours()) + ":" + pad(stamp.getMinutes()),
+    "- 範圍：已載入的 " + cards.length + " 則訊息" +
+      (olderCursor ? "（**更早的訊息還沒載入** —— 想要完整歷史，請先在對話頂端" +
+        "按「顯示更早的訊息」把它們讀進來，再匯出一次）" : "（已到對話開頭）"),
+    "",
+    "---",
+    "",
+  ];
+  for (const c of cards) {
+    const who = c.role === "user" ? "我" : (s?.title || "Agent");
+    const when = c.ts ? new Date(activityTime(c.ts)).toLocaleString() : "";
+    lines.push("## " + who + (when ? "　·　" + when : ""));
+    lines.push("");
+    const text = cardText(c);
+    lines.push(text && text.trim() ? text : "_（這則沒有可匯出的文字內容，例如純附件或視覺卡）_");
+    lines.push("");
+  }
+  // 檔名不帶省略號(`…` 在某些檔案系統上是雜訊),但仍按 code point 切。
+  const safe = clipText(String(s?.title || state.current)
+    .replace(/[^\w\u4e00-\u9fff-]+/g, "-").replace(/^-+|-+$/g, ""), 60, "") || "session";
+  const name = safe + "-" + stamp.getFullYear() + pad(stamp.getMonth() + 1) +
+    pad(stamp.getDate()) + ".md";
+  const blob = new Blob([lines.join("\n")], {type: "text/markdown;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  // 不立刻 revoke:部分瀏覽器會在下載真的開始前就把 URL 收掉,檔案變成 0 byte。
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  toast("已匯出 " + cards.length + " 則訊息");
+}
 
 // ───────────────────────── P1:深連結(可加書籤)─────────────────────────
 // #session=<id> —— 把常用的工作釘成書籤,開筆電直接進去;重新整理也不會掉回首頁。
@@ -2883,6 +3368,7 @@ async function main() {
   void window.PocketSessionOps?.loadHub();
   if (signingOut) return;
   if (document.body.dataset.consoleAccess !== "remote") {
+    void loadPrefs();          // 伺服器端偏好(釘選/資料夾/模板)
     loadUsage(); setInterval(() => { if (!signingOut) loadUsage(); }, 120000);
     $("usage").addEventListener("click", openUsagePanel);
     $("usage-close")?.addEventListener("click", () => $("usage-panel").close());

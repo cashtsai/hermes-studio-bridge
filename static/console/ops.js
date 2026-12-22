@@ -101,6 +101,13 @@ window.PocketSessionOps = (() => {
     const items=[["rename","重新命名",()=>rename(s)],["archive","封存",()=>archive(s)],
       ["history","歷史逐字稿",()=>history(s)]];
     if (canUse("config_read",s)||canUse("config_write",s)) el("op-content").append(button("對話設定",()=>config(s),"op-menu-item"));
+    // 資料夾是 console 自己的分組,**不經主機能力表** —— 任何 provider 的會話
+    // 都放得進去(它只是個清單分組,不是 session 操作)。
+    el("op-content").append(button("移到資料夾…",()=>{close();openFolderPick(s);},"op-menu-item"));
+    // 匯出是純前端(材料是已經在手上的 state.cards),所以也不過能力表。
+    // 只有「正在開著的那條」匯得出來 —— 其他列的卡片根本不在記憶體裡。
+    if (s.id===state.current) el("op-content").append(
+      button("匯出 Markdown",()=>{close();exportMarkdown(s);},"op-menu-item"));
     for (const [cap,label,action] of items) if (canUse(cap,s)) el("op-content").append(button(label,action,"op-menu-item"));
   }
   function rename(s) {

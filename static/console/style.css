@@ -416,7 +416,10 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);
 .cards-older:hover{color:var(--text);background:var(--surface-hover);}
 #earlier-cards{margin-inline-start:auto;font-size:13px;}
 .composer{display:flex;gap:8px;padding:12px max(16px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
-  border-top:1px solid var(--line);background:var(--panel);flex:none;}
+  border-top:1px solid var(--line);background:var(--panel);flex:none;
+  /* P2-3:Prompt 選單是它的 absolute 子元素(bottom:100% = 浮在輸入列上方)。
+     沒有這個定位脈絡的話選單會跑去貼整個視窗底,蓋掉輸入框本身。 */
+  position:relative;}
 #input{flex:1;min-width:0;resize:none;background:var(--panel-2);color:var(--text);border:1px solid var(--line);
   border-radius:var(--field-radius);padding:10px 12px;font-family:var(--sans);font-size:16px;line-height:1.5;max-height:160px;}
 #input:focus{outline:none;border-color:var(--accent-2);}
@@ -1017,3 +1020,54 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 .hljs-deletion{color:var(--diff-del);}
 .hljs-emphasis{font-style:italic;}
 .hljs-strong{font-weight:700;}
+
+/* ── P2-1 資料夾分組(工單 #30)────────────────────────────────────
+   群組標頭與列完全沿用「依工具」那套(.prov-group/.prov-head/.session-row)——
+   換的只是群組的身分,不是版面。新畫一套的話,兩個檢視會慢慢長歪。 */
+.folder-del{margin-inline-start:6px;border:0;background:transparent;color:var(--faint);
+  font-size:15px;line-height:1;padding:2px 5px;border-radius:var(--btn-radius);cursor:pointer;}
+.folder-del:hover,.folder-del:focus-visible{background:var(--surface-hover);color:var(--danger);}
+.folder-list{display:flex;flex-direction:column;gap:2px;margin:10px 0 14px;}
+.folder-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;
+  width:100%;text-align:start;padding:9px 10px;border:1px solid transparent;
+  border-radius:var(--field-radius);background:transparent;color:inherit;
+  font:inherit;cursor:pointer;}
+.folder-row:hover,.folder-row:focus-visible{background:var(--surface-hover);}
+/* 目前所在的資料夾用邊框標,不用底色:底色在這個對話框裡已經是 hover 的語意,
+   兩個疊在一起會分不清「我正在指的」與「它現在在的」。 */
+.folder-row.on{border-color:var(--accent);}
+.folder-name{font-size:14px;line-height:1.5;}
+.folder-row small{font-size:12px;line-height:1.5;color:var(--faint);
+  overflow-wrap:anywhere;}
+
+/* ── P2-3 Prompt 快捷庫(工單 #30)────────────────────────────────────
+   選單浮在 composer 之上,所以它蓋住的是卡片流的最底一點點,不是輸入框本身
+   —— 使用者打 "/" 之後還看得見自己打了什麼。 */
+.tpl-menu{position:absolute;left:12px;right:12px;bottom:100%;margin-bottom:6px;
+  max-height:46vh;overflow:auto;z-index:30;
+  background:var(--panel);border:1px solid var(--line);
+  border-radius:var(--dialog-radius);box-shadow:var(--shadow-2);padding:6px;}
+.tpl-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;
+  width:100%;text-align:start;padding:8px 10px;border:0;border-radius:var(--field-radius);
+  background:transparent;color:inherit;font:inherit;cursor:pointer;}
+.tpl-row:hover{background:var(--surface-hover);}
+/* 鍵盤選取用 accentSurface(與 ⌘K 面板的 .pal-item.sel 同一個語彙),
+   滑鼠 hover 用 surface-hover —— 兩者要分得開,不然 ↑↓ 選到哪看不出來。 */
+.tpl-row.sel{background:var(--surface-selected);}
+.tpl-row strong{font-size:14px;line-height:1.5;}
+.tpl-row small{font-size:12px;line-height:1.5;color:var(--dim);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;}
+.tpl-empty{margin:8px 10px;font-size:13px;line-height:1.6;color:var(--dim);}
+.tpl-manage-link{display:block;width:100%;margin-top:4px;padding:8px 10px;
+  border:0;border-top:1px solid var(--line);background:transparent;
+  color:var(--accent-2);font:inherit;font-size:13px;text-align:start;cursor:pointer;}
+.tpl-manage-link:hover,.tpl-manage-link:focus-visible{background:var(--surface-hover);}
+.tpl-manage-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;
+  align-items:center;padding:7px 8px;border-radius:var(--field-radius);}
+.tpl-manage-row:hover{background:var(--surface-hover);}
+.tpl-form{display:flex;flex-direction:column;gap:8px;margin-top:16px;
+  padding-top:14px;border-top:1px solid var(--line);}
+.tpl-form input,.tpl-form textarea{padding:8px;border:1px solid var(--line);
+  border-radius:var(--field-radius);background:var(--panel-2);color:var(--text);
+  font:inherit;}
+.tpl-form textarea{font-family:var(--mono);font-size:13px;line-height:1.7;resize:vertical;}

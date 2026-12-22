@@ -31344,6 +31344,231 @@ def _search_scan_transcript(sid: str, path: str, terms: list) -> list:
     return hits
 
 
+# ═════════ Console 偏好(工單 #30 P2-1/P2-2/P2-3,2026-12-22)═════════
+#
+# 三個項目都在要同一件事:**把一份「只存在這台瀏覽器」的狀態搬上主機**。
+#   ‧ P2-2 釘選:以前只在 localStorage —— 換電腦、換瀏覽器、清快取就沒了。
+#   ‧ P2-1 資料夾/專案分組:新概念,一開始就該在伺服器。
+#   ‧ P2-3 Prompt 快捷庫:模板是資產,更不該綁在一個瀏覽器設定檔裡。
+#
+# 所以只開**一份**偏好檔、一支讀、一支寫。三個各開一套的下場是三份幾乎一樣的
+# 讀寫/驗證/上限程式碼,而且下次加第四個時沒人知道該抄哪一份。
+#
+# ## 併發
+# 寫入是**逐鍵取代**(POST 帶哪個鍵就只動哪個鍵),同鍵 last-write-wins。
+# 沒有 rev/CAS:這是偏好不是帳本,兩個分頁同時改釘選的最壞結果是其中一個的
+# 改動被蓋掉 —— 而使用者下一個動作就會看到並再按一次。為了這個加樂觀鎖,
+# 代價(每次寫都要先讀 rev、衝突要有 UI)遠大於收益。
+#
+# ## 為什麼不進 canonical.db
+# canonical.db 是對話的真相來源(512 MB、WAL、跨 app 共用)。把「這台 console
+# 的 UI 偏好」塞進去等於讓一個純前端設定變成需要 schema migration 的東西。
+# 一份 JSON 檔、壞掉就當空的,是對的量級。
+_CONSOLE_PREFS_FILE = os.path.expanduser(os.environ.get(
+    "POCKET_CONSOLE_PREFS", "~/.pocket/console-prefs.json"))
+
+#: 每個鍵的上限。這份檔是**使用者可寫、而且會原樣送回瀏覽器**的狀態 ——
+#: 沒有上限的話,一支壞掉的 client(或一次手滑的貼上)就能讓它長到讓
+#: 每次開頁都卡住,而且永遠不會自己縮回去。
+_PREFS_MAX_PINS = 200
+_PREFS_MAX_FOLDERS = 100
+_PREFS_MAX_TEMPLATES = 100
+_PREFS_MAX_SESSION_ID = 200
+_PREFS_MAX_NAME = 60
+_PREFS_MAX_TEMPLATE_BODY = 4000
+
+_CONSOLE_PREFS_CACHE: dict = {"data": None, "mtime": -1.0}
+
+
+def _console_prefs_empty() -> dict:
+    return {"pins": [], "folders": [], "assignments": {}, "templates": []}
+
+
+def _console_prefs_load() -> dict:
+    """偏好檔 → dict(**同步**:呼叫端用 `asyncio.to_thread`)。
+
+    壞掉/讀不到一律回空的預設 —— 一份 UI 偏好檔沒有「修復」這個選項,
+    擋住整個 console 才是真的壞。
+    """
+    try:
+        mtime = os.path.getmtime(_CONSOLE_PREFS_FILE)
+    except OSError:
+        _CONSOLE_PREFS_CACHE["data"] = None
+        return _console_prefs_empty()
+    cached = _CONSOLE_PREFS_CACHE["data"]
+    if cached is not None and _CONSOLE_PREFS_CACHE["mtime"] == mtime:
+        return json.loads(json.dumps(cached))      # 給呼叫端一份可改的拷貝
+    try:
+        with open(_CONSOLE_PREFS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc("_console_prefs_load", exc, expected=True)
+        return _console_prefs_empty()
+    if not isinstance(data, dict):
+        return _console_prefs_empty()
+    out = {**_console_prefs_empty(), **{k: v for k, v in data.items()
+                                        if k in _console_prefs_empty()}}
+    _CONSOLE_PREFS_CACHE["data"] = json.loads(json.dumps(out))
+    _CONSOLE_PREFS_CACHE["mtime"] = mtime
+    return out
+
+
+def _console_prefs_save(data: dict) -> None:
+    """原子寫(**同步**)。先寫 .tmp 再 replace —— 偏好檔被寫到一半截斷的話,
+    下次開頁就是「釘選全沒了」,而且使用者完全不知道為什麼。"""
+    os.makedirs(os.path.dirname(_CONSOLE_PREFS_FILE), exist_ok=True)
+    tmp = _CONSOLE_PREFS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, _CONSOLE_PREFS_FILE)
+    _CONSOLE_PREFS_CACHE["data"] = json.loads(json.dumps(data))
+    try:
+        _CONSOLE_PREFS_CACHE["mtime"] = os.path.getmtime(_CONSOLE_PREFS_FILE)
+    except OSError:
+        _CONSOLE_PREFS_CACHE["mtime"] = -1.0
+
+
+def _prefs_str(value, limit: int) -> str:
+    """單行、去頭尾空白、按 **code point** 截斷的字串。非字串一律回空(= 丟掉)。
+
+    為什麼不 `str(value)`:那會把 `{"a": 1}` 變成字面上的 `"{'a': 1}"` 然後
+    當成一個合法的 session id 存進去 —— 一個壞掉的 client 就能把垃圾種進
+    偏好檔,而且那串垃圾之後會原樣送回瀏覽器。寧可丟掉也不要「盡力轉型」。
+    (這一條是測試先抓到的:`pins: [{"a": 1}]` 原本真的存得進去。)
+
+    按 code point 而不是 UTF-16 code unit:這些值是會顯示給人看的名字
+    (資料夾名、模板標題),按 code unit 切會把 emoji 切成半個。
+    """
+    if not isinstance(value, str):
+        return ""
+    return "".join(list(" ".join(value.split()))[:limit])
+
+
+def _prefs_clean_pins(raw) -> list:
+    """釘選 = session id 的**有序**去重列。順序留著是因為它就是使用者按下去的
+    順序,UI 之後要「依釘選順序排」才有東西可排。"""
+    out, seen = [], set()
+    for item in (raw if isinstance(raw, list) else [])[:_PREFS_MAX_PINS * 2]:
+        sid = _prefs_str(item, _PREFS_MAX_SESSION_ID)
+        if sid and sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+        if len(out) >= _PREFS_MAX_PINS:
+            break
+    return out
+
+
+def _prefs_clean_folders(raw) -> list:
+    """資料夾 = `[{id, name, workdir}]`。
+
+    `workdir` 是**對位用**而不是權限用:console 用它把「新開的 session 落在
+    哪個資料夾」自動猜對。bridge 這裡刻意**不**驗證這條路徑存不存在 ——
+    驗了就等於拿 console 的偏好檔去探測主機檔案系統,而這支端點的授權等級
+    不該有那個能力。
+    """
+    out, seen = [], set()
+    for item in (raw if isinstance(raw, list) else [])[:_PREFS_MAX_FOLDERS * 2]:
+        if not isinstance(item, dict):
+            continue
+        fid = _prefs_str(item.get("id"), _PREFS_MAX_NAME)
+        name = _prefs_str(item.get("name"), _PREFS_MAX_NAME)
+        if not fid or not name or fid in seen:
+            continue
+        seen.add(fid)
+        row = {"id": fid, "name": name}
+        workdir = _prefs_str(item.get("workdir"), 400)
+        if workdir:
+            row["workdir"] = workdir
+        out.append(row)
+        if len(out) >= _PREFS_MAX_FOLDERS:
+            break
+    return out
+
+
+def _prefs_clean_assignments(raw, folder_ids: set) -> dict:
+    """`{session_id: folder_id}`。指到不存在的資料夾一律丟掉 —— 留著的話
+    那些 session 會從清單上**整個消失**(它們被分到一個畫不出來的群組)。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for sid, fid in list(raw.items())[:_PREFS_MAX_PINS * 4]:
+        sid = _prefs_str(sid, _PREFS_MAX_SESSION_ID)
+        fid = _prefs_str(fid, _PREFS_MAX_NAME)
+        if sid and fid and fid in folder_ids:
+            out[sid] = fid
+    return out
+
+
+def _prefs_clean_templates(raw) -> list:
+    """Prompt 模板 = `[{id, title, body}]`。`{{變數}}` 原樣存著 —— 佔位符的
+    語意完全在前端(游標落在第一個),bridge 不該懂也不該改寫它。"""
+    out, seen = [], set()
+    for item in (raw if isinstance(raw, list) else [])[:_PREFS_MAX_TEMPLATES * 2]:
+        if not isinstance(item, dict):
+            continue
+        tid = _prefs_str(item.get("id"), _PREFS_MAX_NAME)
+        title = _prefs_str(item.get("title"), _PREFS_MAX_NAME)
+        # body 保留換行(模板常是多行),所以不走 _prefs_str 的壓空白
+        raw_body = item.get("body")
+        body = "".join(list(raw_body)[:_PREFS_MAX_TEMPLATE_BODY]) \
+            if isinstance(raw_body, str) else ""
+        if not tid or not title or not body.strip() or tid in seen:
+            continue
+        seen.add(tid)
+        out.append({"id": tid, "title": title, "body": body})
+        if len(out) >= _PREFS_MAX_TEMPLATES:
+            break
+    return out
+
+
+def _console_prefs_sanitize(data: dict) -> dict:
+    folders = _prefs_clean_folders(data.get("folders"))
+    return {"pins": _prefs_clean_pins(data.get("pins")),
+            "folders": folders,
+            "assignments": _prefs_clean_assignments(
+                data.get("assignments"), {f["id"] for f in folders}),
+            "templates": _prefs_clean_templates(data.get("templates"))}
+
+
+@app.get("/app/v2/console/prefs")
+async def v2_console_prefs_read(request: Request):
+    """Console 的伺服器端偏好:釘選 / 資料夾 / 分派 / Prompt 模板。"""
+    _check_auth(request)
+    data = await asyncio.to_thread(_console_prefs_load)
+    return {**_console_prefs_sanitize(data),
+            "limits": {"pins": _PREFS_MAX_PINS, "folders": _PREFS_MAX_FOLDERS,
+                       "templates": _PREFS_MAX_TEMPLATES,
+                       "template_body": _PREFS_MAX_TEMPLATE_BODY}}
+
+
+@app.post("/app/v2/console/prefs")
+async def v2_console_prefs_write(request: Request):
+    """**逐鍵取代**:body 裡帶哪個鍵就只覆蓋哪個鍵,沒帶的原封不動。
+
+    這個語意很重要 —— 整份覆蓋的話,任何一個還不認得新欄位的舊 client
+    存一次釘選就會把別人的模板清空。
+    """
+    _check_auth(request)
+    # `_json_body` 已經把非物件(list / 裸值 / 壞 JSON)一律收斂成 {},所以
+    # 這裡不另外判型 —— 那條分支永遠不會被走到,留著只是讓人以為有防線。
+    # 非物件的 body 會落到下面的 PREFS_NO_KNOWN_KEY,而那個錯誤訊息還會列出
+    # 可寫的欄位,對呼叫端更有用。
+    body = await _json_body(request)
+    known = set(_console_prefs_empty())
+    touched = [k for k in body if k in known]
+    if not touched:
+        raise http_err(400, "PREFS_NO_KNOWN_KEY",
+                       "沒有可寫的欄位", "可寫:" + ", ".join(sorted(known)))
+    current = await asyncio.to_thread(_console_prefs_load)
+    merged = {**current, **{k: body[k] for k in touched}}
+    clean = _console_prefs_sanitize(merged)
+    await asyncio.to_thread(_console_prefs_save, clean)
+    _log_event("console_prefs_write", keys=",".join(sorted(touched)),
+               pins=len(clean["pins"]), folders=len(clean["folders"]),
+               templates=len(clean["templates"]))
+    return {"ok": True, **clean}
+
+
 # ═════════ 用量儀表拆分(工單 #30 P1-3,2026-12-22)═════════
 #
 # Console 頂部原本只有一行「今日總計」—— 而且**它根本沒在顯示**:前端

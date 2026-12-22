@@ -166,9 +166,17 @@ v0.2)」:L1 品牌常數 → L2 語意別名(`--color-*`,對位 PocketThemeSpec 
    讓 bridge 變成 codex 封存狀態的第二個真相來源。暫不做,已在
    `_V2_ARCHIVED_GAPS` 具名。
 
-### ⚠️ 既有紅燈(不是本分支造成)
+### 🔁 自我更正:`test_console_relay_qr` **沒有**紅
 
-`tests/test_console_relay_qr.py::test_approval_claim_scoped_host_and_logout`
-在 `f67a884`(= main + 交辦單,**開工前**)上就是紅的 —— 已用 `git stash`
-對照確認。症狀:token 過期情境跑完之後,`GET /console` 回的是登入頁而不是
-帶 `data-console-access="remote"` 的工作台。另案追蹤,未在本輪處理。
+第一包的 commit `1395cbc` 訊息裡寫了「`tests/test_console_relay_qr.py` 在開工前
+就是紅的」—— **那句是錯的,在此更正。**
+
+真相:我用 `python3 -m pytest tests/test_console_relay_qr.py` 跑它,那樣是紅的;
+但本 repo 的唯一正確跑法是 `scripts/run-tests.sh`(它用 `python tests/x.py`
+逐檔跑,而且會先導流 `OPENCLAW_CONFIG_FILE` / `POCKET_REGISTRY_DB` /
+`HARNESS_DB` / `POCKET_CODEX_HOME` 等 env)。照正確跑法,它**綠**——
+改動前後都綠,已分別用 `git stash` 兩邊各驗一次。
+
+教訓(與 CLAUDE.md 紅線第 5 條同一件事):`pytest` 單跑這個 repo 的測試會給
+**假紅**。本輪後續一律改用 `python3 tests/test_x.py` 單驗、`scripts/run-tests.sh`
+全驗。
