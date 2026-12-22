@@ -154,6 +154,33 @@ v0.2)」:L1 品牌常數 → L2 語意別名(`--color-*`,對位 PocketThemeSpec 
 ⚠️ 沒有重跑一次「全檔掃硬寫值」的稽核 —— 若機主要的是那個,請明講,那是
 獨立的一輪工。
 
+### 第二包(P2-1 ~ P2-4)—— 完成,2026-12-22
+
+單一 commit `8592e02`(四個項目共用同一塊地基,拆開 commit 會讓地基那一半
+自己站不住)。
+
+**地基**:`GET/POST /app/v2/console/prefs` —— 一份 JSON 偏好檔
+(`~/.pocket/console-prefs.json`,env `POCKET_CONSOLE_PREFS`),
+**逐鍵取代**語意,每個鍵都有上限。釘選 / 資料夾 / 分派 / Prompt 模板共用它。
+
+| 項目 | 做法 |
+|---|---|
+| P2-1 資料夾分組 | 側欄「依工具／依資料夾」切換;群組標頭與列沿用既有 reconciler;`workdir` 對得上就自動歸檔(新 session 繼承) |
+| P2-2 釘選上伺服器 | 真相在主機,localStorage 降為本機快取(第一幀不跳);遠端授權讀不到 prefs → 退回純本機,功能照舊只是不跨裝置 |
+| P2-3 Prompt 快捷庫 | 行首 `/` 叫選單、`{{變數}}` 佔位符、游標選取第一個、Tab 跳下一個、管理對話框 |
+| P2-4 匯出 Markdown | 純前端;檔案開頭明寫「匯出的是已載入的範圍」 |
+
+**測試先抓到的真缺陷**:`_prefs_str` 原本 `str(value or "")`,於是
+`pins: [{"a": 1}]` 真的存得進去(字面上的 `{'a': 1}`)並會原樣送回瀏覽器。
+已改成非字串一律丟掉。
+
+**順手修掉的 P1-4 回歸**:`console_cards_window.test.cjs` 的 vm 替身缺
+`highlightCode`(renderCards 的新協作者)→ 全套曾紅一檔,已補替身。
+
+新增測試:`tests/test_console_prefs.py`(29 條)、
+`tests/console_pack2.test.cjs`(15 條)+ `tests/test_console_pack2.py`。
+ratchet 零新違規(順手把三處 `.slice(0, n)` 換成新的 `clipText()`)。
+
 ### 待裁決
 
 1. **搜尋的涵蓋範圍**:目前非 cc2 的 provider 只搜「此刻常駐」的卡片庫。
@@ -161,7 +188,11 @@ v0.2)」:L1 品牌常數 → L2 語意別名(`--color-*`,對位 PocketThemeSpec 
    的 ACP session…),bridge 沒有可直接掃的本機檔案。要全涵蓋就得逐家接
    history API 並在 bridge 側建索引 —— 那是另一包的量級。**目前照實回報在
    `gaps` 裡,不假裝搜全了。**
-2. **封存清單的 codex 缺格**:Codex app-server 沒有「列出已封存 thread」的
+2. **遠端(console-remote)授權拿不到伺服器端偏好**。`_console_remote_allowed`
+   的白名單刻意不含 `/app/v2/console/prefs` —— 借來的瀏覽器不該改主機的偏好。
+   代價是遠端的釘選/資料夾/模板只存在那台瀏覽器。要改的話是「在白名單加一條
+   唯讀的 GET」,那是個授權面決定,請機主裁示。
+3. **封存清單的 codex 缺格**:Codex app-server 沒有「列出已封存 thread」的
    API。要補就得 bridge 自己在 `_CX_BYOK_META` 之外再記一份封存索引,等於
    讓 bridge 變成 codex 封存狀態的第二個真相來源。暫不做,已在
    `_V2_ARCHIVED_GAPS` 具名。
