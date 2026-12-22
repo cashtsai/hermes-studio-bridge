@@ -212,11 +212,11 @@ class TestReaper(unittest.IsolatedAsyncioTestCase):
 
     async def test_flag_off_archives_but_never_destroys(self):
         reg = self._expired_registry()
-        run_ccsess = AsyncMock()
+        cc2_archive = AsyncMock()
         cx_archive = AsyncMock()
         wt_remove = AsyncMock()
         with patch.object(bridge, "REGISTRY", reg), \
-                patch.object(bridge, "_run_ccsess", run_ccsess), \
+                patch.object(bridge, "_cc2_archive_name", cc2_archive), \
                 patch.object(bridge, "_codex_thread_set_archived", cx_archive), \
                 patch.object(bridge, "_worktree_try_remove", wt_remove), \
                 patch.object(bridge, "_registry_is_busy",
@@ -225,24 +225,29 @@ class TestReaper(unittest.IsolatedAsyncioTestCase):
             reaped = await bridge._registry_reap_once()
         self.assertEqual(reaped, ["claude_code:job1"])
         self.assertEqual(reg.get("claude_code:job1")["state"], "archived")
-        run_ccsess.assert_not_awaited()     # 旗標關 = 零 destructive
+        cc2_archive.assert_not_awaited()    # 旗標關 = 零 destructive
         cx_archive.assert_not_awaited()
         wt_remove.assert_not_awaited()
 
     async def test_flag_on_tears_down_and_removes_recorded_worktree(self):
+        """⚠️ P6(2026-12-22):收屍改打 cc2 registry,不再 `ccsess archive`。
+
+        收的仍然是**同一件事**(把那條 session 標成 archived),只是後端換了;
+        所以這裡驗的是「有對 cc2 下手、而且下在對的名字上」。
+        """
         reg = self._expired_registry()
         reg.set_worktree("claude_code:job1", "/tmp/wt-job1")
-        run_ccsess = AsyncMock()
+        cc2_archive = AsyncMock()
         wt_remove = AsyncMock(return_value=True)
         with patch.object(bridge, "REGISTRY", reg), \
-                patch.object(bridge, "_run_ccsess", run_ccsess), \
+                patch.object(bridge, "_cc2_archive_name", cc2_archive), \
                 patch.object(bridge, "_worktree_try_remove", wt_remove), \
                 patch.object(bridge, "_registry_is_busy",
                              AsyncMock(return_value=False)), \
                 patch.dict(os.environ, {"REGISTRY_REAPER": "1"}):
             reaped = await bridge._registry_reap_once()
         self.assertEqual(reaped, ["claude_code:job1"])
-        run_ccsess.assert_awaited_once_with("archive", "job1")
+        cc2_archive.assert_awaited_once_with("job1")
         # 只收 spawn 時登記過路徑的 worktree,路徑原樣傳遞、不用猜
         wt_remove.assert_awaited_once_with(
             "claude_code:job1", "/tmp/wt-job1", "registry_reap")
@@ -255,16 +260,16 @@ class TestReaper(unittest.IsolatedAsyncioTestCase):
         con.execute("UPDATE sessions SET last_active_ts=?", (time.time() - 3600,))
         con.commit()
         con.close()
-        run_ccsess = AsyncMock()
+        cc2_archive = AsyncMock()
         with patch.object(bridge, "REGISTRY", reg), \
-                patch.object(bridge, "_run_ccsess", run_ccsess), \
+                patch.object(bridge, "_cc2_archive_name", cc2_archive), \
                 patch.object(bridge, "_registry_is_busy",
                              AsyncMock(return_value=False)), \
                 patch.dict(os.environ, {"REGISTRY_REAPER": "1"}):
             reaped = await bridge._registry_reap_once()
         self.assertEqual(reaped, [])
         self.assertNotEqual(reg.get("claude_code:legacy")["state"], "archived")
-        run_ccsess.assert_not_awaited()
+        cc2_archive.assert_not_awaited()
 
     async def test_active_subscribers_get_grace_cycle(self):
         reg = self._expired_registry()

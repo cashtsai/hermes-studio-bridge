@@ -4805,13 +4805,15 @@ def _delegation_takeover(row: dict) -> dict:
                 "history_endpoint": f"/ccsessions/{name}/history" if name else "",
                 "status_endpoint": f"/ccsessions/{name}/status" if name else "",
                 "interrupt_endpoint": f"/ccsessions/{name}/interrupt" if name else "",
-                "key_endpoint": f"/ccsessions/{name}/key" if name else "",
+                # ⚠️ P6(2026-12-22):`key_endpoint` 拿掉了 —— SDK 後端沒有可以
+                # 按鍵的 TUI(該端點現在恆 409)。宣告一個會 409 的端點比不宣告
+                # 更糟:接手的人會照著打、然後以為是自己用錯。
             },
             "official": {
-                "surface": "claude_code_remote_control",
+                "surface": "claude_code_sdk_session",
                 "session_name": name,
                 "workdir": row.get("cwd") or "",
-                "resume_hint": "Open/attach the same Claude Code remote-control session name or ccsess tmux session.",
+                "resume_hint": "Resume the same Claude Code transcript with `claude --resume <sdk_session_id>` in that workdir (see GET /app/v2/cc2/{name}).",
             },
         }
     return {"pocket": {}, "official": {}}
@@ -5105,7 +5107,7 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
             note = f"[子任務 {wo} {status_txt}] " + (summary.strip()[:800] or title)
             try:
                 if p.get("provider") == "claude_code" and (p.get("cc_session_name") or ""):
-                    await _cc_paste_text(p["cc_session_name"], note)
+                    await _cc2_submit_text(p["cc_session_name"], note)
                 elif p.get("provider") == "codex":
                     ptid = p.get("codex_thread_id") or p.get("provider_session_id") or ""
                     if ptid:
@@ -18660,7 +18662,6 @@ async def persona_messages(persona: str, request: Request, limit: int = 100):
 
 CCSESS_CONF = os.path.expanduser(os.environ.get("CCSESS_CONF", "~/.config/ccsess/sessions.conf"))
 TMUX_BIN = "/opt/homebrew/bin/tmux" if os.path.exists("/opt/homebrew/bin/tmux") else "tmux"
-POCKET_CC_TMUX = os.environ.get("POCKET_CC_TMUX", "pocket-cc")
 POCKET_AGENT_LANES = os.path.join(os.path.dirname(CCSESS_CONF), "pocket-agent-lanes.json")
 _CC_HOOK_STATE: dict[str, dict] = {}
 _CC_HOOK_TTL = 600.0
@@ -18890,18 +18891,6 @@ def _cc_write_resume_pin(name: str, sid: str) -> None:
     os.replace(ptmp, os.path.join(pdir, name))
 
 
-def _cc_remote_control_pin_path(name: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-    return os.path.expanduser(f"~/.config/ccsess/remote-control/{safe}")
-
-
-def _cc_remote_debug_path(name: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-    path = os.path.expanduser(f"~/.local/share/ccsess/logs/remote-control-{safe}.log")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    return path
-
-
 def _cc_write_remote_control_pin(name: str, display_name: str | None = None) -> bool:
     """Enable Claude App remote-control for a ccsess-managed tmux lane.
 
@@ -18928,15 +18917,6 @@ def _cc_write_remote_control_pin(name: str, display_name: str | None = None) -> 
         f.write(value + "\n")
     os.replace(tmp, path)
     return True
-
-
-def _cc_remote_resume_argv(name: str, sid: str) -> list[str]:
-    return [
-        CLAUDE_BIN,
-        "--resume", sid,
-        "--remote-control", name,
-        "--debug-file", _cc_remote_debug_path(name),
-    ]
 
 
 def _cc_reseed_pins_from_files() -> int:
@@ -19199,19 +19179,6 @@ def _cc_conf_upsert(name: str, workdir: str, enabled: str = "1") -> None:
         lines, name, workdir, enabled))
 
 
-async def _cc_register_explicit_resume(name: str, workdir: str) -> None:
-    try:
-        await _run_ccsess("register", name, workdir)
-        return
-    except HTTPException as e:
-        detail = str(getattr(e, "detail", ""))
-        if "同目錄" not in detail and "workdir" not in detail:
-            raise
-        _log_event("ccsess_register_duplicate_workdir_resume_upsert",
-                   session=name, cwd_hash=_short_hash(workdir))
-    _cc_conf_upsert(name, workdir, "1")
-
-
 # App-owned CC sessions registry. CCSESS_CONF is shared with the ccsess CLI
 # (daemon sessions like "Culture Supply"/"Ops"/"FLiPER" live there too), and its
 # `name|workdir|enabled` format is read by many 3-tuple callers — so instead of
@@ -19249,19 +19216,6 @@ def _cc_approval_scope_names() -> set:
     """審核外送作用域 = (enabled ccsess ∪ app-owned) − 排除檔。"""
     enabled = {name for name, _wd, en in _cc_conf_rows() if en == "1"}
     return (enabled | _cc_app_owned_names()) - _cc_approvals_excluded()
-
-
-def _cc_mark_app_owned(name: str) -> None:
-    """Record that the app opened this CC session (idempotent append)."""
-    name = (name or "").strip()
-    if not name or name in _cc_app_owned_names():
-        return
-    try:
-        os.makedirs(os.path.dirname(APP_OWNED_CC), exist_ok=True)
-        with open(APP_OWNED_CC, "a") as f:
-            f.write(name + "\n")
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_app_owned_write_failed", session=name, error=str(e)[:160])
 
 
 def _norm_cc_workdir(path: str) -> str:
@@ -19999,6 +19953,44 @@ def _cc_pending_ask(jsonl, current=None):
 # 拿掉定義會讓「有人把它設成 0」變成一個安靜的謊(設了沒反應但也沒人講)。
 # 之後清 plist 時連同這一行一起收。
 CC_LIST_INCLUDES_CC2 = os.environ.get("CC_LIST_INCLUDES_CC2", "0") != "0"
+
+
+async def _cc2_submit_text(name: str, text: str) -> None:
+    """把一段文字送進某條 cc2 session(委派回流/派工用的最小入口)。
+
+    P6 之前這裡是 `_cc_paste_text()` —— 往 tmux pane 貼字再驗證「真的被收下」。
+    SDK 後端用 `sess.submit()`,忙碌時自己排隊。
+
+    找不到 session 就留痕返回(**不丟例外**):呼叫端是通知/回流路徑,
+    父 session 已經不在不該讓整筆委派失敗。
+    """
+    if not cc_sdk.enabled():
+        _log_event("cc2_submit_skipped", session=name, reason="disabled")
+        return
+    sess = cc_sdk.registry().get(name)
+    if sess is None:
+        _log_event("cc2_submit_skipped", session=name, reason="unknown_session")
+        return
+    await sess.submit(text)
+
+
+async def _cc2_archive_name(name: str) -> None:
+    """封存一條 cc2 session(戶政收屍用)。
+
+    P6 之前是 `ccsess archive`(存 scrollback + tmux kill)。cc2 沒有 pane 要存,
+    transcript 本來就在 ~/.claude 底下 —— 封存只是把它從列表收起來,對話不刪
+    (之後仍可 `claude --resume` 或按目錄續接找回來)。
+
+    與 `v2_cc2_archive` 同一個動作,只是這裡是戶政自己呼叫、沒有 request。
+    """
+    if not cc_sdk.enabled():
+        return
+    sess = cc_sdk.registry().get(name)
+    if sess is None:
+        return
+    sess.archived = True
+    cc_sdk.registry().save()
+    _log_event("cc2_archived", session=name, archived=True, by="registry_reaper")
 
 
 def _cc2_state(name: str) -> str:
@@ -20745,20 +20737,6 @@ def _pretrust_claude_dir(path: str):
         pass
 
 
-async def _cc_wait_ready(name: str, timeout: float = 12.0):
-    """Poll until the new session's Claude TUI is actually up, so the app opens a
-    live session instead of flashing offline while it boots."""
-    deadline = asyncio.get_event_loop().time() + timeout
-    while asyncio.get_event_loop().time() < deadline:
-        if await _tmux_alive(name):
-            _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-            pane = pane.lower()
-            if "for shortcuts" in pane or "esc to interrupt" in pane or "❯" in pane:
-                return True
-        await asyncio.sleep(0.6)
-    return False
-
-
 def _pocket_lane_bindings() -> dict:
     try:
         with open(POCKET_AGENT_LANES, encoding="utf-8") as f:
@@ -20771,11 +20749,17 @@ def _pocket_lane_bindings() -> dict:
         return {}
 
 
-def _pocket_lane_note(provider: str, tmux_name: str, native_id: str, cwd: str,
+def _pocket_lane_note(provider: str, lane_ref: str, native_id: str, cwd: str,
                       title: str = "") -> None:
+    """記下「Pocket 的這個 provider 分頁目前綁哪一條原生對話」。
+
+    ⚠️ 磁碟上的鍵仍叫 `tmux`(P6 之後裝的是 cc2 的 session 名,不是 tmux
+    session)—— 這份 JSON 與 `/app/v1/agent-lanes` 的回應形狀是 app 在讀的,
+    改鍵名會讓舊版 app 讀不到綁定。要改名請連 app 一起改。
+    """
     d = _pocket_lane_bindings()
     d[provider] = {
-        "tmux": tmux_name,
+        "tmux": lane_ref,
         "native_id": native_id,
         "cwd": cwd,
         "title": title,
@@ -20789,7 +20773,7 @@ def _pocket_lane_note(provider: str, tmux_name: str, native_id: str, cwd: str,
         os.replace(tmp, POCKET_AGENT_LANES)
     except Exception as e:  # noqa: BLE001
         _log_event("pocket_lane_bindings_write_failed",
-                   provider=provider, tmux=tmux_name, error=str(e)[:160])
+                   provider=provider, tmux=lane_ref, error=str(e)[:160])
 
 
 def _pocket_existing_dir(raw: str | None, fallback: str = HOME_ROOT) -> str:
@@ -20804,27 +20788,6 @@ def _pocket_existing_dir(raw: str | None, fallback: str = HOME_ROOT) -> str:
                    f"workdir missing: {raw or fallback or '(none)'}")
 
 
-async def _pocket_tmux_replace(name: str, cwd: str, argv: list[str]) -> None:
-    if await _tmux_alive(name):
-        rc, _, err = await _tmux_run("kill-session", "-t", name)
-        if rc != 0:
-            raise http_err(502, "TMUX_FAILED", "tmux kill-session failed",
-                           (err or "tmux kill-session failed")[:200])
-    rc, _, err = await _tmux_run("new-session", "-d", "-s", name, "-c", cwd, *argv)
-    if rc != 0:
-        raise http_err(502, "TMUX_FAILED", "tmux new-session failed",
-                       (err or "tmux new-session failed")[:200])
-    # Keep the lane visible/re-attachable even after the app disconnects or the
-    # agent exits, matching the manual `codex-current` recovery setup.
-    await _tmux_run("set-option", "-t", name, "remain-on-exit", "on")
-    await _tmux_run("set-option", "-t", name, "destroy-unattached", "off")
-    _PANE_CACHE.pop(name, None)
-    # 標題快取也要一起丟:這裡是**同名換了一條新 session**,留著的舊標題(例如
-    # 前一條還停在 spinner 前綴)會被 `_cc_busy_verdict` 當成新 session 的忙碌
-    # 訊號 —— 快取只能存在同一條 session 的生命週期內。
-    _CC_TITLE_CACHE.pop(name, None)
-
-
 async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
     sid = str(body.get("session_id") or body.get("sessionId")
               or body.get("sid") or "").strip()
@@ -20835,14 +20798,20 @@ async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
                 or body.get("title") or source_name or "").strip()
 
     if source_name:
-        row = next((r for r in _cc_conf_rows() if r[0] == source_name), None)
-        if row:
-            cwd = cwd or row[1]
-            jsonl = await _cc_session_jsonl(source_name, row[1])
-            head_sid, head_title = _cc_session_head(jsonl)
+        # ⚠️ P6(2026-12-22):來源從 ccsess 設定檔改查 cc2 registry。補 sid 的
+        # 方式不變 —— 讀那條 session 自己的 transcript 檔頭(app 常常只送得出
+        # 名字,sid 要我們自己認)。
+        sess = cc_sdk.registry().get(source_name) if cc_sdk.enabled() else None
+        if sess is not None:
+            cwd = cwd or (sess.workdir or "")
             if not _cc_valid_sid(sid):
+                sid = sess.sdk_session_id or sid
+            if not _cc_valid_sid(sid):
+                head_sid, head_title = _cc_session_head(
+                    cc_sdk.transcript_path(sess))
                 sid = head_sid or sid
-            title = title or head_title or source_name
+                title = title or head_title or source_name
+            title = title or source_name
 
     if not _cc_valid_sid(sid):
         raise http_err(409, "SESSION_ID_MISSING",
@@ -20858,99 +20827,60 @@ async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
     return sid, cwd, title, source_name
 
 
-async def _pocket_bind_cc_source(name: str, sid: str, cwd: str,
-                                 title: str) -> dict:
-    """Bind Pocket to an existing ccsess without replacing its remote control.
+async def _pocket_activate_cc_lane(body: dict) -> dict:
+    """把 Pocket 的 CC 分頁綁到一條**原生 Claude 對話**(sid)。
 
-    A live Claude App session is already the single owner of its transcript.
-    Pocket controls that same tmux pane; cloning the sid into `pocket-cc` would
-    archive the original remote-control card and create two transcript writers.
+    P6(2026-12-22)之前:在既有的具名 tmux 上原地重啟
+    `claude --resume <sid> --remote-control <name>`,好讓 Claude App 那張遙控卡
+    繼續活著;沒有來源名字時退到固定的 `pocket-cc` lane。那整套建立在 pane、
+    remote-control pin 與 `_pocket_tmux_replace` 上。
+
+    現在:**接成一條 cc2 session** —— 同一份 transcript、同一個 workdir,
+    bridge 自己是唯一寫入者。
+
+    ⚠️ 已知落差(不是這一刀造成的,但這一刀讓它變成唯一狀態):Agent SDK
+    **不吃 `--remote-control`**,所以「官方 Claude App 與 Pocket 同時看同一條、
+    互相接手」在這條路上做不到。RC 接手是另一條待辦,不要在這裡假裝它還在。
+
+    雙寫防護照舊:同一條 transcript 不准有第二個寫入者 ——
+      · 名字已經在 registry 且指向**別的** sid → 409(與舊的
+        `SOURCE_SESSION_CHANGED` 同碼,app 的處理不用改)
+      · sid 正被另一個 claude 行程持有 → 409 SESSION_HELD
     """
-    # 12-21 遷移殭屍案:persona/gateway 重啟或 lane 消失時會對名下所有來源
-    # 重綁;名字遷到 cc2 之後,這裡的「不在就生 tmux」會把同一條對話再開一個
-    # CLI(雙寫 transcript),且撞名規則 tmux 優先,cc2 路由被整個蓋掉。
-    # cc2-backed 的名字一律拒絕 tmux 重綁,呼叫端改走卡片流 claude_code:{name}。
-    if cc_sdk.registry().get(name) is not None:
-        raise http_err(409, "SOURCE_IS_CC2",
-                       "此 session 已遷移到 cc2,不再有 tmux lane",
-                       f"{name} is cc2-backed; use claude_code:{name}")
-    _cc_write_remote_control_pin(name)
-    running = await _tmux_alive(name)
-    status = "running"
-    if running:
-        current_sid = await _cc_pane_session_id(name)
-        if current_sid and current_sid != sid:
+    sid, cwd, title, source_name = await _pocket_selected_cc(body)
+    if not cc_sdk.enabled():
+        raise http_err(409, "CC_SDK_DISABLED",
+                       "cc2 provider 未啟用(需 CC_SDK_PROVIDER=1)")
+    base = re.sub(r"[^A-Za-z0-9_-]", "-", source_name).strip("-")[:64]
+    name = base or f"hist-{sid[:8]}"
+    reg = cc_sdk.registry()
+    sess = reg.get(name)
+    if sess is not None:
+        if sess.sdk_session_id and sess.sdk_session_id != sid:
             raise http_err(409, "SOURCE_SESSION_CHANGED",
                            "Claude session changed; refresh and reconnect",
                            f"{name} now points at a different session id")
-        if not await _cc_pane_has_remote_control(name):
-            _CC_HOOK_STATE.pop(name, None)
-            _CC_SID_CACHE.pop(name, None)
-            _CC_SID_PINS.pop(name, None)
-            await _pocket_tmux_replace(name, cwd, _cc_remote_resume_argv(name, sid))
-            ready = await _cc_wait_ready(name)
-            status = "running" if ready else "starting"
+        if not sess.sdk_session_id:
+            sess.sdk_session_id = sid
+        if cwd and not sess.workdir:
+            sess.workdir = cwd
     else:
-        _CC_HOOK_STATE.pop(name, None)
-        _CC_SID_CACHE.pop(name, None)
-        _CC_SID_PINS.pop(name, None)
-        await _pocket_tmux_replace(name, cwd, _cc_remote_resume_argv(name, sid))
-        ready = await _cc_wait_ready(name)
-        status = "running" if ready else "starting"
-
-    await _cc_register_explicit_resume(name, cwd)
-    _cc_write_resume_pin(name, sid)
-    _cc_cache_sid(name, sid, pin=True)
-    _cc_mark_app_owned(name)
+        # 不准接**正被別人持有**的那條(終端機開著的 claude、別的 bridge)——
+        # SDK/CLI 都沒有檔案鎖,兩個寫入者會讓 transcript 的父子鏈分岔。
+        if sid in cc_sdk._live_session_ids():
+            raise http_err(409, "SESSION_HELD",
+                           "這條對話正被另一個 claude 行程持有;等它結束再接")
+        sess = reg.ensure(name, workdir=cwd)
+        sess.sdk_session_id = sid
+        sess._seed_history()              # 畫面一進去就有上下文
+        sess._upsert_resume_hint_card()
+    reg.save()
     _pocket_lane_note("claude_code", name, sid, cwd, title)
-    _log_event("pocket_cc_source_bound", tmux=name,
+    _log_event("pocket_cc_source_bound", session=name,
                native_hash=_short_hash(sid), cwd_hash=_short_hash(cwd),
-               reused=running)
-    return {"name": name, "workdir": cwd, "status": status,
-            "sessionId": sid, "sessionTitle": title or None}
-
-
-async def _pocket_activate_cc_lane(body: dict) -> dict:
-    sid, cwd, title, source_name = await _pocket_selected_cc(body)
-    if source_name and source_name != POCKET_CC_TMUX:
-        return await _pocket_bind_cc_source(source_name, sid, cwd, title)
-
-    lane = POCKET_CC_TMUX
-    _cc_write_remote_control_pin(lane)
-    if await _tmux_alive(lane):
-        current_sid = await _cc_pane_session_id(lane)
-        if current_sid == sid:
-            status = "running"
-            if not await _cc_pane_has_remote_control(lane):
-                _CC_HOOK_STATE.pop(lane, None)
-                _CC_SID_CACHE.pop(lane, None)
-                _CC_SID_PINS.pop(lane, None)
-                await _pocket_tmux_replace(lane, cwd, _cc_remote_resume_argv(lane, sid))
-                ready = await _cc_wait_ready(lane)
-                status = "running" if ready else "starting"
-            await _cc_register_explicit_resume(lane, cwd)
-            _cc_write_resume_pin(lane, sid)
-            _cc_cache_sid(lane, sid, pin=True)
-            _cc_mark_app_owned(lane)
-            _pocket_lane_note("claude_code", lane, sid, cwd, title)
-            return {"name": lane, "workdir": cwd, "status": status,
-                    "sessionId": sid, "sessionTitle": title or None}
-
-    _CC_HOOK_STATE.pop(lane, None)
-    _CC_SID_CACHE.pop(lane, None)
-    _CC_SID_PINS.pop(lane, None)
-    await _pocket_tmux_replace(lane, cwd, _cc_remote_resume_argv(lane, sid))
-    await _cc_register_explicit_resume(lane, cwd)
-    _cc_write_resume_pin(lane, sid)
-    _cc_cache_sid(lane, sid, pin=True)
-    _cc_mark_app_owned(lane)
-    ready = await _cc_wait_ready(lane)
-    _pocket_lane_note("claude_code", lane, sid, cwd, title)
-
-    _log_event("pocket_lane_activate", provider="claude_code",
-               tmux=lane, native_hash=_short_hash(sid), cwd_hash=_short_hash(cwd))
-    return {"name": lane, "workdir": cwd,
-            "status": "running" if ready else "starting",
+               backend="cc2")
+    return {"name": name, "workdir": sess.workdir or cwd,
+            "status": "running" if sess.client is not None else "starting",
             "sessionId": sid, "sessionTitle": title or None}
 
 
@@ -20979,10 +20909,11 @@ async def _pocket_activate_cx_lane(body: dict) -> dict:
 async def app_agent_lane_activate(provider: str, request: Request):
     """Bind Pocket's provider page to a native session.
 
-    Claude Code reuses an existing named tmux in place so the Claude App remote
-    control remains alive. A fixed `pocket-cc` fallback is created only for a
-    history sid with no live/source session name. Codex keeps the existing
-    app-server control path without spawning a competing CLI process.
+    Claude Code:P6(2026-12-22)之前是「就地重啟具名 tmux、保住 Claude App 的
+    remote control」,沒有來源名字時退到固定的 `pocket-cc` lane。現在改成綁成
+    一條 **cc2 session**(同一份 transcript、bridge 是唯一寫入者)。
+    回應裡的 `tmux` 鍵因此裝的是 cc2 的 session 名 —— 鍵名為了相容舊 app 保留。
+    Codex 照舊只記邏輯綁定,不另外長一個會跟 app-server 搶同一條 thread 的 CLI。
     """
     _check_auth(request)
     body = await _json_body(request)
@@ -36447,7 +36378,19 @@ async def app_delegation_input(delegation_id: str, request: Request):
             text += "\n\n[語音附件轉寫]\n" + " ".join(voice_lines)
         if saved:
             text += "\n\n[附件已存到本機,請用 Read 讀取/檢視]\n" + "\n".join(saved)
-        await _cc_paste_text(name, text)
+        # ⚠️ P6(2026-12-22):原本是 `_cc_paste_text(name, text)` —— 往 tmux
+        # pane 貼字。改走 cc2:附件以 metadata 傳進去(不只是文字裡的路徑),
+        # 卡片才有可載來源。文字裡那行路徑仍然保留,因為 Read 要吃得到。
+        if not cc_sdk.enabled():
+            raise HTTPException(status_code=409, detail="cc2 provider 未啟用")
+        sess = cc_sdk.registry().get(name)
+        if sess is None:
+            raise HTTPException(status_code=404,
+                                detail=f"unknown cc2 session: {name}")
+        att_meta = [{"path": pth, "available": True, "kind": "file",
+                     "filename": os.path.basename(pth)} for pth in saved]
+        await sess.submit(text, attachments=att_meta,
+                          client_id=f"delegation-{d['id']}")
         await asyncio.to_thread(
             _delegation_update, d["id"], status="running",
             updated_at=time.time(), last_error="")
@@ -36607,20 +36550,32 @@ async def app_delegation_create(request: Request):
     else:
         requested = (body.get("session_name") or body.get("name") or "").strip()
         # work_order 本身已含 task/subtask 資訊，直接當 session 名稱即可，不再
-        # 額外拼 title slug（新格式比 v1 長，拼上去容易變成過長又重複的 tmux
+        # 額外拼 title slug（新格式比 v1 長，拼上去容易變成過長又重複的
         # session 名稱）。
         cc_session_name = requested or work_order.lower()
-        if any(ch in cc_session_name for ch in "/|:\n\r\t"):
-            raise HTTPException(status_code=400, detail="unsupported session_name")
+        # ⚠️ P6(2026-12-22):名字規則從 tmux 的「不能有 /|: 與空白」收緊成 cc2
+        # 的英數/底線/連字號 —— 提前在這裡擋,而不是讓它在 registry 那層丟出
+        # 一個派工端點沒預期的錯。
+        if not re.fullmatch(cc_sdk.SESSION_NAME_RE, cc_session_name):
+            raise http_err(400, "BAD_SESSION_NAME",
+                           "session 名限英數/底線/連字號(≤64)",
+                           f"got {cc_session_name!r}")
+        if not cc_sdk.enabled():
+            raise http_err(409, "CC_SDK_DISABLED",
+                           "cc2 provider 未啟用(需 CC_SDK_PROVIDER=1),"
+                           "無法派 Claude Code 的工")
+        reg = cc_sdk.registry()
+        if reg.get(cc_session_name) is not None:
+            raise http_err(409, "NAME_TAKEN",
+                           f"已經有叫 {cc_session_name} 的 session")
         _pretrust_claude_dir(cwd)
         # P0 派工分級(2026-07-10):正式派工端點也支援 model 參數(與 Codex
         # 分支的 params["model"] 對齊),企劃/大局思考類任務可指定旗艦模型。
         cc_model = (body.get("model") or "").strip()
-        cc_new_args = ["new", cc_session_name, cwd] + ([cc_model] if cc_model else [])
-        await _run_ccsess(*cc_new_args)
-        ready = await _cc_wait_ready(cc_session_name)
+        sess = reg.ensure(cc_session_name, workdir=cwd, model=cc_model)
+        reg.save()
         cc_prompt = prompt
-        saved = []
+        att_meta: list = []
         voice_lines = []
         for a in (body.get("attachments") or []):
             path = _save_attachment(a, a.get("filename") or "file")
@@ -36631,14 +36586,20 @@ async def app_delegation_create(request: Request):
                 if t:
                     voice_lines.append(t)
             else:
-                saved.append(path)
+                meta = {"path": path, "available": True}
+                for k in ("kind", "filename", "mime"):
+                    if a.get(k) not in (None, ""):
+                        meta[k] = a.get(k)
+                att_meta.append(meta)
         if voice_lines:
             cc_prompt += "\n\n[語音附件轉寫]\n" + " ".join(voice_lines)
-        if saved:
-            cc_prompt += "\n\n[附件已存到本機,請用 Read 讀取/檢視]\n" + "\n".join(saved)
-        await _cc_paste_text(cc_session_name, cc_prompt)
+        if att_meta:
+            cc_prompt += ("\n\n[附件已存到本機,請用 Read 讀取/檢視]\n"
+                          + "\n".join(m["path"] for m in att_meta))
+        await sess.submit(cc_prompt, attachments=att_meta,
+                          client_id=f"delegation-{did}")
         provider_session_id = cc_session_name
-        status = "running" if ready else "starting"
+        status = "running"
 
     row = {
         "id": did,
@@ -41832,12 +41793,12 @@ async def _registry_teardown(row: dict) -> None:
     meta = row.get("meta") or {}
     try:
         if kind == "cc":
-            await _run_ccsess("archive", ref)
+            await _cc2_archive_name(ref)
         elif kind == "cx":
             await _codex_thread_set_archived(ref, True)
         elif kind == "dlg":
             if meta.get("cc_session_name"):
-                await _run_ccsess("archive", meta["cc_session_name"])
+                await _cc2_archive_name(meta["cc_session_name"])
             elif meta.get("codex_thread_id"):
                 await _codex_thread_set_archived(meta["codex_thread_id"], True)
         elif kind == "hp":
