@@ -1188,11 +1188,14 @@ class TestCcWriteEndpointsDispatch(CC2Base):
             self.assertEqual(bridge._cc_backend("w1"), "cc",
                              "撞名時 tmux 勝 —— 與列表/卡片流同一條規則")
 
-    def test_mode_and_model_go_to_cc2_settings(self):
+    def test_mode_and_model_go_to_cc2_compat(self):
+        # 2026-12-22 選單修之後,mode/model 不再直轉 v2_cc2_settings
+        # (那條路吃不到 app 送的 {"mode":…} → 200 空轉),改走 compat 層。
         hits = []
         async def fake(name, request):
             hits.append(name); return {"ok": True}
-        with patch.object(bridge, "v2_cc2_settings", fake):
+        with patch.object(bridge, "_v2_cc2_mode_compat", fake), \
+             patch.object(bridge, "_v2_cc2_model_compat", fake):
             asyncio.run(bridge.cc_session_mode("w1", FakeRequest({"mode": "plan"})))
             asyncio.run(bridge.cc_session_model("w1", FakeRequest({"model": "opus"})))
         self.assertEqual(hits, ["w1", "w1"],
