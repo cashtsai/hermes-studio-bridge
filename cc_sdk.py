@@ -426,11 +426,22 @@ def rc_nanny_sweep() -> list:
         try:
             sid = getattr(sess, "sdk_session_id", "") or ""
             if (not sid or getattr(sess, "archived", False) or sess.busy
-                    or sess.queue or sess.client is not None):
+                    or sess.queue):
                 continue
             t = getattr(sess, "_rc_handback_task", None)
             if t is not None and not t.done():
                 continue              # 歸還在途,讓快路徑做
+            if sess.client is not None:
+                # 重啟盲區死結(12-22,工單 #28):bridge 重啟洗掉
+                # `_rc_reclaimed` → 快路徑永不排程;session 重啟後又一直有
+                # 回合 → client 常駐 → 本函式原本在這裡直接跳過。兩張網
+                # 都漏,RC 永不歸還(Pocket-Main 當天 2.5h 無官方 app 入口)。
+                # 修法:代位補旗標、走既有歸還流程 —— 含 30s 延遲、新訊息
+                # 取消、teardown 後查持有者、重連即中止等全部安全檢查。
+                sess._rc_reclaimed = True
+                sess._schedule_rc_handback()
+                _log("cc2_rc_nanny_handback_kick", session=name)
+                continue
             if sid in live:
                 continue              # 有人持有(RC/終端機/自己的 client)
             if _rc_holder(sid, name):
