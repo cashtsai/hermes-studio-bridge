@@ -19235,10 +19235,46 @@ def _estimate_cost_usd(model, input_tokens=0, output_tokens=0,
 _cc_cum_cache: dict = {}
 
 
+def _cc_cum_day_key(ts) -> str:
+    """transcript 的 ISO 時間戳 → **本機時區**的 `YYYY-MM-DD`。
+
+    為什麼不是切 UTC:使用者問的是「我今天燒了多少」,台北 08:00 之前的事在
+    UTC 還算昨天 —— 切 UTC 會讓一整個早上的用量掛在前一天的柱子上。
+    解不動就回空字串(該筆不進日桶,但仍進總計與模型桶 —— 寧可少一根柱子,
+    不要把它算到錯的一天)。
+    """
+    if not ts:
+        return ""
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")) \
+            .astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+#: 每條 transcript 的 by_day 桶最多留幾天。趨勢圖只畫 7 天,留 60 天是給
+#: 「今天沒跑、想看上週」的情況留餘裕;再多就只是讓一個快取無界長大。
+_CC_CUM_DAY_CAP = 60
+
+
 def _cc_cum_state_new() -> dict:
+    # by_model / by_day(工單 #30 P1-3):用量儀表原本只有一個「今日總計」,
+    # 要拆成「依 session / 依模型 / 近 7 日」就得在**累加的時候**分桶 ——
+    # 事後再掃一次 transcript 等於把這個增量讀取器的全部好處丟掉。
+    # 兩個桶都掛在既有的增量狀態上,所以分組是免費的(mtime+size 沒動 = 零讀取)。
     return {"offset": 0, "mtime": -1.0, "seen": set(), "carry": "",
             "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
-            "cost": 0.0, "priced": 0, "model": None}
+            "cost": 0.0, "priced": 0, "model": None,
+            "by_model": {}, "by_day": {}}
+
+
+def _cc_cum_bucket(store: dict, key: str) -> dict:
+    b = store.get(key)
+    if b is None:
+        b = store[key] = {"input": 0, "output": 0, "cache_read": 0,
+                          "cache_write": 0, "cost": 0.0, "priced": 0}
+    return b
 
 
 def _cc_cum_ingest_line(st: dict, line: str):
@@ -19286,6 +19322,25 @@ def _cc_cum_ingest_line(st: dict, line: str):
     if cost is not None:
         st["cost"] += cost
         st["priced"] += 1
+    # 分桶(P1-3)。鍵刻意用 transcript 自己的 `timestamp`,**不是** now() ——
+    # 增量讀取可能在幾天後才補讀到舊行,用 now() 會把上週的用量算進今天。
+    # 時間戳是 UTC ISO;日界切在**本機時區**,因為使用者講的「今天」是本機的
+    # 今天(`_cc_cum_day_key` 負責換算)。
+    for store, key in ((st["by_model"], model or "unknown"),
+                       (st["by_day"], _cc_cum_day_key(rec.get("timestamp")))):
+        if not key:
+            continue
+        b = _cc_cum_bucket(store, key)
+        b["input"] += inp
+        b["output"] += outp
+        b["cache_read"] += cr
+        b["cache_write"] += cw
+        if cost is not None:
+            b["cost"] += cost
+            b["priced"] += 1
+    if len(st["by_day"]) > _CC_CUM_DAY_CAP:
+        for stale in sorted(st["by_day"])[:-_CC_CUM_DAY_CAP]:
+            st["by_day"].pop(stale, None)
 
 
 def _cc_cum_public(st: dict):
@@ -19307,7 +19362,18 @@ def _cc_cum_public(st: dict):
 
 def _cc_cum_usage_cached(jsonl):
     """這條 CC session 的**累計** token 用量與估算花費 → dict 或 None。
-    增量讀取:mtime+size 沒動就零讀取;動了只讀 offset 之後的新內容。"""
+    增量讀取:mtime+size 沒動就零讀取;動了只讀 offset 之後的新內容。
+
+    ⚠️ 這支的輸出會進**每一列** session row 的 meta —— 分桶明細(by_model /
+    by_day)刻意**不**在這裡吐,否則列表熱路徑每列都多揹幾 KB。要明細請走
+    `_cc_cum_state_cached`(工單 #30 P1-3 的用量儀表就是走那條)。
+    """
+    st = _cc_cum_state_cached(jsonl)
+    return _cc_cum_public(st) if st is not None else None
+
+
+def _cc_cum_state_cached(jsonl):
+    """同上,但回**原始累加狀態**(含 by_model / by_day 兩個桶)。"""
     if not jsonl:
         return None
     try:
@@ -19316,10 +19382,11 @@ def _cc_cum_usage_cached(jsonl):
     except OSError:
         return None
     st = _cc_cum_cache.get(jsonl)
-    if st is None or size < st["offset"]:
-        st = _cc_cum_state_new()       # 新檔 / 檔案變短(truncate)→ 重算
+    if st is None or size < st["offset"] or "by_day" not in st:
+        # 新檔 / 檔案變短(truncate)/ 舊格式的快取(沒有分桶)→ 重算
+        st = _cc_cum_state_new()
     if st["offset"] == size and st["mtime"] == mtime:
-        return _cc_cum_public(st)
+        return st
     try:
         with open(jsonl, "rb") as f:
             f.seek(st["offset"])
@@ -19339,7 +19406,7 @@ def _cc_cum_usage_cached(jsonl):
     if len(_cc_cum_cache) > 256:
         _cc_cum_cache.clear()          # 罕見;重掃一次換掉無界成長
     _cc_cum_cache[jsonl] = st
-    return _cc_cum_public(st)
+    return st
 
 
 def _cc_tail_preview(jsonl: str) -> str:
@@ -31275,6 +31342,138 @@ def _search_scan_transcript(sid: str, path: str, terms: list) -> list:
         if len(hits) >= _SEARCH_PER_SESSION:
             break
     return hits
+
+
+# ═════════ 用量儀表拆分(工單 #30 P1-3,2026-12-22)═════════
+#
+# Console 頂部原本只有一行「今日總計」—— 而且**它根本沒在顯示**:前端
+# `loadUsage` 讀的是 `d.cost_usd` / `d.tokens` / `d.today.*`,`/app/v1/usage`
+# 回的卻是 `{codex:{…}, claude:{…}}`,沒有一個欄位對得上,於是那塊永遠 hidden。
+# (這條查證寫在這裡是因為「看起來只是沒資料」與「接錯欄位」在畫面上長得
+# 一模一樣,下一個人會再誤判一次。)
+#
+# 這支端點回三種切法 + 近 7 日趨勢。資料來自 `_cc_cum_state_cached` 的分桶 ——
+# 那是既有的**增量** transcript 讀取器,mtime+size 沒動就零讀取,所以拆分幾乎
+# 不用付錢。刻意**不**另外全掃一次 `~/.claude/projects`。
+#
+# 誠實面(兩條,都必須畫在 UI 上):
+#   ‧ 花費是**估算**:單價快照 × token,cache 倍率近似 —— 不是帳單。
+#   ‧ 只涵蓋 cc2(Claude Code)。codex / gemini / grok / opencode / muse 的
+#     每輪 token 用量不經過 bridge,沒得算;hermes persona 走 gateway。
+#     清單少一家不等於那家沒花錢。
+_USAGE_TREND_DAYS = 7
+_USAGE_BREAKDOWN_GAPS = (
+    "只涵蓋 Claude Code(cc2):其餘 provider 的每輪 token 用量不經過 bridge",
+    "花費為估算值(單價快照 × token,cache 倍率近似),不是帳單",
+)
+
+
+def _usage_bucket_tokens(b: dict) -> int:
+    """一個桶的 token 總數。cache_read 也算進去 —— 它一樣是讀進模型的 token,
+    只是便宜。漏掉它會讓長對話的數字看起來莫名其妙地小。"""
+    return (int(b.get("input") or 0) + int(b.get("output") or 0)
+            + int(b.get("cache_read") or 0) + int(b.get("cache_write") or 0))
+
+
+def _usage_bucket_public(b: dict) -> dict:
+    out = {"tokens": _usage_bucket_tokens(b),
+           "input": int(b.get("input") or 0),
+           "output": int(b.get("output") or 0),
+           "cache_read": int(b.get("cache_read") or 0),
+           "cache_write": int(b.get("cache_write") or 0)}
+    if b.get("priced"):
+        out["cost_usd"] = round(float(b.get("cost") or 0.0), 4)
+    return out
+
+
+def _usage_collect_cc2() -> tuple:
+    """(每 session 一列, 依模型, 依日) —— 全部來自既有的增量讀取器。
+
+    **同步**函式:它會讀檔(雖然多半是零讀取的快取命中),所以呼叫端一律用
+    `asyncio.to_thread` 包起來,不准跑在事件圈上。
+    """
+    sessions: list = []
+    by_model: dict = {}
+    by_day: dict = {}
+    if not cc_sdk.enabled():
+        return sessions, by_model, by_day
+    for name, sess in list(cc_sdk.registry().sessions.items()):
+        path = cc_sdk.transcript_path(sess)
+        if not path:
+            continue
+        st = _cc_cum_state_cached(path)
+        if not st:
+            continue
+        row = _usage_bucket_public(st)
+        if not row["tokens"]:
+            continue          # 沒跑過的 session 不佔版面
+        row["session_id"] = f"cc2:{name}"
+        row["title"] = name
+        if st.get("model"):
+            row["model"] = st["model"]
+        if getattr(sess, "archived", False):
+            row["archived"] = True
+        sessions.append(row)
+        for model, b in (st.get("by_model") or {}).items():
+            tgt = _cc_cum_bucket(by_model, model)
+            for k in ("input", "output", "cache_read", "cache_write", "priced"):
+                tgt[k] += int(b.get(k) or 0)
+            tgt["cost"] += float(b.get("cost") or 0.0)
+        for day, b in (st.get("by_day") or {}).items():
+            tgt = _cc_cum_bucket(by_day, day)
+            for k in ("input", "output", "cache_read", "cache_write", "priced"):
+                tgt[k] += int(b.get(k) or 0)
+            tgt["cost"] += float(b.get("cost") or 0.0)
+    return sessions, by_model, by_day
+
+
+def _usage_trend(by_day: dict, days: int) -> list:
+    """近 N 日,舊→新,**補零**。沒有補零的話前端畫出來的柱子會把「沒跑的
+    那天」整根跳過,趨勢就看不出斷點 —— 而「哪天沒跑」正是趨勢圖的重點之一。
+    """
+    from datetime import date, timedelta
+    today = date.today()
+    out = []
+    for i in range(days - 1, -1, -1):
+        key = (today - timedelta(days=i)).strftime("%Y-%m-%d")
+        b = by_day.get(key)
+        row = _usage_bucket_public(b) if b else {
+            "tokens": 0, "input": 0, "output": 0,
+            "cache_read": 0, "cache_write": 0}
+        row["date"] = key
+        out.append(row)
+    return out
+
+
+@app.get("/app/v2/usage/breakdown")
+async def v2_usage_breakdown(request: Request, days: int = _USAGE_TREND_DAYS):
+    """用量拆分:依 session / 依模型 / 近 N 日趨勢。
+
+    `days` 夾在 1–30(趨勢圖是縮圖不是報表;要更長的歷史請看帳單)。
+    """
+    _check_auth(request)
+    # 明確夾,不靠 `days or 7` 的 falsy 預設 —— `days=0` 會被那個寫法悄悄變成
+    # 7 天,與 docstring 寫的「夾在 1–30」不一致;這種「文件說一套、程式做
+    # 另一套」的小落差,查起來比壞掉還久。
+    span = max(1, min(int(days), 30))
+    try:
+        sessions, by_model, by_day = await asyncio.to_thread(_usage_collect_cc2)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc("v2_usage_breakdown", exc, expected=True)
+        sessions, by_model, by_day = [], {}, {}
+    sessions.sort(key=lambda r: r.get("tokens") or 0, reverse=True)
+    models = [{**_usage_bucket_public(b), "model": m}
+              for m, b in by_model.items()]
+    models.sort(key=lambda r: r.get("tokens") or 0, reverse=True)
+    trend = _usage_trend(by_day, span)
+    total = {"tokens": sum(r["tokens"] for r in sessions),
+             "cost_usd": round(sum(r.get("cost_usd") or 0.0
+                                   for r in sessions), 4)}
+    return {"total": total, "today": trend[-1] if trend else None,
+            "by_session": sessions[:50], "by_model": models,
+            "trend": trend, "trend_days": span,
+            "cost_is_estimate": True,
+            "gaps": list(_USAGE_BREAKDOWN_GAPS)}
 
 
 # ═════════ 封存清單(工單 #30 P1-2,2026-12-22)═════════

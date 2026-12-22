@@ -2667,20 +2667,95 @@ function renderAtts() {
 
 
 // ───────────────────────── P2:用量／成本 ─────────────────────────
-// 遠端工作最容易失去「燒了多少」的感覺。接既有 /app/v1/usage。
-// 拿不到就整個不顯示(老 bridge / 功能未開)—— 不要在頂部留一塊壞掉的東西。
+// 遠端工作最容易失去「燒了多少」的感覺。
+//
+// ⚠️ 2026-12-22(工單 #30 P1-3)查證:這塊以前**永遠不顯示**。它讀
+// `/app/v1/usage` 的 `d.cost_usd` / `d.tokens` / `d.today.*`,但那支回的是
+// `{codex:{…}, claude:{…}}` —— 沒有一個欄位對得上,於是 parts 恆空、恆 hidden。
+// 「看起來只是沒資料」與「接錯欄位」在畫面上長得一模一樣,所以這段註解留著。
+// 現在改讀 `/app/v2/usage/breakdown`,順便讓這片可以點開看拆分。
+const usagePanel = {status:"idle", data:null, error:"", seq:0};
+function usageTokens(n) {
+  const t = Number(n) || 0;
+  if (t >= 1e6) return (t / 1e6).toFixed(1) + "M";
+  if (t >= 1e3) return (t / 1e3).toFixed(1) + "k";
+  return String(t);
+}
 async function loadUsage() {
+  const seq = ++usagePanel.seq;
   try {
-    const d = await apiJSON("/app/v1/usage");
+    const d = await apiJSON("/app/v2/usage/breakdown", {cache:"no-store"});
+    if (seq !== usagePanel.seq) return;
+    usagePanel.data = d; usagePanel.status = "ready"; usagePanel.error = "";
+    const today = d.today || {};
     const parts = [];
-    const cost = d.cost_usd ?? d.costUSD ?? (d.today && d.today.cost_usd);
-    const tok = d.tokens ?? (d.today && d.today.tokens);
-    if (typeof tok === "number") parts.push(tok >= 1000 ? (tok / 1000).toFixed(1) + "k tok" : tok + " tok");
-    if (typeof cost === "number") parts.push("$" + cost.toFixed(2));
+    if (today.tokens) parts.push(usageTokens(today.tokens) + " tok");
+    if (typeof today.cost_usd === "number") parts.push("~$" + today.cost_usd.toFixed(2));
     const el = $("usage");
-    el.textContent = parts.join(" · ");
-    el.classList.toggle("hidden", !parts.length);
-  } catch (err) { $("usage").classList.add("hidden"); }
+    // 今天還沒跑但歷史上有量 → 仍然顯示這片(點得進去看趨勢),只是寫「今日 0」。
+    el.textContent = parts.length ? parts.join(" · ")
+      : (d.total?.tokens ? "今日 0 tok" : "");
+    el.classList.toggle("hidden", !el.textContent);
+  } catch (err) {
+    if (seq !== usagePanel.seq) return;
+    usagePanel.status = "error"; usagePanel.error = err.message;
+    $("usage").classList.add("hidden");
+  }
+  if ($("usage-panel")?.open) renderUsagePanel();
+}
+
+// ── 用量拆分面板(P1-3)─────────────────────────────────────────
+// 趨勢圖刻意用純 CSS 長條(div 的 height %),**不引圖表庫**:7 根柱子不值得
+// 一個 100 KB 的相依,而且 console 可能離線跑(同 P1-4 把 highlight.js 收進
+// repo 的理由)。
+function openUsagePanel() {
+  const dlg = $("usage-panel");
+  if (!dlg) return;
+  renderUsagePanel();
+  if (!dlg.open) dlg.showModal();
+  if (usagePanel.status !== "ready") void loadUsage();
+}
+function usageBars(trend) {
+  const peak = Math.max(1, ...trend.map(d => d.tokens || 0));
+  return '<div class="usage-bars" role="img" aria-label="近 ' + trend.length +
+    ' 日 token 用量趨勢">' + trend.map((d) => {
+      // 有量但極小的那天至少留 2% 高度 —— 畫成 0 高會與「那天沒跑」看起來一樣。
+      const pct = d.tokens ? Math.max(2, Math.round(d.tokens / peak * 100)) : 0;
+      const label = d.date.slice(5) + "：" + usageTokens(d.tokens) + " tok" +
+        (typeof d.cost_usd === "number" ? "（~$" + d.cost_usd.toFixed(2) + "）" : "");
+      return '<div class="usage-bar' + (d.tokens ? '' : ' usage-bar-empty') +
+        '" title="' + esc(label) + '"><span style="height:' + pct + '%"></span>' +
+        '<small>' + esc(d.date.slice(8)) + '</small></div>';
+    }).join("") + '</div>';
+}
+function usageTable(rows, nameKey, label) {
+  if (!rows.length) return '<p class="usage-empty">沒有' + esc(label) + '的用量紀錄。</p>';
+  const peak = Math.max(1, ...rows.map(r => r.tokens || 0));
+  return '<table class="usage-table"><tbody>' + rows.map((r) =>
+    '<tr><th scope="row">' + esc(r[nameKey] || "—") +
+      (r.archived ? ' <span class="pill pill-note">已封存</span>' : '') + '</th>' +
+    '<td class="usage-meter"><span style="width:' +
+      Math.max(1, Math.round((r.tokens || 0) / peak * 100)) + '%"></span></td>' +
+    '<td class="usage-num">' + esc(usageTokens(r.tokens)) + '</td>' +
+    '<td class="usage-num">' + (typeof r.cost_usd === "number"
+      ? "~$" + r.cost_usd.toFixed(2) : "—") + '</td></tr>').join("") +
+    '</tbody></table>';
+}
+function renderUsagePanel() {
+  const el = $("usage-body");
+  if (!el) return;
+  if (usagePanel.status === "error") {
+    el.innerHTML = '<p class="usage-empty">用量讀取失敗：' + esc(usagePanel.error) + '</p>';
+    return;
+  }
+  const d = usagePanel.data;
+  if (!d) { el.innerHTML = '<p class="usage-empty working" role="status">讀取用量…</p>'; return; }
+  el.innerHTML =
+    '<section><h3>近 ' + (d.trend_days || 7) + ' 日</h3>' + usageBars(d.trend || []) + '</section>' +
+    '<section><h3>依 session</h3>' + usageTable(d.by_session || [], "session_id", " session") + '</section>' +
+    '<section><h3>依模型</h3>' + usageTable(d.by_model || [], "model", "模型") + '</section>' +
+    // 誠實面放在最底下但**一定在**:花費是估算、而且只涵蓋 cc2。
+    '<p class="usage-gaps">ⓘ ' + esc((d.gaps || []).join("；")) + '</p>';
 }
 
 // ───────────────────────── P2:通知 ─────────────────────────
@@ -2750,6 +2825,11 @@ async function main() {
   if (signingOut) return;
   if (document.body.dataset.consoleAccess !== "remote") {
     loadUsage(); setInterval(() => { if (!signingOut) loadUsage(); }, 120000);
+    $("usage").addEventListener("click", openUsagePanel);
+    $("usage-close")?.addEventListener("click", () => $("usage-panel").close());
+    $("usage-refresh")?.addEventListener("click", () => {
+      usagePanel.status = "loading"; usagePanel.data = null; renderUsagePanel(); void loadUsage();
+    });
   }
   if ("serviceWorker" in navigator) {
     // scope 要 /console —— sw.js 由 bridge 從 /console/sw.js 服務並帶

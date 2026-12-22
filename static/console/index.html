@@ -33,12 +33,22 @@
     <button id="awaiting" class="awaiting hidden" title="有 session 在等你放行">
       <span id="awaiting-n">0</span> 件待審核
     </button>
-    <span id="usage" class="usage hidden" title="今日用量／花費"></span>
+    <button type="button" id="usage" class="usage hidden" title="今日用量／花費（點開看拆分）" aria-haspopup="dialog"></button>
     <button id="theme-btn" class="icon-btn theme-btn" title="切換主題（Pocket／White／Dark，同 App）">◑</button>
     <div id="conn" class="conn" title="連線狀態"><span class="dot"></span><span id="conn-text">連線中…</span></div>
     <button type="button" id="logout" class="btn-ghost">登出這台電腦</button>
   </header>
   <div id="ops-notices" aria-live="polite" aria-relevant="additions"></div>
+
+  <!-- 用量拆分(工單 #30 P1-3):依 session／依模型／近 7 日。點頂部的用量片進來。 -->
+  <dialog id="usage-panel" class="usage-panel" aria-labelledby="usage-title">
+    <header class="usage-head">
+      <h2 id="usage-title">用量拆分</h2>
+      <button id="usage-refresh" class="icon-btn" type="button" title="重新整理" aria-label="重新整理用量">↻</button>
+      <button id="usage-close" class="icon-btn" type="button" title="關閉" aria-label="關閉">×</button>
+    </header>
+    <div id="usage-body" class="usage-body"></div>
+  </dialog>
   <section id="approval-hub" hidden aria-labelledby="hub-title">
     <header><h2 id="hub-title">待審清單</h2>
       <button id="hub-refresh" class="icon-btn" title="重新整理待審清單" aria-label="重新整理待審清單">↻</button>
