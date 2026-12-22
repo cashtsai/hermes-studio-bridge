@@ -88,7 +88,9 @@ class _Env:
             patch.object(bridge, "_v2_card_store", side_effect=_store_for),
             patch.object(bridge, "v2_session_input", self.dispatch),
             patch.object(bridge, "_approval_decide_core", MagicMock()),
-            patch.object(bridge, "_cc_key_core", MagicMock()),
+            # ⚠️ P6(2026-12-22):原本這裡還有 `_cc_key_core` 哨兵(擋
+            # 「代按 TUI 鍵」)。那支隨 tmux 後端刪了;現在**唯一**的決議
+            # 入口是 `_approval_decide_core`,上面那顆哨兵就覆蓋全部。
             patch.object(bridge.CODEX_APP, "decide_thread_approval",
                          MagicMock()),
         ]
@@ -218,12 +220,14 @@ class TestTargetBlockedDetector(unittest.TestCase):
         self.assertIsNotNone(got)
 
     def test_cc_waiting_approval(self):
-        async def _state(name):
-            return ("waiting_approval", {"question": "可以嗎"})
-        with patch.object(bridge, "_v2_cc_state", side_effect=_state):
+        """⚠️ P6(2026-12-22):狀態來源從 `_v2_cc_state()`(擷取 pane 現算)
+        換成 `_cc2_state()`(讀 cc2 registry)。約束沒變:目標停在待審核時
+        **派單前就要拒送**,不是派出去再乾等回覆。"""
+        with patch.object(bridge, "_cc2_state",
+                          MagicMock(return_value="waiting_approval")):
             got = asyncio.run(
                 bridge._agent_call_target_blocked("claude_code:tirith"))
-        self.assertIn("Claude Code", got)
+        self.assertIn("待審核", got)
 
     def test_hermes_never_blocked(self):
         got = asyncio.run(bridge._agent_call_target_blocked("hermes:yuanfang"))

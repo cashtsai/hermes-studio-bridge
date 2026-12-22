@@ -46,7 +46,7 @@ class RosterSummaryScheduleTest(unittest.TestCase):
     """`_roster_build`(async)→ 摘要排程必須真的進事件圈。"""
 
     def setUp(self):
-        self.sid = "claude_code:rosterdemo"
+        self.sid = "cc2:rosterdemo"
         con = sqlite3.connect(bridge.CANON_DB)
         con.execute("""CREATE TABLE IF NOT EXISTS event_log(
             id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
@@ -70,14 +70,26 @@ class RosterSummaryScheduleTest(unittest.TestCase):
                           ("_delegated_codex_thread_ids", set()),
                           ("_codex_v2_visible_threads", []),
                           ("_hermes_pending_by_session", {}),
-                          ("_cc_conf_rows", [("rosterdemo", _TMP, "1")]),
-                          ("_v2_cc_state", ("idle", None)),
                           ("_registry_call_safe", None)]:
             self.enterContext(patch.object(bridge, name, return_value=val))
         for mod, key in [(bridge.GEMINI, "configured"),
-                         (bridge.OPENCLAW, "configured"),
-                         (bridge.cc_sdk, "enabled")]:
+                         (bridge.OPENCLAW, "configured")]:
             self.enterContext(patch.object(mod, key, return_value=False))
+        # ⚠️ P6(2026-12-22):這條假 session 從 ccsess 設定檔的一列改成 cc2 的
+        # registry 列(tmux 後端退役)。roster 疊在 v2_sessions 之上,所以只要
+        # 列得出來、id 對得上,這組測試驗的東西(摘要排程去重)完全不變。
+        _row = {"id": self.sid, "provider": "cc2", "title": "rosterdemo",
+                "subtitle": _TMP, "status": "idle", "last_event_at": None,
+                "capabilities": ["input"], "meta": {}}
+
+        class _Reg:
+            def v2_rows(self, include_archived=False):
+                return [dict(_row)]
+
+        self.enterContext(patch.object(bridge.cc_sdk, "enabled",
+                                       return_value=True))
+        self.enterContext(patch.object(bridge.cc_sdk, "registry",
+                                       return_value=_Reg()))
         bridge._TURN_SUMMARY_TRIED.clear()
         bridge._TURN_SUMMARY.clear()
         self.addCleanup(bridge._TURN_SUMMARY_TRIED.clear)

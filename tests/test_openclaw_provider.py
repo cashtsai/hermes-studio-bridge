@@ -534,18 +534,14 @@ class BridgeWiringTests(unittest.TestCase):
         orig = {}
         async def _empty_deleg():
             return []
-        def _no_cc_rows():
-            return []
         class _DeadCodex:
             async def call(self, *a, **k):
                 raise RuntimeError("codex off in test")
         orig["deleg"] = bridge._delegation_v2_sessions
-        orig["cc"] = bridge._cc_conf_rows
         orig["cx"] = bridge.CODEX_APP
         orig["hp"] = bridge._hermes_pending_by_session
         orig["personas"] = bridge.PERSONAS
         bridge._delegation_v2_sessions = _empty_deleg
-        bridge._cc_conf_rows = _no_cc_rows
         bridge.CODEX_APP = _DeadCodex()
         bridge._hermes_pending_by_session = lambda: {}
         bridge.PERSONAS = {}
@@ -553,7 +549,6 @@ class BridgeWiringTests(unittest.TestCase):
             return await bridge.v2_sessions(_FakeReq())
         finally:
             bridge._delegation_v2_sessions = orig["deleg"]
-            bridge._cc_conf_rows = orig["cc"]
             bridge.CODEX_APP = orig["cx"]
             bridge._hermes_pending_by_session = orig["hp"]
             bridge.PERSONAS = orig["personas"]
@@ -670,23 +665,23 @@ class BridgeWiringTests(unittest.TestCase):
     def test_dashboard_openclaw_counts_and_absence(self):
         async def _dash(fake):
             bridge.OPENCLAW = fake
-            orig_cc = bridge._cc_sessions
+            orig_cc = bridge._cc2_rows_for_cc_list
             orig_hp = bridge._hermes_pending_by_session
             orig_p = bridge.PERSONAS
             orig_cx = bridge.CODEX_APP
             class _DeadCodex:
                 async def call(self, *a, **k):
                     raise RuntimeError("off")
-            async def _no_cc():
+            def _no_cc(include_archived=False):
                 return []
-            bridge._cc_sessions = _no_cc
+            bridge._cc2_rows_for_cc_list = _no_cc
             bridge._hermes_pending_by_session = lambda: {}
             bridge.PERSONAS = {}
             bridge.CODEX_APP = _DeadCodex()
             try:
                 return await bridge._dashboard_sessions()
             finally:
-                bridge._cc_sessions = orig_cc
+                bridge._cc2_rows_for_cc_list = orig_cc
                 bridge._hermes_pending_by_session = orig_hp
                 bridge.PERSONAS = orig_p
                 bridge.CODEX_APP = orig_cx

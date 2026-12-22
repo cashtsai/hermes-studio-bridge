@@ -46,7 +46,8 @@ class ConsoleRemoteRosterLiveTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.wd = Path(tmp.name) / "shared"
         self.wd.mkdir()
-        self.sid = "claude_code:demo"
+        # ⚠️ P6(2026-12-22):CC 的列改由 cc2 registry 出,id 前綴跟著變。
+        self.sid = "cc2:demo"
 
         # 一條真的 CC session + 一則真的、含敏感字串的 event_log 訊息。
         con = sqlite3.connect(bridge.CANON_DB)
@@ -65,13 +66,24 @@ class ConsoleRemoteRosterLiveTest(unittest.TestCase):
         self.enterContext(patch.object(bridge, "PERSONAS", {}))
         self.enterContext(patch.object(bridge, "_CONSOLE_GRANTS", {}))
         self.enterContext(patch.object(bridge, "CONSOLE_REMOTE_FILE_ROOTS", [str(self.wd.resolve())]))
+        _wd = str(self.wd)
+        _row = {"id": self.sid, "provider": "cc2", "title": "demo",
+                "subtitle": _wd, "status": "idle", "last_event_at": None,
+                "capabilities": ["input", "interrupt", "replay", "follow"],
+                "meta": {"workdir": _wd}}
+
+        class _Reg:
+            def v2_rows(self, include_archived=False):
+                return [dict(_row)]
+
         for name, val in [("_delegation_v2_sessions", []), ("_delegated_codex_thread_ids", set()),
                           ("_codex_v2_visible_threads", []), ("_hermes_pending_by_session", {}),
-                          ("_cc_conf_rows", [("demo", str(self.wd), "1")]),
-                          ("_v2_cc_state", ("idle", None)), ("_registry_call_safe", None)]:
+                          ("_registry_call_safe", None)]:
             self.enterContext(patch.object(bridge, name, return_value=val))
-        for m, k in [(bridge.GEMINI, "configured"), (bridge.OPENCLAW, "configured"), (bridge.cc_sdk, "enabled")]:
+        for m, k in [(bridge.GEMINI, "configured"), (bridge.OPENCLAW, "configured")]:
             self.enterContext(patch.object(m, k, return_value=False))
+        self.enterContext(patch.object(bridge.cc_sdk, "enabled", return_value=True))
+        self.enterContext(patch.object(bridge.cc_sdk, "registry", return_value=_Reg()))
         with bridge._PAIR_LOCK:
             bridge._DEVICE_TOKENS[self.TOKEN] = {
                 "name": "borrowed laptop", "platform": "web",

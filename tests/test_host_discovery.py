@@ -1,12 +1,13 @@
 """全機發現與收編(SUBPROCESS_HARNESS_DESIGN §2.3)。
 
 涵蓋:tmux/ps 解析(含 pane_current_command 是版本字串的真實案例)、
-managed vs discovered 判定、cx 來源分類、收編寫 ccsess 名單(冪等/保留
-格式與註解/先備份)、**收編絕不產生 kill/send-keys**、registry 收編/釋放
-狀態轉換、單一 provider 掛掉只降級不 500、api key 只回報有無。
+cc 發現面判定、cx 來源分類、**收編絕不產生 kill/send-keys**、
+registry 收編/釋放狀態轉換、單一 provider 掛掉只降級不 500、
+api key 只回報有無。
 
-⚠️ 這裡的 ccsess 設定檔一律指向 tmp,**絕不碰真的
-`~/.config/ccsess/sessions.conf`**(那是活的常駐名單)。
+⚠️ P6(2026-12-22):`sessions.conf` 那層整個退役,所以原本「收編寫名單」
+那節與 managed/discovered 兩態的判定都跟著走。收編現在只動 registry;
+tmux 裡的 claude 一律是 discovered —— 看得到、記得起來,但 bridge 不驅動它。
 """
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import(2026-08-15 事故防線,見 tests/_isolation.py)
 import asyncio
@@ -54,18 +55,6 @@ PS_FIXTURE = {
     9500: (2721, "/bin/zsh"),
     9501: (9500, "tail -f /Users/you/.claude/claude.log"),
 }
-
-# 名單裡有 FLiPER(啟用)與 amulet-hunter(封存,enabled=0);sidequest 完全
-# 不在名單裡 = 使用者自己 tmux 開的。
-CONF_FIXTURE = """\
-# ccsess 常駐 Claude Code remote session 設定
-# 一行一個 session。欄位以 | 分隔: name | workdir | enabled
-
-FLiPER|/Users/you/apps/fliper-mobile|1
-amulet-hunter|/Users/you/apps/amulet-hunter|0
-xw-old-lane-20260711|/Users/you/apps/pocket-connect|0
-"""
-
 
 def _claude_by_pane(panes, procs):
     kids = hd.build_child_map(procs)
@@ -164,19 +153,23 @@ class TestPaneParsing(unittest.TestCase):
             "acceptEdits")
 
 
-# ─────────────── 2. managed vs discovered 判定 ───────────────
+# ─────────────── 2. cc 發現面的判定 ───────────────
+# ⚠️ P6(2026-12-22):原本這節叫「managed vs discovered 判定」,靠 ccsess
+# 名單分兩態。那份名單退役後 cc 只剩一態(discovered)—— 看得到、可以登記進
+# 治理名單,但 bridge 驅動不了。留下來的契約是**解析**那半:哪個 pane 算
+# agent、多 pane 時挑哪個、workdir/model 從哪來。
 
 class TestCcClassification(unittest.TestCase):
     def _items(self, api=None):
         panes = hd.parse_tmux_panes(TMUX_FIXTURE)
         return {i["id"]: i for i in hd.cc_discovery_items(
-            panes, hd.parse_conf_rows(CONF_FIXTURE),
-            _claude_by_pane(panes, PS_FIXTURE), api_key_by_pid=api)}
+            panes, _claude_by_pane(panes, PS_FIXTURE), api_key_by_pid=api)}
 
-    def test_conf_enabled_is_managed(self):
+    def test_live_claude_pane_is_discovered(self):
         it = self._items()["claude_code:FLiPER"]
-        self.assertEqual(it["state"], hd.STATE_MANAGED)
-        self.assertEqual(it["source"], "ccsess")
+        self.assertEqual(it["state"], hd.STATE_DISCOVERED)
+        self.assertEqual(it["source"], "tmux")
+        # P6:workdir 只能是 pane 當下的路徑(名單那份「權威 workdir」沒了)。
         self.assertEqual(it["workdir"], "/Users/you/apps/fliper-mobile")
         self.assertEqual(it["model"], "opus")
         self.assertEqual(it["since_ts"], 1786355258.0)
@@ -189,16 +182,15 @@ class TestCcClassification(unittest.TestCase):
         self.assertEqual(it["workdir"], "/Users/you/apps/sidequest")
         self.assertEqual(it["model"], "sonnet")
 
-    def test_archived_conf_lane_still_alive_is_discovered(self):
-        it = self._items()["claude_code:amulet-hunter"]
-        self.assertEqual(it["state"], hd.STATE_DISCOVERED)
-        self.assertEqual(it["source"], "ccsess-disabled")
-
     def test_plain_shell_session_is_not_an_agent(self):
         self.assertNotIn("claude_code:just-a-shell", self._items())
 
-    def test_conf_lane_without_live_pane_is_not_invented(self):
-        """名單裡有、但機器上沒有 pane 的 lane 不會憑空出現在發現面。"""
+    def test_pane_without_live_claude_is_not_invented(self):
+        """沒有活著的 `claude` 行程就不該出現在發現面。
+
+        P6 之前這條測的是「名單裡有、機器上沒 pane 的 lane 不會憑空出現」;
+        名單沒了之後,同一個精神落在「pane 在但裡面不是 claude」—— 判準從
+        「名單 ∪ 行程」收斂成只剩行程。"""
         self.assertNotIn("claude_code:xw-old-lane-20260711", self._items())
 
     def test_multi_pane_session_prefers_the_pane_running_claude(self):
@@ -207,18 +199,23 @@ class TestCcClassification(unittest.TestCase):
         procs = {700: (1, "/bin/zsh"), 800: (1, "/bin/bash"),
                  801: (800, "/Users/you/.local/bin/claude --model haiku")}
         panes = hd.parse_tmux_panes(out)
-        items = hd.cc_discovery_items(panes, [], _claude_by_pane(panes, procs))
+        items = hd.cc_discovery_items(panes, _claude_by_pane(panes, procs))
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["pane_pid"], 800)
         self.assertEqual(items[0]["model"], "haiku")
 
-    def test_adopting_never_rewrites_an_existing_lane_workdir(self):
-        """名單 workdir 是權威;pane 當下 cd 到別處不會污染它。"""
+    def test_workdir_follows_the_pane_not_a_stale_list(self):
+        """⚠️ P6 的**行為變更**,照實釘:pane cd 到子目錄,發現面就跟著變。
+
+        以前名單裡登記的 workdir 是權威,pane 當下 cd 到別處不會污染它
+        (`test_adopting_never_rewrites_an_existing_lane_workdir`)。名單沒了
+        之後唯一的來源就是 pane —— 這是已知的退化,不是漏看:收編本來就只是
+        記帳,workdir 偏掉不影響任何驅動路徑(bridge 根本驅動不了它)。"""
         out = "FLiPER|2.1.207|2722|/Users/you/apps/fliper-mobile/deep|1786355258"
         panes = hd.parse_tmux_panes(out)
-        items = hd.cc_discovery_items(panes, hd.parse_conf_rows(CONF_FIXTURE),
-                                      _claude_by_pane(panes, PS_FIXTURE))
-        self.assertEqual(items[0]["workdir"], "/Users/you/apps/fliper-mobile")
+        items = hd.cc_discovery_items(panes, _claude_by_pane(panes, PS_FIXTURE))
+        self.assertEqual(items[0]["workdir"],
+                         "/Users/you/apps/fliper-mobile/deep")
 
 
 # ─────────────── 3. cx / hermes / openclaw 來源分類 ───────────────
@@ -317,7 +314,7 @@ class TestApiKeyPresenceOnly(unittest.TestCase):
 
     def test_item_payload_carries_only_the_flag(self):
         panes = hd.parse_tmux_panes(TMUX_FIXTURE)
-        items = hd.cc_discovery_items(panes, hd.parse_conf_rows(CONF_FIXTURE),
+        items = hd.cc_discovery_items(panes,
                                       _claude_by_pane(panes, PS_FIXTURE),
                                       api_key_by_pid={2723: True, 6758: False})
         by_id = {i["id"]: i for i in items}
@@ -328,94 +325,11 @@ class TestApiKeyPresenceOnly(unittest.TestCase):
         self.assertNotIn("cmdline", by_id["claude_code:FLiPER"])
 
 
-# ─────────────── 5. ccsess 名單寫入(純文字轉換)───────────────
-
-class TestConfTransforms(unittest.TestCase):
-    def test_upsert_appends_and_preserves_comments(self):
-        lines = CONF_FIXTURE.splitlines()
-        out = hd.conf_upsert_lines(lines, "sidequest",
-                                   "/Users/you/apps/sidequest", "1")
-        self.assertEqual(out[:len(lines)], lines)      # 原本每一行原樣保留
-        self.assertEqual(out[-1], "sidequest|/Users/you/apps/sidequest|1")
-
-    def test_upsert_replaces_in_place_keeping_order(self):
-        out = hd.conf_upsert_lines(CONF_FIXTURE.splitlines(), "amulet-hunter",
-                                   "/Users/you/apps/amulet-hunter", "1")
-        self.assertEqual(len(out), len(CONF_FIXTURE.splitlines()))
-        self.assertIn("amulet-hunter|/Users/you/apps/amulet-hunter|1", out)
-        self.assertNotIn("amulet-hunter|/Users/you/apps/amulet-hunter|0", out)
-
-    def test_remove_lines(self):
-        out, hit = hd.conf_remove_lines(CONF_FIXTURE.splitlines(), "FLiPER")
-        self.assertTrue(hit)
-        self.assertFalse(any(line.startswith("FLiPER|") for line in out))
-        self.assertTrue(any(line.startswith("#") for line in out))
-        _out2, hit2 = hd.conf_remove_lines(out, "FLiPER")
-        self.assertFalse(hit2)
-
-    def test_comment_lines_are_never_matched_as_rows(self):
-        lines = ["# FLiPER|x|1", "FLiPER|/a|1"]
-        out, _ = hd.conf_remove_lines(lines, "FLiPER")
-        self.assertEqual(out, ["# FLiPER|x|1"])
-
-
-class TestConfAdoptOnDisk(unittest.TestCase):
-    """收編實際落地:**tmp 路徑**,絕不碰真的 sessions.conf。"""
-
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(dir=_TMP)
-        self.conf = os.path.join(self.dir, "sessions.conf")
-        with open(self.conf, "w", encoding="utf-8") as f:
-            f.write(CONF_FIXTURE)
-        self.patch = patch.object(bridge, "CCSESS_CONF", self.conf)
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
-
-    def _read(self):
-        with open(self.conf, encoding="utf-8") as f:
-            return f.read()
-
-    def _backups(self):
-        return [n for n in os.listdir(self.dir) if ".bak." in n]
-
-    def test_adopt_appends_backs_up_and_preserves_format(self):
-        before = self._read()
-        self.assertTrue(bridge._cc_conf_adopt("sidequest",
-                                              "/Users/you/apps/sidequest"))
-        after = self._read()
-        self.assertIn("sidequest|/Users/you/apps/sidequest|1", after)
-        self.assertIn("# ccsess 常駐 Claude Code remote session 設定", after)
-        self.assertTrue(after.startswith(before.rstrip() + "\n"))
-        self.assertEqual(len(self._backups()), 1)
-        with open(os.path.join(self.dir, self._backups()[0]), encoding="utf-8") as f:
-            self.assertEqual(f.read(), before)
-
-    def test_adopt_is_idempotent_and_second_call_does_not_write(self):
-        bridge._cc_conf_adopt("sidequest", "/Users/you/apps/sidequest")
-        after_first = self._read()
-        self.assertFalse(bridge._cc_conf_adopt("sidequest",
-                                               "/Users/you/apps/sidequest"))
-        self.assertEqual(self._read(), after_first)
-        self.assertEqual(len(self._backups()), 1)   # 沒動檔案就不再備份
-
-    def test_adopt_reenables_archived_lane_without_touching_its_workdir(self):
-        self.assertTrue(bridge._cc_conf_adopt("amulet-hunter", "/somewhere/else"))
-        self.assertIn("amulet-hunter|/Users/you/apps/amulet-hunter|1",
-                      self._read())
-        self.assertNotIn("/somewhere/else", self._read())
-
-    def test_release_removes_line_only_when_asked(self):
-        self.assertTrue(bridge._cc_conf_release("FLiPER"))
-        self.assertNotIn("FLiPER|", self._read())
-        self.assertIn("# ccsess 常駐", self._read())
-        self.assertFalse(bridge._cc_conf_release("FLiPER"))   # 冪等
-
-    def test_conf_rows_roundtrip_after_adopt(self):
-        bridge._cc_conf_adopt("sidequest", "/Users/you/apps/sidequest")
-        rows = dict((n, (w, e)) for n, w, e in bridge._cc_conf_rows())
-        self.assertEqual(rows["sidequest"], ("/Users/you/apps/sidequest", "1"))
-        self.assertEqual(rows["FLiPER"][1], "1")
-
+# ⚠️ P6(2026-12-22):原第 5 節「ccsess 名單寫入(純文字轉換)」整節刪除 ——
+# `hd.parse_conf_rows` / `conf_upsert_lines` / `conf_remove_lines` 與 bridge 的
+# `_cc_conf_adopt` / `_cc_conf_release` 都隨 tmux CC 後端退役。那節釘的是
+# 「收編寫名單要冪等、保留註解與行序、先備份」,而現在沒有名單可寫:收編只動
+# registry(見第 8 節)。
 
 # ─────────────── 6. 收編絕不下 kill / send-keys ───────────────
 
@@ -427,9 +341,6 @@ class TestAdoptIsBookkeepingOnly(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.dir = tempfile.mkdtemp(dir=_TMP)
-        self.conf = os.path.join(self.dir, "sessions.conf")
-        with open(self.conf, "w", encoding="utf-8") as f:
-            f.write(CONF_FIXTURE)
         self.tmux_calls = []
         self.exec_calls = []
 
@@ -448,7 +359,6 @@ class TestAdoptIsBookkeepingOnly(unittest.IsolatedAsyncioTestCase):
 
         self.reg = _fresh_registry()
         self._patches = [
-            patch.object(bridge, "CCSESS_CONF", self.conf),
             patch.object(bridge, "REGISTRY", self.reg),
             patch.object(bridge, "_tmux_run", fake_tmux),
             patch.object(bridge, "_ps_snapshot", fake_ps),
@@ -467,14 +377,15 @@ class TestAdoptIsBookkeepingOnly(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(p.stop)
         bridge._DISCOVERY_CACHE.update(ts=0.0, payload=None, refreshing=False)
 
-    async def test_sweep_lists_managed_and_discovered(self):
+    async def test_sweep_lists_every_live_claude_as_discovered(self):
+        """⚠️ P6:CC 不再有 managed 態(沒有東西在 ensure tmux 裡的 claude),
+        所以三條活著的都是 discovered。counts 照實反映。"""
         res = await bridge.v2_discovery(FakeRequest())
         by_id = {i["id"]: i for i in res["items"]}
-        self.assertEqual(by_id["claude_code:FLiPER"]["state"], "managed")
-        self.assertEqual(by_id["claude_code:sidequest"]["state"], "discovered")
-        self.assertEqual(by_id["claude_code:amulet-hunter"]["state"], "discovered")
-        self.assertEqual(res["counts"]["managed"], 1)
-        self.assertEqual(res["counts"]["discovered"], 2)
+        for name in ("FLiPER", "sidequest", "amulet-hunter"):
+            self.assertEqual(by_id[f"claude_code:{name}"]["state"],
+                             "discovered", name)
+        self.assertEqual(res["counts"]["discovered"], 3)
         for call in self.tmux_calls:
             self.assertNotIn(call[0], self.FORBIDDEN)
 
@@ -483,7 +394,8 @@ class TestAdoptIsBookkeepingOnly(unittest.IsolatedAsyncioTestCase):
             "claude_code:sidequest",
             FakeRequest({"purpose": "側線實驗", "class": "task"}))
         self.assertTrue(res["ok"])
-        self.assertTrue(res["conf_updated"])
+        # P6:設定檔那層沒了,這個欄位恆 False(欄位本身保留給舊 app)。
+        self.assertFalse(res["conf_updated"])
         self.assertFalse(res["already_adopted"])
         self.assertEqual(res["session"]["purpose"], "側線實驗")
         self.assertEqual(res["session"]["class"], "task")
@@ -494,8 +406,6 @@ class TestAdoptIsBookkeepingOnly(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(call[0], self.FORBIDDEN)
             self.assertFalse(any(bad in " ".join(str(a) for a in call)
                                  for bad in ("send-keys", "kill")))
-        with open(self.conf, encoding="utf-8") as f:
-            self.assertIn("sidequest|/Users/you/apps/sidequest|1", f.read())
 
     async def test_adopt_is_idempotent_second_call_is_200(self):
         first = await bridge.v2_discovery_adopt(
@@ -520,23 +430,24 @@ class TestAdoptIsBookkeepingOnly(unittest.IsolatedAsyncioTestCase):
                                             FakeRequest({"class": "forever"}))
         self.assertEqual(getattr(ctx.exception, "status_code", None), 400)
 
-    async def test_release_keeps_conf_by_default(self):
+    async def test_release_only_touches_the_registry(self):
         await bridge.v2_discovery_adopt("claude_code:sidequest", FakeRequest())
         res = await bridge.v2_discovery_release("claude_code:sidequest",
                                                 FakeRequest())
         self.assertTrue(res["released"])
         self.assertFalse(res["conf_removed"])
-        with open(self.conf, encoding="utf-8") as f:
-            self.assertIn("sidequest|", f.read())
         self.assertFalse(self.reg.get("claude_code:sidequest")["registered"])
+        self.assertEqual(self.exec_calls, [])
 
-    async def test_release_with_flag_removes_conf_line(self):
+    async def test_remove_from_conf_flag_is_accepted_but_inert(self):
+        """⚠‍ P6:`remove_from_conf` 這個旗標 app 還會送(舊版本),
+        所以**照收不報錯** —— 但設定檔那層已經不存在,`conf_removed` 恆 False。
+        誠實回 False 比回 True 重要:回 True 會讓 app 以為清掉了一份名單。"""
         await bridge.v2_discovery_adopt("claude_code:sidequest", FakeRequest())
         res = await bridge.v2_discovery_release(
             "claude_code:sidequest", FakeRequest({"remove_from_conf": True}))
-        self.assertTrue(res["conf_removed"])
-        with open(self.conf, encoding="utf-8") as f:
-            self.assertNotIn("sidequest|", f.read())
+        self.assertTrue(res["released"])
+        self.assertFalse(res["conf_removed"])
         self.assertEqual(self.exec_calls, [])
 
     async def test_released_row_is_immune_to_the_reaper(self):
@@ -600,10 +511,6 @@ def _done(value):
 
 class TestProviderDegradation(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.conf = os.path.join(tempfile.mkdtemp(dir=_TMP), "sessions.conf")
-        with open(self.conf, "w", encoding="utf-8") as f:
-            f.write(CONF_FIXTURE)
-
         async def boom(*a, **kw):
             raise RuntimeError("codex app-server unavailable")
 
@@ -616,7 +523,6 @@ class TestProviderDegradation(unittest.IsolatedAsyncioTestCase):
             return dict(PS_FIXTURE)
 
         self._patches = [
-            patch.object(bridge, "CCSESS_CONF", self.conf),
             patch.object(bridge, "REGISTRY", _fresh_registry()),
             patch.object(bridge, "_tmux_run", fake_tmux),
             patch.object(bridge, "_ps_snapshot", fake_ps),

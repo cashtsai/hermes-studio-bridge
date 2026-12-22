@@ -52,14 +52,14 @@ def _insert_pending(aid, source="tg-post", created=None):
 
 
 def _stub_light(monkey_self):
-    """把外部依賴(cc tmux / codex / launchctl / 天氣 / CC·CX 登入探測)換成
+    """把外部依賴(cc2 列 / codex / launchctl / 天氣 / CC·CX 登入探測)換成
     便宜假件,只留 approvals/oracle 真路徑。回傳 restore closure。"""
-    orig = (bridge._cc_sessions, bridge._dashboard_weather,
+    orig = (bridge._cc2_rows_for_cc_list, bridge._dashboard_weather,
             bridge._dashboard_gateways, bridge.CODEX_APP.call,
             bridge._agent_auth_status, bridge.GEMINI.configured,
             bridge.GROK.configured, bridge.OPENCLAW.configured)
 
-    async def no_cc():
+    def no_cc(include_archived=False):
         return []
 
     async def no_weather(cities=None):
@@ -83,7 +83,7 @@ def _stub_light(monkey_self):
                 "codex": {"installed": False, "logged_in": None, "account": None},
                 "checking": True}
 
-    bridge._cc_sessions = no_cc
+    bridge._cc2_rows_for_cc_list = no_cc
     bridge._dashboard_weather = no_weather
     bridge._dashboard_gateways = no_gw
     bridge.CODEX_APP.call = no_codex
@@ -96,7 +96,7 @@ def _stub_light(monkey_self):
     bridge.OPENCLAW.configured = lambda: False
 
     def restore():
-        (bridge._cc_sessions, bridge._dashboard_weather,
+        (bridge._cc2_rows_for_cc_list, bridge._dashboard_weather,
          bridge._dashboard_gateways, bridge.CODEX_APP.call,
          bridge._agent_auth_status, bridge.GEMINI.configured,
          bridge.GROK.configured, bridge.OPENCLAW.configured) = orig
@@ -518,45 +518,31 @@ class TestDashboardProviders(unittest.TestCase):
         self.assertIn("cx", out)
 
 
-class TestDashboardCcTimeout(unittest.TestCase):
-    """tmux 卡住時,儀表板不能跟著卡住(2026-10-24)。
+class TestDashboardCcLane(unittest.TestCase):
+    """CC 這一段不准拖垮、也不准吞掉整包儀表板(2026-10-24 實害)。
 
-    起因:macOS 升級後 tmux 伺服器間歇停住,`_cc_sessions()` 逐 session 打 tmux,
-    動輒 40–90s;儀表板 gather 等最慢的那個,app 端逾時只有 15s,於是「最後同步」
-    凍結。Codex / OpenClaw 早就有 5s 上限 + degraded,CC 沒有。
+    起因:macOS 升級後 tmux 伺服器間歇停住,當年的 `_cc_sessions()` 逐 session
+    打 tmux,動輒 40–90s;儀表板 gather 等最慢的那個,app 端逾時只有 15s,於是
+    「最後同步」凍結。Codex / OpenClaw 早就有 5s 上限 + degraded,CC 沒有。
 
-    既有測試的 `_stub_light` 把 `_cc_sessions` 換成回 [] —— 所以 CC 這條路從來沒
-    被真的「卡住」打過,這組補的就是那個洞。
+    2026-12-22(P6):tmux lane 刪掉後 CC 列改讀 cc2 registry(純記憶體),
+    `_DASH_CC_TIMEOUT` 連同那條逾時路徑一起刪 —— 同步讀包 wait_for 只能丟去
+    to_thread,而 to_thread 取消不掉,反而更難查。留下來的約束是下面這兩條:
+    正常時要數對,出錯時標 degraded 且**不影響其他欄位**。
     """
 
-    def _run(self, fake_cc, timeout=None):
+    def _run(self, fake_cc):
         restore = _stub_light(self)
-        orig_timeout = bridge._DASH_CC_TIMEOUT
-        bridge._cc_sessions = fake_cc
-        if timeout is not None:
-            bridge._DASH_CC_TIMEOUT = timeout
+        bridge._cc2_rows_for_cc_list = fake_cc
         try:
             t0 = time.monotonic()
             out = asyncio.run(bridge._dashboard_sessions())
             return out, time.monotonic() - t0
         finally:
-            bridge._DASH_CC_TIMEOUT = orig_timeout
             restore()
 
-    def test_hung_tmux_degrades_instead_of_hanging(self):
-        async def hang():
-            await asyncio.sleep(60)
-        out, elapsed = self._run(hang, timeout=0.2)
-        self.assertLess(elapsed, 3, "逾時後必須很快回,不能等完 60s")
-        self.assertIn("claude_code", out["degraded"])
-        self.assertEqual(out["cc"], {"working": 0, "idle": 0})
-        # 其他欄位不受 CC 卡住影響。
-        self.assertIn("persona", out)
-        self.assertIn("cx", out)
-
-    def test_healthy_cc_is_still_counted(self):
-        # 守住「包了 wait_for 沒改變正常行為」。
-        async def ok():
+    def test_healthy_cc_is_counted(self):
+        def ok(include_archived=False):
             return [{"status": "running", "busy": True},
                     {"status": "running", "busy": False},
                     {"status": "down"}]
@@ -564,11 +550,25 @@ class TestDashboardCcTimeout(unittest.TestCase):
         self.assertEqual(out["cc"], {"working": 1, "idle": 2})
         self.assertNotIn("claude_code", out["degraded"])
 
-    def test_cc_error_still_degrades(self):
-        async def boom():
-            raise RuntimeError("tmux 壞了")
-        out, _ = self._run(boom)
+    def test_cc_error_degrades_without_killing_the_rest(self):
+        def boom(include_archived=False):
+            raise RuntimeError("registry 壞了")
+        out, elapsed = self._run(boom)
+        self.assertLess(elapsed, 3, "CC 出錯不該讓整包慢下來")
         self.assertIn("claude_code", out["degraded"])
+        self.assertEqual(out["cc"], {"working": 0, "idle": 0})
+        # 其他欄位不受 CC 出錯影響。
+        self.assertIn("persona", out)
+        self.assertIn("cx", out)
+
+
+class TestTmuxRunCancel(unittest.TestCase):
+    """`_tmux_run` 被外層取消時不准留孤兒子行程。
+
+    ⚠️ P6 之後 CC 已經不走 tmux,但 `_tmux_run` 是**終端機持久化**那條線
+    (capabilities.terminal)的共用執行器,這條約束照樣有效,所以測試留著,
+    只是從儀表板那組搬出來獨立成一類。
+    """
 
     def test_cancel_kills_the_tmux_child(self):
         """外層取消 `_tmux_run` 時,tmux 子行程要一起死。

@@ -8,15 +8,16 @@
 
 涵蓋:
 1. `_cc_cards_feed_approval` / `_hp_cards_feed_approval` 直接呼叫 —— 假的
-   `_CC_CARD_STORES` / `_HP_CARD_DIGESTS` 物件(真正的 carddigest 物件,只是
-   不透過 bridge 正常掛載路徑登記),驗證 pending 卡真的寫進 ring buffer、
-   resolved 呼叫真的 upsert 成同一張卡並清空 options。
+   store 來源(CC 走 `_cc2_card_store`,HP 走 `_HP_CARD_DIGESTS`;都是真正的
+   carddigest 物件,只是不透過 bridge 正常掛載路徑登記),驗證 pending 卡真的
+   寫進 ring buffer、resolved 呼叫真的 upsert 成同一張卡並清空 options。
 2. `_approval_decide_core` 的 claude_code: 分支與 fallback(hermes)分支 ——
    monkeypatch 掉 tmux 相關呼叫,驗證決定發生時真的觸發了對應的
    `_cc_cards_feed_approval` / `_hp_cards_feed_approval` resolve 呼叫
    (不起真的 tmux)。
-3. 冷載 seed:`_cc_card_seed` / `_hp_card_digest` 對 DB pending approval 的
-   對回(卡誕生時沒人訂閱 → 之後開卡片流仍看得到 pending 卡)。
+3. 冷載 seed:`_hp_card_digest` 對 DB pending approval 的對回(卡誕生時沒人
+   訂閱 → 之後開卡片流仍看得到 pending 卡)。CC 那半條在 P6(2026-12-22)
+   退役 —— 理由見 3a。
 4. `_approvals_expire`:TTL 掃過期時對存在中的卡片流同卡收尾(expired)。
 5. persona-relay:`_approval_fire_callback("persona-relay:")` → 決定注入
    persona 對話(send 缺席退 label;expired/無 key 不注入)。
@@ -83,11 +84,14 @@ def _insert_row(aid, session_id, provider, kind="permission", options=None,
 
 # ───────────────────────── 1a. _cc_cards_feed_approval 直接呼叫 ─────────────
 
-_orig_cc_stores = bridge._CC_CARD_STORES
+_orig_cc_store_fn = bridge._cc2_card_store
 _orig_hp_digests = bridge._HP_CARD_DIGESTS
 
 cc_store = cd.SessionCardStore()
-bridge._CC_CARD_STORES = {"Ops": cc_store}   # 假的登記表 —— 只有 Ops 有人訂閱
+# ⚠️ P6(2026-12-22):store 來源從 tmux 的 `_CC_CARD_STORES` 登記表換成 cc2 的
+# 常駐 digest(`_cc2_card_store`)。這裡換成假的查表函式,語意一樣:認得的名字
+# 給 store、不認得的給 None。
+bridge._cc2_card_store = lambda name: cc_store if name == "Ops" else None
 
 cc_rec = {"id": "cc-t1", "title": "wants to run rm", "detail": "rm -rf x",
           "options": [{"key": "1", "label": "Allow", "style": "primary"},
@@ -101,9 +105,10 @@ check("CC pending 卡 source=claude_code", cc_card is not None and
       cc_card["body"]["source"] == "claude_code")
 check("CC pending 卡 final=False(未決)", cc_card is not None and cc_card["final"] is False)
 
-# 沒登記的 session 是安全 no-op(不建 store、不炸)
+# 不認得的名字是安全 no-op(不建 session、不炸)—— 一筆過期的 approval
+# 記錄不該無中生有地變出一條 session。
 bridge._cc_cards_feed_approval("NotSubscribed", cc_rec)
-check("CC 未登記 session 是 no-op", "NotSubscribed" not in bridge._CC_CARD_STORES)
+check("CC 不認得的 session 是 no-op", len(cc_store.cards) == 1)
 
 # resolve → 同一張卡 upsert 成 resolved、options 清空
 bridge._cc_cards_feed_approval("Ops", cc_rec, resolved="approved")
@@ -151,11 +156,9 @@ check("HP resolve 後 resolved=answered", hp_card2 is not None and
 check("HP prompt 旗標清掉(status label 回待命)", hp_digest.prompt is None and
       hp_digest.store.status["label"] == "待命")
 
-bridge._CC_CARD_STORES = _orig_cc_stores
+bridge._cc2_card_store = _orig_cc_store_fn
 bridge._HP_CARD_DIGESTS = _orig_hp_digests
 
-
-# ─────────────── 2a. _approval_decide_core 的 claude_code: 分支接線 ─────────
 
 _cc_feed_calls = []
 
@@ -164,44 +167,34 @@ def _fake_cc_feed(name, record, resolved=""):
     _cc_feed_calls.append((name, record.get("id") if record else None, resolved))
 
 
-async def _fake_cc_status_core(name):
-    return {"busy": True, "running": True, "mode": None,
-            "prompt": {"kind": "menu", "options": [
-                {"key": "1", "label": "Allow", "style": "primary"},
-                {"key": "2", "label": "Don't allow", "style": "danger"}]}}
-
-
-_cc_key_calls = []
-
-
-async def _fake_cc_key_core(name, key):
-    _cc_key_calls.append((name, key))
-    return {"ok": True}
-
+# ─────────────── 2a. `claude_code:` 舊列的收尾(P6 之後只剩這條)──────────
+#
+# ⚠️ P6(2026-12-22):原本這裡驗的是「決議 → 回流 TUI 鍵 → resolve 卡片」整條
+# 接線(mock 掉 `_cc_status_core` 與 `_cc_key_core`)。那條路退役了:cc2 的
+# 決議走 `cc2:` 分支,叫醒 SDK 的 `can_use_tool` 等待者,不按鍵。
+#
+# `claude_code:` 前綴現在只可能是 tmux 時代留在 DB 的 pending 舊列。它們的
+# 等待者(pane 上那個確認框)早就不在,所以必須**標成 expired 再回 409** ——
+# 靜默吞掉會讓 app 一直掛著一張按不動的卡。這裡就釘住這件事。
 
 _insert_row("cc-int1", "claude_code:Ops", "claude_code", kind="permission",
             options=[{"key": "1", "label": "Allow", "style": "primary"},
                      {"key": "2", "label": "Don't allow", "style": "danger"}],
             source="claude_code:Ops")
-bridge._CC_APPROVAL_ACTIVE["Ops"] = {"aid": "cc-int1", "sig": "sig1"}
 
 _orig_cc_feed = bridge._cc_cards_feed_approval
-_orig_cc_status_core = bridge._cc_status_core
-_orig_cc_key_core = bridge._cc_key_core
 bridge._cc_cards_feed_approval = _fake_cc_feed
-bridge._cc_status_core = _fake_cc_status_core
-bridge._cc_key_core = _fake_cc_key_core
 try:
-    r = asyncio.run(bridge._approval_decide_core("cc-int1", {"key": "1"}))
-    check("CC 分支決定回傳 approved", r["status"] == "approved")
-    check("CC 分支真的送了 tmux 鍵(mock)", _cc_key_calls == [("Ops", "1")])
-    check("CC 分支決定後觸發 resolve 卡片呼叫",
-          _cc_feed_calls == [("Ops", "cc-int1", "approved")])
+    try:
+        asyncio.run(bridge._approval_decide_core("cc-int1", {"key": "1"}))
+        check("claude_code 舊列必須被拒(不准假裝答得動)", False)
+    except Exception as exc:   # noqa: BLE001 — BridgeError/HTTPException 都接
+        check("claude_code 舊列回 409",
+              getattr(exc, "status_code", None) == 409)
+    check("claude_code 舊列被標成 expired(不是靜默吞掉)",
+          bridge._approval_get_row("cc-int1")["status"] == "expired")
 finally:
     bridge._cc_cards_feed_approval = _orig_cc_feed
-    bridge._cc_status_core = _orig_cc_status_core
-    bridge._cc_key_core = _orig_cc_key_core
-    bridge._CC_APPROVAL_ACTIVE.pop("Ops", None)
 
 
 # ─────────────── 2b. _approval_decide_core 的 fallback(hermes)分支接線 ─────
@@ -226,42 +219,29 @@ finally:
     bridge._hp_cards_feed_approval = _orig_hp_feed
 
 
-# ─────────────── 3a. _cc_card_seed 冷載對回 DB pending approval ─────────────
+# ─────────────── 3a. CC 冷載對回:P6 之後結構上不需要 ──────────────────────
+#
+# ⚠️ P6(2026-12-22)刪掉了這一段。原本驗的是「`_cc_card_seed` 冷載時把 DB 裡
+# 還 pending 的 approval 對回卡片流」—— 那條守的是 tmux 側的一個結構性破口:
+# 卡片庫是**按訂閱者需求現建**的,所以「審核卡誕生時沒人在看」就真的沒有地方
+# 存,得靠冷載時回頭查 DB 補。
+#
+# cc2 沒有這個破口:digest **常駐在 session 物件上**,審核卡一產生就進庫,
+# 之後誰來冷載都看得到(`_cc_cards_feed_approval` 現在就是寫進那顆常駐 store,
+# 見 1a)。唯一真的會弄丟的情況是 bridge 行程重啟 —— 但那時 SDK 的審批等待者
+# 本身也已經不在了,補一張卡只會變成按不動的鬼影,比沒有更糟。
+#
+# 所以這裡不是「少驗了一件事」,是那件事不再存在。真正還需要被釘住的
+# 「pending 卡進得了常駐 store」在 1a。
 
-_seed_jsonl = os.path.join(_TMP, "cold.jsonl")
-open(_seed_jsonl, "w").close()   # 空 jsonl:seed 主體無事可做,只驗 approval 對回
-
-
-async def _fake_cc_session_jsonl(name, workdir):
-    return _seed_jsonl
-
-
-_insert_row("cc-cold1", "claude_code:ColdOps", "claude_code",
-            options=[{"key": "1", "label": "Allow", "style": "primary"}],
-            source="claude_code:ColdOps")
-_insert_row("cc-cold2", "claude_code:ColdDone", "claude_code", status="approved",
-            source="claude_code:ColdDone")
-
-cold_store = cd.SessionCardStore()
-done_store = cd.SessionCardStore()
-bridge._CC_CARD_STORES = {"ColdOps": cold_store, "ColdDone": done_store}
-bridge._CC_APPROVAL_ACTIVE["ColdOps"] = {"aid": "cc-cold1", "sig": "s"}
-bridge._CC_APPROVAL_ACTIVE["ColdDone"] = {"aid": "cc-cold2", "sig": "s"}
-_orig_cc_session_jsonl = bridge._cc_session_jsonl
-bridge._cc_session_jsonl = _fake_cc_session_jsonl
+cc_resident = cd.SessionCardStore()
+bridge._cc2_card_store = lambda name: cc_resident if name == "Resident" else None
 try:
-    asyncio.run(bridge._cc_card_seed(cold_store, "ColdOps", "/tmp"))
-    cold_card = cold_store.cards.get("card-cc-appr-cc-cold1")
-    check("CC 冷載 seed 對回 pending 卡", cold_card is not None and
-          cold_card["final"] is False)
-    asyncio.run(bridge._cc_card_seed(done_store, "ColdDone", "/tmp"))
-    check("CC 冷載 seed 略過非 pending 列",
-          done_store.cards.get("card-cc-appr-cc-cold2") is None)
+    bridge._cc_cards_feed_approval("Resident", {"id": "cc-res1", "title": "t"})
+    check("CC pending 卡留在常駐 store(不需要冷載對回)",
+          cc_resident.cards.get("card-cc-appr-cc-res1") is not None)
 finally:
-    bridge._cc_session_jsonl = _orig_cc_session_jsonl
-    bridge._CC_APPROVAL_ACTIVE.pop("ColdOps", None)
-    bridge._CC_APPROVAL_ACTIVE.pop("ColdDone", None)
-    bridge._CC_CARD_STORES = _orig_cc_stores
+    bridge._cc2_card_store = _orig_cc_store_fn
 
 
 # ─────────────── 3b. _hp_card_digest 冷載對回 DB pending approval ───────────

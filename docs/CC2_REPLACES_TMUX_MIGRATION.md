@@ -1,6 +1,52 @@
-# cc2 與 tmux：從「取代」改為「共存」
+# cc2 與 tmux：取代 → 共存 → **取代（已執行）**
 
-> ## ⚠️ 2026-10-31 定調變更：**不取代，共存**
+> ## ⚠️ 2026-12-22 定調變更（現行）：**P6 刪碼刀已執行，CC 的 tmux 後端不存在了**
+>
+> 分支 `chore/p6-remove-tmux-cc`（PR #178）把 cc v1 整條刪掉。**CC 只剩 cc2**：
+> bridge 行程內的 Claude Agent SDK client，沒有 pane、沒有 send-keys、
+> 沒有刮畫面。淨刪 9751 行（`bridge.py` 46289→41830），252 綠 / 0 紅，棘輪乾淨。
+>
+> **本檔 §0–§9 全部變成考古資料。** 不要照它們行動 —— 底下描述的 `/ccsessions`
+> 分流、命名空間規則、階段與旗標,對應的程式碼都已經不在了。施工紀錄與逐條
+> 盤點在 `P6_TASK.md`（附錄 A-1～A-6）。
+>
+> ### 10-31 那三條「不能取代」的理由，P6 之後各自怎麼了
+>
+> 1. 「會弄丟官網 KB 寫的能力（使用者自己 `tmux new` 的 claude）」→
+>    **仍然看得到，但只剩記帳。** 發現面照掃全機 pane（`_discovery_cc_items`
+>    還在），收編只寫 registry、**驅動不了**。官網那句話現在只在「看得見」
+>    這個層次為真；`host_discovery.cc_discovery_items` 的 `conf_rows` 參數已
+>    移除，所以 CC **不再有 `managed` 態**。
+>    附帶退化：收編的 workdir 現在跟著 pane 走（名單裡那份「權威 workdir」沒了）。
+> 2. 「終端機持久化靠 tmux」→ **成立，所以那半完全沒動。**
+>    `capabilities.terminal` / `_terminal_*` / `_tmux_run` / `_tmux_alive` 全留著。
+>    P6 之後它是 bridge 裡**唯一**的 tmux 使用者 —— 要再刪 tmux 相關的碼，
+>    先確認是不是這半。
+> 3. 「長回合熬不過 bridge 重啟，只有 tmux 熬得過」→ **這條還在，而且現在
+>    沒有逃生口。** `CC_NEW_SESSIONS_BACKEND=tmux` 這個「長期選項」已經不存在。
+>    ⚠️ §9 的表格寫「12-21 機主拍板接受重啟斷 in-flight 回合、cc2 補齊自癒」，
+>    措辭容易讀成「回合活下來了」——**沒有**。`7c5dd91` 做的是關機時不吞中斷、
+>    讓**被中斷說明卡**在重啟後仍然出得來，而且**刻意不自動重送**那一輪
+>    （工具副作用可能已執行一半）。正在跑的那一輪仍然會消失。
+>
+> ### P6 的已知落差（完整清單在 `P6_TASK.md` 附錄 A-6）
+>
+> - **RC（官方 Claude App 與 Pocket 同看一條）在 cc2 上做不到** —— Agent SDK
+>   不吃 `--remote-control`。**不是 P6 弄丟的**，是這條路徑本身的限制；
+>   獨立待辦（RC 保母 + P1/P2）。
+> - cc2 的 **live 卡片沒有 native ancestry**（只有歷史種子那段有）。
+> - 同 cwd 撞名、又沒有 sid pin 的 **hook 會被丟掉**。
+> - 新 workdir 不會自動裝 `/ccsessions/_hook`（**P6 之前就存在**的落差）。
+>
+> ### 刻意保留、別順手掃掉
+>
+> `agents_in_flight["cc"]`（恆 0 —— `scripts/bridge-safe-restart.sh` 讀它，
+> 鍵不見＝「不確定→別重啟」）、`claude_code:{name}` 相容前綴（app 一律送這個）、
+> `/login` 與 `/key` 的 409 路由、`PUT /app/v1/owned-cc-sessions`
+> （`stored: false`）、`CCSESS_CONF`（只剩 dirname 在用）、
+> `_pretrust_claude_dir`、`_cc_read_spawn_config` / `_cc_write_spawn_pins`。
+
+> ## 🕰️ 2026-10-31 定調變更（**已被上面那節推翻，保留供考古**）：不取代，共存
 >
 > 機主 2026-10-29 原本定調「cc2 當初就是為了取代 tmux」。10-31 盤點
 > tmux 實際依賴之後改為**兩條路長期並存**。本節是新的依據；底下 §0–§8 的
@@ -68,6 +114,8 @@
 > - **§4 規則 2（解析時 cc2 優先）→ 反過來，改成「先 tmux」。** 見該處修訂。
 >
 > 狀態：**階段 0–4 已實作**（兩個旗標預設關）。
+> ⚠️ 2026-12-22：階段這個概念已經結束 —— P6 把 tmux 那條整個刪了，
+> 「旗標預設關」這句話沒有對應的程式碼了。
 >
 > 相關：`APP_BRIDGE_CONTRACT.md` §4.1c（cc2 的 client 契約）、`cc_sdk.py` 檔頭
 > （為什麼要 SDK 路徑）。

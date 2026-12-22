@@ -801,15 +801,25 @@ def _cx_note_thread_cwd(thread_id: str, cwd: str) -> str:
     return cwd
 
 
-def _cc_conf_workdir(name: str) -> str:
-    row = next((r for r in _cc_conf_rows() if r and r[0] == name), None)
-    return (row[1] if row and len(row) > 1 else "") or ""
+def _cc_workdir(name: str) -> str:
+    """CC session 名 → 工作目錄。查不到回 ""。
+
+    P6(2026-12-22)之前讀的是 ccsess 的 `sessions.conf`;tmux 後端退役後,
+    唯一的真相是 cc2 registry。
+    """
+    if not name:
+        return ""
+    try:
+        return getattr(cc_sdk.registry().get(name), "workdir", "") or ""
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc_workdir", _exc, expected=True)
+        return ""
 
 
 def _media_session_cwd(session_id: str) -> str:
     """v2 session id → 它的工作目錄(附件掃描的允許根目錄)。查不到回 ""。
 
-    ⚠️ 這支會讀檔(sessions.conf / 各 provider 的 sessions.json),**只准在
+    ⚠️ 這支會讀檔(cc2 registry / 各 provider 的 sessions.json),**只准在
     worker thread 裡呼叫** —— 放在 event loop 上就是每個 /cards、每次 SSE
     連線都同步讀一次磁碟,而這個 repo 有被 loop 阻塞整台凍結的前科。
     """
@@ -828,11 +838,11 @@ def _media_session_cwd(session_id: str) -> str:
         if prov == "codex":
             return _CX_THREAD_CWD.get(rest, "")
         if prov in ("claude_code", "cc"):
-            return _cc_conf_workdir(rest or prov)
+            return _cc_workdir(rest or prov)
         if prov in ("hermes", "persona"):
             return _media_persona_outbox(rest)   # 人格:只有專屬 outbox 子目錄是 root
         if not rest:
-            return _cc_conf_workdir(prov)   # 裸 CC session 名(無前綴)
+            return _cc_workdir(prov)   # 裸 CC session 名(無前綴)
     except Exception as _exc:  # noqa: BLE001
         _log_exc("_media_session_cwd", _exc, expected=True)
     return ""
@@ -4795,13 +4805,15 @@ def _delegation_takeover(row: dict) -> dict:
                 "history_endpoint": f"/ccsessions/{name}/history" if name else "",
                 "status_endpoint": f"/ccsessions/{name}/status" if name else "",
                 "interrupt_endpoint": f"/ccsessions/{name}/interrupt" if name else "",
-                "key_endpoint": f"/ccsessions/{name}/key" if name else "",
+                # ⚠️ P6(2026-12-22):`key_endpoint` 拿掉了 —— SDK 後端沒有可以
+                # 按鍵的 TUI(該端點現在恆 409)。宣告一個會 409 的端點比不宣告
+                # 更糟:接手的人會照著打、然後以為是自己用錯。
             },
             "official": {
-                "surface": "claude_code_remote_control",
+                "surface": "claude_code_sdk_session",
                 "session_name": name,
                 "workdir": row.get("cwd") or "",
-                "resume_hint": "Open/attach the same Claude Code remote-control session name or ccsess tmux session.",
+                "resume_hint": "Resume the same Claude Code transcript with `claude --resume <sdk_session_id>` in that workdir (see GET /app/v2/cc2/{name}).",
             },
         }
     return {"pocket": {}, "official": {}}
@@ -5002,8 +5014,7 @@ async def _delegation_runtime_status(row) -> str:
     if provider == "claude_code":
         name = d.get("cc_session_name") or d.get("provider_session_id") or ""
         if name:
-            st, _prompt = await _v2_cc_state(name)
-            return st
+            return _cc2_state(name)
     return d.get("status") or "created"
 
 
@@ -5096,7 +5107,7 @@ async def _delegation_notify(d: dict, event: str, summary: str = "") -> None:
             note = f"[子任務 {wo} {status_txt}] " + (summary.strip()[:800] or title)
             try:
                 if p.get("provider") == "claude_code" and (p.get("cc_session_name") or ""):
-                    await _cc_paste_text(p["cc_session_name"], note)
+                    await _cc2_submit_text(p["cc_session_name"], note)
                 elif p.get("provider") == "codex":
                     ptid = p.get("codex_thread_id") or p.get("provider_session_id") or ""
                     if ptid:
@@ -5186,7 +5197,7 @@ async def _delegation_cc_watcher():
                 name = d.get("cc_session_name") or d.get("provider_session_id") or ""
                 if not name:
                     continue
-                st, _p = await _v2_cc_state(name)
+                st = _cc2_state(name)
                 if st in ("running", "waiting_approval"):
                     _DLG_CC_IDLE.pop(d["id"], None)
                     if d.get("status") == "created":
@@ -6339,10 +6350,9 @@ def _push_persona_reply(session: str, content: str) -> None:
 
 _TURNEND_PUSH_LAST: dict = {}    # v2 session id → 上次推播 time.time()
 _TURNEND_PUSH_MIN_SECS = float(os.environ.get("TURNEND_PUSH_MIN_SECS", "60"))
-# 沒人在看時,CC follower 以低頻(每 N 圈,圈≈1s)巡 busy 抓「背景收尾」;
-# 預設每 5 圈巡一次(≈5s 一次 tmux capture,只在回合疑似進行中才巡)。
-_TURNEND_BG_POLL_EVERY = max(1, int(float(
-    os.environ.get("TURNEND_BG_POLL_SECS", "5"))))
+# ⚠️ P6:`_TURNEND_BG_POLL_EVERY`(與 env `TURNEND_BG_POLL_SECS`)隨 tmux 的
+# CC follower 一起退役 —— 那個低頻巡是為了「沒人在看時用 capture-pane 抓背景
+# 收尾」,cc2 的回合結束是 SDK 事件推過來的,不必巡。
 
 
 def _turnend_push_enabled() -> bool:
@@ -6444,12 +6454,10 @@ def _turn_end_push(sid: str, display: str, summary: str, *, outcome: str = "comp
                outcome=outcome, chars=len(body))
 
 
-def _cc_turn_end_push(name: str, store) -> None:
-    """CC busy→idle 收尾且沒人在看 → 推播。由 _cc_card_follower 呼叫
-    (呼叫端已保證 subscribers==0;CC 的 busy 轉場不帶錯誤資訊,一律 ✅)。"""
-    if _turnend_delegation_covers("claude_code", name):
-        return
-    _turn_end_push(f"claude_code:{name}", name, _turnend_last_reply(store))
+# ⚠️ P6(2026-12-22):`_cc_turn_end_push` 刪了 —— 它唯一的呼叫端是 tmux 的
+# `_cc_card_follower`(busy→idle 時收尾推播),follower 整條退役。
+# cc2 的對應出口是 `_cc2_turn_end_push`,差別只在**訂閱數在哪裡判**:
+# tmux 版由 follower 先確認沒人在看才呼叫,cc2 版自己判(它沒有 follower)。
 
 
 def _cx_thread_display(tid: str) -> str:
@@ -11817,15 +11825,12 @@ async def _session_workdir_diff(workdir: str, path: str) -> dict:
 @app.get("/ccsessions/{name}/diff")
 async def cc_session_diff(name: str, request: Request, path: str):
     _check_auth(request)
-    row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-    if row:
-        return await _session_workdir_diff(row[1], path)
-    # cc2 後端:diff 只需要 workdir,而 cc2 的 session 也有 —— 邏輯完全共用,
-    # 不需要另一條實作(遷移階段 3)。
-    if _cc_backend(name) == "cc2":
-        sess = cc_sdk.registry().get(name)
-        return await _session_workdir_diff(getattr(sess, "workdir", "") or "", path)
-    raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
+    # diff 只需要 workdir,cc2 的 session 也有 —— 邏輯完全共用,不需要第二條
+    # 實作。(P6 之前這裡會先查 ccsess 設定檔那一列。)
+    if _cc_backend(name) != "cc2":
+        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
+    sess = cc_sdk.registry().get(name)
+    return await _session_workdir_diff(getattr(sess, "workdir", "") or "", path)
 
 
 @app.get("/codexsessions/{thread_id}/diff")
@@ -11836,9 +11841,7 @@ async def codex_session_diff(thread_id: str, request: Request, path: str):
 
 async def _v2_diff_workdir(session_id, request):
     src = _v2_card_source(session_id)
-    if src[0] == "cc":
-        wd = src[2]
-    elif src[0] == "cc2":
+    if src[0] == "cc2":
         _s = cc_sdk.registry().get(src[1])
         if _s is None:
             raise http_err(404, "SESSION_NOT_FOUND", f"找不到 cc2 session {src[1]}")
@@ -18653,7 +18656,6 @@ async def persona_messages(persona: str, request: Request, limit: int = 100):
 
 CCSESS_CONF = os.path.expanduser(os.environ.get("CCSESS_CONF", "~/.config/ccsess/sessions.conf"))
 TMUX_BIN = "/opt/homebrew/bin/tmux" if os.path.exists("/opt/homebrew/bin/tmux") else "tmux"
-POCKET_CC_TMUX = os.environ.get("POCKET_CC_TMUX", "pocket-cc")
 POCKET_AGENT_LANES = os.path.join(os.path.dirname(CCSESS_CONF), "pocket-agent-lanes.json")
 _CC_HOOK_STATE: dict[str, dict] = {}
 _CC_HOOK_TTL = 600.0
@@ -18673,13 +18675,9 @@ _CC_HOOK_TTL = 600.0
 _CC_TERMINAL_HOOK_EVENTS = ("Stop", "StopFailure", "Interrupt")
 _CC_TRACKED_HOOK_EVENTS = ("UserPromptSubmit",) + _CC_TERMINAL_HOOK_EVENTS
 
-# 寫進使用者 settings.json 的事件,要先確認這台的 CLI 認得 —— 不認得的 hook
-# 事件名會讓 CC 的 settings schema 檢查整個 hooks 物件報 unrecognized_keys,
-# 連本來好的 UserPromptSubmit/Stop 都可能一起失效。StopFailure / Interrupt 是
-# 在 2.1.337 的事件表上**實測**到的,所以閘門就訂在這個版本:更舊的 CLI 維持
-# 原本兩個 hook(= 現狀,不會回歸),新的才多裝兩道終止訊號。
-_CC_EXTRA_HOOK_MIN_VERSION = (2, 1, 337)
-_CC_CLI_VERSION_CACHE: list = []      # [parsed_tuple_or_None]
+# ⚠️ P6:hook 版本閘門(`_CC_EXTRA_HOOK_MIN_VERSION` / `_CC_CLI_VERSION_CACHE`)
+# 隨原生 spawn 層退役 —— 那是「要不要把 StopFailure/Interrupt 寫進使用者
+# settings.json」的判斷,而寫 hook 設定的那支(`_cc_native_hooks`)已經不在了。
 
 # P0 修復(2026-07-10,root cause #3 — "Escape 打錯 turn"):
 # 每個 session 一個單調遞增的 turn 世代編號,由 UserPromptSubmit hook 事件遞增
@@ -18730,20 +18728,10 @@ def _tmux_missing_note() -> None:
         _log_event("tmux_missing", tmux_bin=TMUX_BIN)
 
 
-def _require_tmux() -> None:
-    """建立/啟動 CC session 前確認 tmux 在。
-
-    乾淨的 Mac 預設沒有 tmux,而原生 CC session 管理整個靠它。以前缺 tmux 時
-    `create_subprocess_exec` 直接丟 FileNotFoundError、沒人接,使用者只看到不透明
-    的失敗。這裡給一個帶「下一步」的明確錯誤 —— app 對沒有對映的錯誤碼會直接顯示
-    這段 hint,所以不必改 app 就會到使用者眼前。"""
-    if not _tmux_installed():
-        _tmux_missing_note()
-        raise http_err(424, "TMUX_MISSING", "tmux is not installed",
-                       "請先安裝 tmux 並確認 bridge 可以執行它。"
-                       "macOS: brew install tmux；Debian/Ubuntu: sudo apt install tmux。")
-
-
+# ⚠️ P6:`_require_tmux()`(建 CC session 前的 424 TMUX_MISSING 前置檢查)
+# 退役 —— cc2 的 session 是 bridge 行程內的 SDK client,沒有 tmux 也能建。
+# 終端機持久化那條仍然需要 tmux,但它走 `_tmux_run` 的 rc=127 降級路徑
+# (見下面那支),不需要在端點入口擋。
 async def _tmux_run(*args, timeout: float = _TMUX_TIMEOUT):
     """Run one tmux command with a kill-on-timeout guard.
     Returns (rc, stdout_str, stderr_str); rc=124 on timeout, rc=127 if tmux is not installed."""
@@ -18781,20 +18769,9 @@ async def _tmux_run(*args, timeout: float = _TMUX_TIMEOUT):
             (err or b"").decode("utf-8", "replace").strip())
 
 
-# TTL cache for capture-pane (issue #8): the home list polls every session on
-# every request — 50 sessions used to mean 50 subprocess spawns per poll.
-_PANE_CACHE_TTL = 5.0
-_PANE_CACHE: dict = {}   # name -> (cached_at_monotonic, pane_text)
-
-
-async def _tmux_capture_cached(name: str) -> str:
-    now = time.monotonic()
-    hit = _PANE_CACHE.get(name)
-    if hit and now - hit[0] < _PANE_CACHE_TTL:
-        return hit[1]
-    _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-    _PANE_CACHE[name] = (now, pane)
-    return pane
+# ⚠️ P6:capture-pane 的 TTL 快取(`_PANE_CACHE` / `_tmux_capture_cached`,
+# issue #8 當年為「50 條 session = 每輪 50 次 subprocess」加的)整個退役 ——
+# cc2 沒有 pane 可以 capture,列表的鮮度改由 registry + transcript 提供。
 
 
 def _cc_project_dir(workdir: str) -> str:
@@ -18883,53 +18860,12 @@ def _cc_write_resume_pin(name: str, sid: str) -> None:
     os.replace(ptmp, os.path.join(pdir, name))
 
 
-def _cc_remote_control_pin_path(name: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-    return os.path.expanduser(f"~/.config/ccsess/remote-control/{safe}")
-
-
-def _cc_remote_debug_path(name: str) -> str:
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-    path = os.path.expanduser(f"~/.local/share/ccsess/logs/remote-control-{safe}.log")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    return path
-
-
-def _cc_write_remote_control_pin(name: str, display_name: str | None = None) -> bool:
-    """Enable Claude App remote-control for a ccsess-managed tmux lane.
-
-    Returns True when the pin changed. A running bare `claude --resume` process
-    still needs a restart before the official app can see the lane.
-    """
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-    if not safe:
-        return False
-    pdir = os.path.expanduser("~/.config/ccsess/remote-control")
-    os.makedirs(pdir, exist_ok=True)
-    path = os.path.join(pdir, safe)
-    value = (display_name or name).strip() or safe
-    old = None
-    try:
-        with open(path, encoding="utf-8") as f:
-            old = f.read().strip()
-    except FileNotFoundError:
-        pass
-    if old == value:
-        return False
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(value + "\n")
-    os.replace(tmp, path)
-    return True
-
-
-def _cc_remote_resume_argv(name: str, sid: str) -> list[str]:
-    return [
-        CLAUDE_BIN,
-        "--resume", sid,
-        "--remote-control", name,
-        "--debug-file", _cc_remote_debug_path(name),
-    ]
+# ⚠️ P6:`_cc_write_remote_control_pin`(把 ~/.config/ccsess/remote-control/<name>
+# 寫出去,讓官方 Claude App 看得到那條 tmux lane)退役。它寫的是「下次 spawn
+# 的 `claude` 要帶 --remote-control」,而 spawn 那層已經不在 bridge 手上 ——
+# cc2 的 RC 由 cc_sdk 自己的保母(`_rc_holder` / `_spawn_rc`)管。
+# ⚠️ 已知落差:Agent SDK 不吃 `--remote-control`,所以「官方 App 與 Pocket
+# 同看一條」在 cc2 路徑上做不到,那是另一條待辦(RC 接手),不是這一刀弄丟的。
 
 
 def _cc_reseed_pins_from_files() -> int:
@@ -19061,34 +18997,8 @@ async def _cc_pane_session_id(name: str):
     return sid
 
 
-async def _cc_pane_has_remote_control(name: str) -> bool:
-    """Return True when the live Claude process under this pane advertises
-    Claude App remote-control for the expected ccsess name."""
-    try:
-        rc, out, _ = await _tmux_run("list-panes", "-t", name, "-F", "#{pane_pid}")
-        pane_pid = int(out.split()[0]) if rc == 0 and out.strip() else 0
-        if not pane_pid:
-            return False
-        procs = await _ps_snapshot()
-        kids: dict = {}
-        for pid, (ppid, _cmd) in procs.items():
-            kids.setdefault(ppid, []).append(pid)
-        stack, seen = [pane_pid], set()
-        remote_arg = f"--remote-control {name}"
-        remote_eq = f"--remote-control={name}"
-        while stack:
-            pid = stack.pop()
-            if pid in seen:
-                continue
-            seen.add(pid)
-            cmd = procs.get(pid, (0, ""))[1]
-            if "claude" in cmd and (remote_arg in cmd or remote_eq in cmd):
-                return True
-            stack.extend(kids.get(pid, []))
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_pane_has_remote_control", _exc, expected=True)
-        return False
-    return False
+# ⚠️ P6:`_cc_pane_has_remote_control`(爬 pane 行程樹,看活著的 `claude`
+# 有沒有帶 `--remote-control <name>`)退役 —— 沒有 pane 就沒有行程樹可爬。
 
 
 async def _cc_session_jsonl(name: str, workdir: str):
@@ -19107,176 +19017,46 @@ async def _cc_session_jsonl(name: str, workdir: str):
     return _cc_latest_jsonl(workdir)   # 向下相容:找不到行程/parse 失敗/裸 claude
 
 
-def _cc_conf_rows():
-    try:
-        with open(CCSESS_CONF) as f:
-            return host_discovery.parse_conf_rows(f.read())
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_conf_rows", _exc, expected=True)
-        return []
-
-
-# 寫 sessions.conf 前先留一份備份(全機收編 §2.3:這個檔是使用者手寫的
-# 常駐名單,bridge 動它之前一定要有可回滾的副本)。只留最近幾份免得長草。
-_CC_CONF_BACKUP_KEEP = int(os.environ.get("CCSESS_CONF_BACKUP_KEEP", "5") or 5)
-
-
-def _cc_conf_backup() -> str | None:
-    """複製一份 `sessions.conf.bak.<epoch>`;沒有原檔就不用備份。"""
-    try:
-        if not os.path.exists(CCSESS_CONF):
-            return None
-        dst = f"{CCSESS_CONF}.bak.{int(time.time())}"
-        shutil.copy2(CCSESS_CONF, dst)
-        olds = sorted(glob.glob(CCSESS_CONF + ".bak.*"))
-        for old in olds[:-_CC_CONF_BACKUP_KEEP] if _CC_CONF_BACKUP_KEEP > 0 else []:
-            try:
-                os.remove(old)
-            except OSError:
-                pass
-        return dst
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_conf_backup", _exc, expected=True)
-        return None
-
-
-def _cc_conf_mutate(transform) -> None:
-    """Rewrite sessions.conf under the same lock convention as ccsess.
-
-    `transform(lines) -> lines` 是純文字轉換(host_discovery 那幾支),
-    註解與行序原樣保留 —— 這個檔是 ccsess CLI 與使用者共用的。
-    """
-    os.makedirs(os.path.dirname(CCSESS_CONF), exist_ok=True)
-    lock = CCSESS_CONF + ".lock"
-    deadline = time.monotonic() + 5.0
-    while True:
-        try:
-            os.mkdir(lock)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise http_err(502, "CCSESS_CONF_LOCKED",
-                               "ccsess config lock timeout",
-                               "sessions.conf lock timeout")
-            time.sleep(0.1)
-    try:
-        try:
-            with open(CCSESS_CONF, encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except FileNotFoundError:
-            lines = []
-        out = transform(lines)
-        if out is None:
-            return
-        tmp = f"{CCSESS_CONF}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(out).rstrip() + "\n")
-        os.replace(tmp, CCSESS_CONF)
-    finally:
-        try:
-            os.rmdir(lock)
-        except OSError:
-            pass
-
-
-def _cc_conf_upsert(name: str, workdir: str, enabled: str = "1") -> None:
-    """Update sessions.conf with the same lock convention as ccsess.
-
-    Used only for explicit `--resume <sid>` sessions when ccsess' same-workdir
-    guard rejects a fixed lane, and by 全機收編(§2.3). Those launches do not
-    rely on `--continue`, so the original same-workdir footgun does not apply.
-    """
-    if not name:
-        return
-    _cc_conf_mutate(lambda lines: host_discovery.conf_upsert_lines(
-        lines, name, workdir, enabled))
-
-
-async def _cc_register_explicit_resume(name: str, workdir: str) -> None:
-    try:
-        await _run_ccsess("register", name, workdir)
-        return
-    except HTTPException as e:
-        detail = str(getattr(e, "detail", ""))
-        if "同目錄" not in detail and "workdir" not in detail:
-            raise
-        _log_event("ccsess_register_duplicate_workdir_resume_upsert",
-                   session=name, cwd_hash=_short_hash(workdir))
-    _cc_conf_upsert(name, workdir, "1")
-
-
-# App-owned CC sessions registry. CCSESS_CONF is shared with the ccsess CLI
-# (daemon sessions like "Culture Supply"/"Ops"/"FLiPER" live there too), and its
-# `name|workdir|enabled` format is read by many 3-tuple callers — so instead of
-# adding a 4th field we keep a SEPARATE bridge-managed list of the CC sessions
-# THIS app created (via POST /ccsessions). The approval watcher only pushes for
-# these, so a foreign ccsess session's TUI prompt never reaches the app's審核中心
-# / push. One name per line.
-APP_OWNED_CC = os.path.join(os.path.dirname(CCSESS_CONF), "app-owned.txt")
-# 審核作用域 v2(2026-07-16):舊制「只掃 app 開的 session」在那批 session 死光
-# 後名單清空,watcher 六天零產出 —— 聊天窗選項卡/審核中心/推播整條斷炊。
-# 新制:enabled 的 ccsess 一律在作用域內,除非列進排除檔(一行一名,# 註解)。
-# app-owned 仍保留(app 開的必收,即使之後改預設也不受影響)。
-APPROVALS_EXCLUDE = os.path.join(os.path.dirname(CCSESS_CONF), "approvals-exclude.txt")
-
-
-def _cc_app_owned_names() -> set:
-    try:
-        with open(APP_OWNED_CC) as f:
-            return {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_app_owned_names", _exc, expected=True)
-        return set()
-
-
-def _cc_approvals_excluded() -> set:
-    try:
-        with open(APPROVALS_EXCLUDE) as f:
-            return {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_approvals_excluded", _exc, expected=True)
-        return set()
-
-
-def _cc_approval_scope_names() -> set:
-    """審核外送作用域 = (enabled ccsess ∪ app-owned) − 排除檔。"""
-    enabled = {name for name, _wd, en in _cc_conf_rows() if en == "1"}
-    return (enabled | _cc_app_owned_names()) - _cc_approvals_excluded()
-
-
-def _cc_mark_app_owned(name: str) -> None:
-    """Record that the app opened this CC session (idempotent append)."""
-    name = (name or "").strip()
-    if not name or name in _cc_app_owned_names():
-        return
-    try:
-        os.makedirs(os.path.dirname(APP_OWNED_CC), exist_ok=True)
-        with open(APP_OWNED_CC, "a") as f:
-            f.write(name + "\n")
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_app_owned_write_failed", session=name, error=str(e)[:160])
+# ⚠️ P6(2026-12-22):`~/.config/ccsess/sessions.conf` 這一層整個刪了 ——
+# `_cc_conf_rows` / `_cc_conf_backup` / `_cc_conf_mutate` / `_cc_conf_upsert`
+# / `_cc_conf_adopt` / `_cc_conf_release`,以及 `app-owned.txt` 與
+# `approvals-exclude.txt` 兩份名單(`_cc_app_owned_names` /
+# `_cc_approvals_excluded` / `_cc_approval_scope_names`)。
+#
+# 那個檔是 **ccsess CLI 的常駐 session 名單**,也是 tmux 後端唯一的「有哪些
+# CC session」真相。cc2 的真相在 registry(`cc_sdk.registry()`),兩份名單並存
+# 正是 12-21 shan-ops 那起「列表顯示 cc2、輸入路由到死 tmux」的根因。
+#
+# ⚠️ `CCSESS_CONF` 這個常數**還留著**:`POCKET_AGENT_LANES`(Pocket 分頁綁定)
+# 與幾個 pin 目錄都是用它的 dirname 算路徑的。它現在只是「那個資料夾在哪」。
+#
+# app-owned 名單的消失不是遺漏:它的唯一用途是算「哪些 session 的 TUI 確認框
+# 該被外送成審核」,而 cc2 的審批一律由 SDK 主動回呼,沒有要不要外送的問題。
 
 
 def _norm_cc_workdir(path: str) -> str:
     return os.path.realpath(os.path.abspath(os.path.expanduser(path or "")))
 
 
-def _cc_name_for_cwd(cwd: str | None):
-    if not cwd:
-        return None
-    target = _norm_cc_workdir(cwd)
-    for name, workdir, _enabled in _cc_conf_rows():
-        if _norm_cc_workdir(workdir) == target:
-            return name
-    return None
-
-
 def _cc_names_for_cwd(cwd: str | None) -> list:
-    """同 workdir 的所有 conf 名(撞 workdir 時 hook 需要用 session_id 消歧)。"""
-    if not cwd:
+    """同 workdir 的所有 CC session 名。
+
+    `/ccsessions/_hook` 在 sid 反查不到名字時靠它列候選(撞 workdir 時還要再
+    消歧)。⚠️ P6(2026-12-22):來源從 ccsess 設定檔改成 cc2 registry ——
+    設定檔那份已經沒有人維護了,再讀它會讓**所有** cc2 session 的 hook 在
+    「sid 還沒 pin」的第一則就被當成 no_candidates 丟掉。
+    """
+    if not cwd or not cc_sdk.enabled():
         return []
     target = _norm_cc_workdir(cwd)
-    return [n for n, w, _e in _cc_conf_rows() if _norm_cc_workdir(w) == target]
+    try:
+        reg = cc_sdk.registry()
+        return [n for n, sess in reg.sessions.items()
+                if not getattr(sess, "archived", False)
+                and _norm_cc_workdir(getattr(sess, "workdir", "") or "") == target]
+    except Exception as _exc:  # noqa: BLE001 — 列不出來就當沒候選,不要讓 hook 500
+        _log_exc("_cc_names_for_cwd", _exc, expected=True)
+        return []
 
 
 def _cc_fresh_hook_state(name: str):
@@ -19626,6 +19406,53 @@ def _cc_last_activity(jsonl):
     return (mtime, preview)
 
 
+class _Cc2TranscriptRef:
+    """只為了借用 `cc_sdk.transcript_path` 的路徑算法(它只讀這兩個屬性)。
+
+    為什麼不直接去 registry 拿 session 物件:列表那條拿到的是 `v2_rows()` 的
+    純 dict,再回頭查一次 registry 等於把同一份資料讀兩遍;而路徑算法
+    (`~/.claude/projects/<project key>/<sid>.jsonl`)只有 cc_sdk 知道,
+    在 bridge 這邊抄一份就會有兩份真相。
+    """
+
+    __slots__ = ("sdk_session_id", "workdir")
+
+    def __init__(self, sid: str, workdir: str):
+        self.sdk_session_id = sid
+        self.workdir = workdir
+
+
+def _cc2_transcript_for_meta(meta: dict) -> str:
+    """cc2 v2 列的 meta → 這條 session 的 transcript jsonl 路徑(取不到回 "")。"""
+    sid = (meta or {}).get("sdk_session_id") or ""
+    workdir = (meta or {}).get("workdir") or ""
+    if not sid or not workdir:
+        return ""
+    try:
+        return cc_sdk.transcript_path(_Cc2TranscriptRef(sid, workdir))
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc2_transcript_for_meta", _exc, expected=True)
+        return ""
+
+
+def _cc_usage_for_transcript(jsonl: str):
+    """transcript → app 的 usage 儀表({used,size} ⊕ 累計 token/估算花費)。
+
+    P6 的功能對等件:tmux 那條的列與 status 都帶這顆(P2-F5),cc2 的
+    `v2_rows()` 沒有 —— 但兩邊的 transcript 是同一種 jsonl,所以這裡直接
+    沿用既有的讀取器,不另寫一套。取不到就回 None(app 端整條隱藏,
+    不顯示假的 0%)。
+    """
+    if not jsonl:
+        return None
+    ctx = _cc_context_usage_cached(jsonl)
+    if not ctx:
+        return None
+    cum = _cc_cum_usage_cached(jsonl)
+    # ctx 的 used/size 永遠壓過 cum 的同名欄(即時掃描為準),與 tmux 版同序。
+    return {**cum, **ctx} if cum else ctx
+
+
 _cc_head_cache: dict = {}   # jsonl path -> (sessionId, title)
 
 
@@ -19672,163 +19499,13 @@ def _cc_session_head(jsonl):
     return res
 
 
-# 列表端點的時間預算。App 的 /ccsessions 逾時是 10s,儀表板另有自己的 4s 總逾時;
-# 這裡取 6s:tmux 正常時遠低於此,卡住時寧可回「上一次的好資料 + stale」也不要讓 App 逾時。
-_CC_LIST_BUDGET = 6.0
-_CC_ROW_CACHE: dict = {}      # name -> 最後一次「可信」的列(tmux 沒逾時算出來的)
-_CC_ROW_TASKS: dict = {}      # name -> 正在建的那一個 task(並行呼叫共用,不重複打 tmux)
-
-
-async def _cc_row_build(name: str, workdir: str):
-    """建一條 session 列。回 (row, reliable);reliable=False 表示過程中 tmux 逾時過,
-    這時 `alive`/`busy` 是被吞掉逾時後的假值(「down」「閒置」),不能當事實也不能進快取。"""
-    _TMUX_TIMED_OUT.set(False)
-    alive = await _tmux_alive(name)
-    busy = False
-    awaiting = False
-    if alive:
-        hook_state = _cc_fresh_hook_state(name)
-        # Mid-turn? Capture the pane and look for the working spinner — so the
-        # home list can animate a running CC session (parity with Codex).
-        try:
-            pane = await _tmux_capture_cached(name)
-            # busy 判讀**必須**與 `_cc_status_core` 走同一支 `_cc_busy_verdict`。
-            # 2026-12-06 驗收抓到的 blocker:這裡原本是那段遮蔽邏輯的第二份拷貝
-            # (`if hook_state: busy = bool(...)`,完全不看 pane),所以 hook 漏發
-            # 終止事件時卡片流已經修好了、首頁列表這行的 running 動畫還是假忙碌
-            # 到 _CC_HOOK_TTL 到期。別再拷第三份。
-            busy = (await _cc_busy_verdict(
-                name, pane, hook_state,
-                captured_at=_cc_pane_captured_at(name),
-                get_title=lambda: _tmux_pane_title_cached(name)))["busy"]
-            # Parked on a permission / approval prompt → the home list flags it
-            # ("待放行") so a session waiting on you is never invisible.
-            if not busy and _cc_prompt(pane) is not None:
-                awaiting = True
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_sessions", _exc, expected=True)
-            busy = False
-    jsonl = await _cc_session_jsonl(name, workdir)
-    mtime, preview = _cc_last_activity(jsonl)
-    sid, stitle = _cc_session_head(jsonl)
-    # Claude 標題(桌面 App rename 改的就是這個,存在終端 pane_title,主名仍是 ccsess 名)
-    # → app 當副標題。取不到就 None,不影響列表。
-    claude_title = await _cc_pane_title(name) if alive else None
-    row = {"name": name, "workdir": workdir,
-           "status": "running" if alive else "down", "busy": busy,
-           "awaiting": awaiting, "updatedAt": mtime, "preview": preview,
-           "sessionId": sid, "sessionTitle": stitle,
-           "claudeTitle": claude_title}
-    # context 用量(與 Codex 同款 {used,size});取不到就不放這個 key,
-    # app 端整條隱藏而不是顯示 0%。P2-F5:有 usage 時順手併累計 token/
-    # 估算花費(加欄不改形;ctx 的 used/size 永遠壓過 cum 同名欄)。
-    ctx = _cc_context_usage_cached(jsonl)
-    if ctx:
-        cum = _cc_cum_usage_cached(jsonl)
-        row["usage"] = {**cum, **ctx} if cum else ctx
-    return row, not _TMUX_TIMED_OUT.get()
-
-
-async def _cc_row_task(name: str, workdir: str):
-    row, reliable = await _cc_row_build(name, workdir)
-    if reliable:
-        _CC_ROW_CACHE[name] = row
-    return row, reliable
-
-
-def _cc_row_fallback(name: str, workdir: str) -> dict:
-    """這一條來不及/不可信時的替身:有上次好資料就用它並標 stale;沒有就回 unknown 佔位
-    (App 只認 status=="running" 為執行中,其餘畫灰點,不會被誤標成「已停止」的事實)。"""
-    last = _CC_ROW_CACHE.get(name)
-    if last is not None:
-        return {**last, "stale": True}
-    return {"name": name, "workdir": workdir, "status": "unknown", "busy": False,
-            "awaiting": False, "updatedAt": None, "preview": None,
-            "sessionId": None, "sessionTitle": None, "claudeTitle": None,
-            "stale": True}
-
-
-async def _cc_sessions():
-    """CC session 列表。各 session 並行建列、整體有時間預算:tmux 一停,超時或不可信的列
-    改回上次好資料(`stale: True`)或 unknown 佔位,而不是讓整支端點掛到 App 逾時。
-    慢的 task 不取消(取消會中斷 tmux 子行程的收尾),留著跑完好把快取補上。"""
-    rows = [(n, w) for n, w, e in _cc_conf_rows() if e == "1"]
-    loop = asyncio.get_running_loop()
-    tasks = {}
-    for name, workdir in rows:
-        t = _CC_ROW_TASKS.get(name)
-        if t is None or t.done() or t.get_loop() is not loop:
-            t = loop.create_task(_cc_row_task(name, workdir))
-            t.add_done_callback(lambda f: f.cancelled() or f.exception())
-            _CC_ROW_TASKS[name] = t
-        tasks[name] = t
-    if tasks:
-        await asyncio.wait(list(tasks.values()), timeout=_CC_LIST_BUDGET)
-    out = []
-    late = 0
-    for name, workdir in rows:
-        t = tasks[name]
-        res = None
-        if t.done() and not t.cancelled() and t.exception() is None:
-            res = t.result()
-        if res is not None and res[1]:
-            out.append(res[0])
-        else:
-            late += 1
-            out.append(_cc_row_fallback(name, workdir))
-    if late:
-        _log_event("cc_list_degraded", late=late, total=len(rows),
-                   budget_s=_CC_LIST_BUDGET)
-    return out
-
-
 # CC session 顯示副標題:Claude(桌面 App rename / CLI 自動任務摘要)寫進終端標題,
-# tmux 存成 pane_title;前面帶狀態字元(✳ / braille spinner ⠂⠐ / ✓ …),剝掉取乾淨標題。
-_CC_TITLE_STRIP_RE = re.compile(r"^[\s☀-➿⠀-⣿·•⏺*]+")
-
-# pane_title 的**原始值**快取,TTL 與 _PANE_CACHE 同步(同一張畫面的兩個訊號源,
-# 不同鮮度只會互相打架)。有快取才敢把 title 餵進 cc_detect 的熱路徑:
-# cc_detect 的 `osc_title_working`(braille/半圓 spinner)優先序 1100,是**最穩**
-# 的忙碌訊號(見 cc_detect.DEFAULT_MANIFEST 的註解),但它住在 tmux
-# display-message 裡 —— 不快取就是每次輪詢多一次 subprocess,正是 issue #8
-# 當年為 capture-pane 加快取的理由。
-_CC_TITLE_CACHE: dict = {}   # name -> (cached_at_monotonic, raw_title)
-
-
-async def _tmux_pane_title_cached(name: str) -> str:
-    """tmux pane_title 的**原始值**(含狀態字元前綴),`_PANE_CACHE_TTL` 秒快取。
-
-    `_cc_pane_title` 會把前綴剝掉 —— 而那個前綴正是 cc_detect 要看的 spinner,
-    所以忙碌判讀一律用這支,顯示用才走 `_cc_pane_title`。取不到回 ""(不是
-    None):空字串餵進 cc_detect 等於「這個訊號源沒話說」,其他規則照常跑。
-    """
-    now = time.monotonic()
-    hit = _CC_TITLE_CACHE.get(name)
-    if hit and now - hit[0] < _PANE_CACHE_TTL:
-        return hit[1]
-    try:
-        rc, out, _ = await _tmux_run("display-message", "-t", name, "-p", "#{pane_title}")
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_tmux_pane_title_cached", _exc, expected=True)
-        return ""            # 失敗不進快取 —— 下一圈還能再試
-    title = (out or "").strip() if rc == 0 else ""
-    _CC_TITLE_CACHE[name] = (now, title)
-    return title
-
-
-async def _cc_pane_title_fresh(name: str) -> str:
-    """原始 pane_title,**不吃快取**。用在「舊值會騙人」的地方(例如驗證停止鍵
-    有沒有真的打中:5 秒前的 spinner 前綴會讓一個已經停掉的回合看起來還在跑)。"""
-    _CC_TITLE_CACHE.pop(name, None)
-    return await _tmux_pane_title_cached(name)
-
-
-async def _cc_pane_title(name: str):
-    """這條 CC session 的 Claude 標題(終端 pane_title,剝掉前置狀態字元)。桌面
-    App 的 rename 改的就是這個。給 app 當副標題;取不到/空 → None。絕不 raise。"""
-    raw = await _tmux_pane_title_cached(name)
-    t = _CC_TITLE_STRIP_RE.sub("", raw).strip()
-    return t or None
+# ⚠️ P6:pane_title 整組訊號退役 —— `_CC_TITLE_STRIP_RE` /
+# `_CC_TITLE_CACHE` / `_tmux_pane_title_cached` / `_cc_pane_title_fresh` /
+# `_cc_pane_title`。那是「Claude 在終端標題列畫的 spinner 與標題」:
+# 忙碌判讀吃原始值(cc_detect 的 osc_title_working)、顯示吃剝掉前綴的版本。
+# cc2 沒有終端,忙碌來自 SDK 事件;`claudeTitle` 誠實給 None(見
+# `_cc2_as_cc_row` 的註解),不拿 session 名充當。
 
 
 def _blocks_text(content) -> str:
@@ -19922,169 +19599,17 @@ def _fmt_cc_event(d: dict) -> str:
     return ""
 
 
-# wave 2: CC usage meter + full plan text, both read from the session's
-# transcript jsonl tail (last 256KB — a turn's final assistant event always
-# lands near EOF). mtime-keyed cache so the app's 1.2s status poll doesn't
-# re-scan an unchanged file.
-_CC_CONTEXT_WINDOW = 200_000
-_CC_JSONL_TAIL_BYTES = 262_144
-_CC_JSONL_SCAN_CACHE: dict = {}   # jsonl path -> (jsonl, mtime, usage, plan)
-
-
-def _cc_jsonl_tail_events(jsonl: str):
-    with open(jsonl, "rb") as f:
-        f.seek(0, 2)
-        size = f.tell()
-        start = max(0, size - _CC_JSONL_TAIL_BYTES)
-        f.seek(start)
-        data = f.read().decode("utf-8", "replace")
-    events = []
-    lines = data.splitlines()
-    if start > 0 and lines:
-        lines = lines[1:]
-    for line in lines:
-        if not line.lstrip().startswith("{"):
-            continue
-        try:
-            events.append(json.loads(line))
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_jsonl_tail_events", _exc, expected=True)
-            continue
-    return events
-
-
-def _cc_scan_jsonl(jsonl):
-    """→ (usage_dict_or_None, latest_plan_or_None) for the session's live jsonl.
-    收 per-session jsonl(_cc_session_jsonl 解析);快取以 jsonl path 為 key,
-    同 workdir 的兩個 session 不再共用同一筆(身分混淆 bug)。"""
-    if not jsonl:
-        return (None, None)
-    try:
-        mt = os.path.getmtime(jsonl)
-    except OSError:
-        return (None, None)
-    hit = _CC_JSONL_SCAN_CACHE.get(jsonl)
-    if hit and hit[0] == jsonl and hit[1] == mt:
-        return (hit[2], hit[3])
-    usage = plan = None
-    try:
-        for d in reversed(_cc_jsonl_tail_events(jsonl)):
-            if d.get("type") != "assistant":
-                continue
-            msg = d.get("message") or {}
-            if usage is None:
-                u = msg.get("usage") or {}
-                used = sum(int(u.get(k) or 0) for k in
-                           ("input_tokens", "cache_creation_input_tokens",
-                            "cache_read_input_tokens", "output_tokens"))
-                if used:
-                    # The jsonl doesn't state the context window. Default to
-                    # 200k; a session already past that is on a long-context
-                    # model (observed live: 224k used on this box) → report
-                    # the 1M window so the meter never reads >100%.
-                    size = 1_000_000 if used > _CC_CONTEXT_WINDOW else _CC_CONTEXT_WINDOW
-                    usage = {"used": used, "size": size}
-            if plan is None:
-                for b in (msg.get("content") or []):
-                    if (isinstance(b, dict) and b.get("type") == "tool_use"
-                            and b.get("name") == "ExitPlanMode"
-                            and (b.get("input") or {}).get("plan")):
-                        plan = str(b["input"]["plan"])
-                        break
-            if usage is not None and plan is not None:
-                break
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_jsonl_scan_failed", jsonl=os.path.basename(jsonl or ""),
-                   error=type(e).__name__, error_message=str(e)[:120])
-    _CC_JSONL_SCAN_CACHE[jsonl] = (jsonl, mt, usage, plan)
-    return (usage, plan)
-
-
-def _cc_match_question(qs, current):
-    """多題 AskUserQuestion 對齊:jsonl 整組只有一個 tool_use,要三題全答完才寫
-    tool_result,所以無法從 jsonl 判斷「現在問到第幾題」。唯一反映畫面現況的訊號是
-    即時 pane 選單(current)。用 pane 的選項 label 比對每一題的 options,挑最吻合的
-    那題。pane label 會被終端寬度截斷,故雙向 startswith 比對。比不出來(pane 還沒
-    渲染或都不吻合)回 None,呼叫端落回 qs[0](維持原行為)。"""
-    if not current or len(qs) <= 1:
-        return None
-    pane = [p for p in (str((o or {}).get("label") or "").strip()
-                        for o in (current.get("options") or [])) if p]
-    if not pane:
-        return None
-    def _score(q):
-        labels = [str((op or {}).get("label") or "").strip()
-                  for op in (q.get("options") or []) if op]
-        return sum(1 for p in pane
-                   if any(l and (l.startswith(p) or p.startswith(l)) for l in labels))
-    best = max(qs, key=_score)
-    return best if _score(best) > 0 else None
-
-
-def _cc_pending_ask(jsonl, current=None):
-    """讀 jsonl 尾巴,找「已發出但還沒被回答」的 AskUserQuestion(tool_use 無對應
-    tool_result)→ 回完整結構化 ask(問題全文 + 每個選項 label+description)。
-    多題時用 current(即時 pane 選單)對齊到畫面上正在問的那題,而非永遠第一題。
-
-    這是 _cc_prompt 螢幕擷取的內容取代:終端只渲染截斷的 label(砍到終端寬/一行),
-    jsonl 的 tool_use input 有全文,app 才判斷得了(否則使用者得回 Claude app 看)。
-    偵測靠「tool_use 無 tool_result」比掃畫面錨點可靠(掃畫面在忙/捲動/多個 ask 連發
-    時會漏)。None = 沒有 pending ask。絕不 raise。"""
-    if not jsonl:
-        return None
-    try:
-        events = _cc_jsonl_tail_events(jsonl)
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_pending_ask", _exc, expected=True)
-        return None
-    answered = set()          # 已有 tool_result 的 tool_use_id
-    for d in events:
-        if d.get("type") != "user":
-            continue
-        c = (d.get("message") or {}).get("content")
-        if isinstance(c, list):
-            for b in c:
-                if isinstance(b, dict) and b.get("type") == "tool_result":
-                    tid = b.get("tool_use_id")
-                    if tid:
-                        answered.add(tid)
-    for d in reversed(events):
-        if d.get("type") != "assistant":
-            continue
-        for b in ((d.get("message") or {}).get("content") or []):
-            if (isinstance(b, dict) and b.get("type") == "tool_use"
-                    and b.get("name") == "AskUserQuestion"
-                    and b.get("id") not in answered):
-                qs = (b.get("input") or {}).get("questions") or []
-                if not qs:
-                    continue
-                q0 = _cc_match_question(qs, current) or qs[0]   # 對齊畫面上那題;比不出來落回第一題
-                opts = []
-                for i, op in enumerate(q0.get("options") or []):
-                    if not isinstance(op, dict):
-                        continue
-                    opts.append({"key": str(i + 1),      # 對齊 TUI 選項編號(送鍵用)
-                                 "label": str(op.get("label") or "").strip(),
-                                 "description": str(op.get("description") or "").strip()})
-                if len(opts) < 2:
-                    continue
-                # 不再送 `multi`(= 原 ask 有多題)。它與 `multiselect`(= 這一題
-                # 可複選)只差兩個字、語意完全不同,是現成的誤讀陷阱;而它承載的
-                # 資訊 `q_total > 1` 已經表達得更清楚。
-                # **q_total 在 pane 路徑上是「從 PR #89 起」才有的** —— #89 之前
-                # 整個 repo 只有這條 jsonl 路徑會產出 q_total,所以本 PR 必須排在
-                # #89 **之後**合併,否則 pane 路徑會變成沒有任何多題訊號。
-                # 這條 jsonl 路徑本身實測從不命中(掃全部 transcript:288 次
-                # AskUserQuestion、0 筆懸空 tool_use,CC 是答完才 flush),
-                # app 端宣告了 `multi` 但沒有任何渲染端消費 → 兩端皆死,直接拿掉。
-                return {"kind": "menu", "semantic": "question",
-                        "title": str(q0.get("question") or "").strip(),
-                        "header": str(q0.get("header") or "").strip() or None,
-                        "options": opts,
-                        "multiselect": bool(q0.get("multiSelect")),
-                        "q_index": qs.index(q0), "q_total": len(qs)}
-    return None
-
+# ⚠️ P6:transcript 尾巴的「即時 usage + 完整 plan 全文 + pending ask」整組
+# 退役 —— `_CC_CONTEXT_WINDOW` / `_CC_JSONL_TAIL_BYTES` / `_CC_JSONL_SCAN_CACHE`
+# / `_cc_jsonl_tail_events` / `_cc_scan_jsonl` / `_cc_match_question` /
+# `_cc_pending_ask`。
+#
+# 它們服務的是 tmux 那條的 `_cc_status_core`:畫面只渲染截斷的選項 label,
+# 所以得回頭掃 jsonl 把 AskUserQuestion 的全文撈出來。cc2 的 ask 是 SDK
+# 直接給的結構化事件,沒有「從畫面反推全文」這件事。
+#
+# usage 儀表沒有跟著消失:`_cc_context_usage_cached` + `_cc_cum_usage_cached`
+# 還在,P6 把它們接上了 cc2 的列與 status(見 `_cc_usage_for_transcript`)。
 
 # ── 遷移階段 1:`/ccsessions` 併入 cc2 列(2026-10-30)─────────────────────
 #
@@ -20096,7 +19621,75 @@ def _cc_pending_ask(jsonl, current=None):
 # session**」,底下是 tmux 還是 SDK 由 bridge 決定,app 零改動。
 #
 # 旗標預設關 → 行為與 2026-10-30 之前逐字相同。
+#
+# ⚠️ P6(2026-12-22)之後這個旗標**不再有作用**:tmux 後端已退役,`/ccsessions`
+# 恆等於 cc2 列。讀取點保留是為了向後相容 —— env 還寫在 LaunchAgent plist 裡,
+# 拿掉定義會讓「有人把它設成 0」變成一個安靜的謊(設了沒反應但也沒人講)。
+# 之後清 plist 時連同這一行一起收。
 CC_LIST_INCLUDES_CC2 = os.environ.get("CC_LIST_INCLUDES_CC2", "0") != "0"
+
+
+async def _cc2_submit_text(name: str, text: str) -> None:
+    """把一段文字送進某條 cc2 session(委派回流/派工用的最小入口)。
+
+    P6 之前這裡是 `_cc_paste_text()` —— 往 tmux pane 貼字再驗證「真的被收下」。
+    SDK 後端用 `sess.submit()`,忙碌時自己排隊。
+
+    找不到 session 就留痕返回(**不丟例外**):呼叫端是通知/回流路徑,
+    父 session 已經不在不該讓整筆委派失敗。
+    """
+    if not cc_sdk.enabled():
+        _log_event("cc2_submit_skipped", session=name, reason="disabled")
+        return
+    sess = cc_sdk.registry().get(name)
+    if sess is None:
+        _log_event("cc2_submit_skipped", session=name, reason="unknown_session")
+        return
+    await sess.submit(text)
+
+
+async def _cc2_archive_name(name: str) -> None:
+    """封存一條 cc2 session(戶政收屍用)。
+
+    P6 之前是 `ccsess archive`(存 scrollback + tmux kill)。cc2 沒有 pane 要存,
+    transcript 本來就在 ~/.claude 底下 —— 封存只是把它從列表收起來,對話不刪
+    (之後仍可 `claude --resume` 或按目錄續接找回來)。
+
+    與 `v2_cc2_archive` 同一個動作,只是這裡是戶政自己呼叫、沒有 request。
+    """
+    if not cc_sdk.enabled():
+        return
+    sess = cc_sdk.registry().get(name)
+    if sess is None:
+        return
+    sess.archived = True
+    cc_sdk.registry().save()
+    _log_event("cc2_archived", session=name, archived=True, by="registry_reaper")
+
+
+def _cc2_state(name: str) -> str:
+    """CC session 的粗粒度狀態:`waiting_approval` / `running` / `idle` /
+    `failed`。
+
+    取代 tmux 年代的 `_v2_cc_state()`(擷取 pane → 認確認框 → 判 spinner)。
+    `failed` 的語意沿用當年的「tmux session 不在了」= 這個名字不在 cc2
+    registry 裡;委派巡邏靠它判「這條死了」。
+
+    **不開連線、不碰 I/O**:只讀 registry 的記憶體狀態。這支會被委派巡邏
+    (每 15s)與戶政收屍前的忙碌確認呼叫,付不起每次一個子行程。
+    """
+    try:
+        if not cc_sdk.enabled():
+            return "failed"
+        sess = cc_sdk.registry().get(name)
+        if sess is None:
+            return "failed"
+        if cc_sdk.registry().pending_for(name):
+            return "waiting_approval"
+        return "running" if sess.busy else "idle"
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc2_state", _exc, expected=True)
+        return "idle"          # 問不出來 → 當閒置但**不要**當死的(別誤殺)
 
 
 def _cc2_answer_unsupported(name: str):
@@ -20127,16 +19720,11 @@ def _cc2_answer_unsupported(name: str):
 #
 # 仍可回退(改回 `tmux`,新 session 又走舊路),但**已經建出來的 cc2 session
 # 不會變回 tmux** —— 這是與階段 1-3 的本質差別,那三階段關旗標就全回到原狀。
+#
+# ⚠️ P6(2026-12-22):tmux 後端的碼已刪,**沒有舊路可回退了**。這個讀取點與
+# `CC_LIST_INCLUDES_CC2` 同理保留(env 還在 plist 裡),但不再有任何分流作用。
 CC_NEW_SESSIONS_BACKEND = (os.environ.get("CC_NEW_SESSIONS_BACKEND", "")
                            .strip().lower() or "tmux")
-
-
-def _cc_new_backend() -> str:
-    """新 session 該走的後端。`cc2` 需要 cc2 本身也啟用,否則退回 tmux ——
-    旗標寫錯不該讓「開新 session」整個壞掉。"""
-    if CC_NEW_SESSIONS_BACKEND == "cc2" and cc_sdk.enabled():
-        return "cc2"
-    return "tmux"
 
 
 async def _cc_create_via_cc2(name: str, wd: str, body: dict, request: Request):
@@ -20206,23 +19794,20 @@ class _BodyShim:
 
 
 def _cc_backend(name: str) -> str:
-    """這個 CC session 名屬於哪個後端:`"cc"`(tmux)/ `"cc2"` / `""`(不存在)。
+    """這個 CC session 名屬於哪個後端:`"cc2"` / `""`(不存在)。
 
-    **規則與 `_v2_card_source` 和列表去重完全一致**:先 tmux,找不到才 cc2。
-    三處必須同一條規則 —— 不一致的話會出現「列表顯示 tmux 那條、點進去開到
-    cc2、改名又改到第三個東西」這種各自看起來都對的錯。
+    P6(2026-12-22)之前還有 `"cc"`(tmux),而且三處(這裡、`_v2_card_source`、
+    列表去重)必須共用「先 tmux 再 cc2」那條規則,不然會出現「列表顯示 tmux
+    那條、點進去開到 cc2、改名又改到第三個東西」。tmux 後端退役後只剩一個
+    命名空間,那條規則連同它的失配風險一起沒了。
     """
+    if not (name and cc_sdk.enabled()):
+        return ""
     try:
-        if any(r[0] == name and r[2] == "1" for r in _cc_conf_rows()):
-            return "cc"
+        if cc_sdk.registry().get(name) is not None:
+            return "cc2"
     except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_backend#conf", _exc, expected=True)
-    if CC_LIST_INCLUDES_CC2 and cc_sdk.enabled() and name:
-        try:
-            if cc_sdk.registry().get(name) is not None:
-                return "cc2"
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_backend#cc2", _exc, expected=True)
+        _log_exc("_cc_backend#cc2", _exc, expected=True)
     return ""
 
 
@@ -20240,16 +19825,20 @@ def _cc2_as_cc_row(row: dict) -> dict:
     meta = row.get("meta") or {}
     st = row.get("status") or "idle"
     name = str(row.get("id") or "").split(":", 1)[-1]
-    return {
+    # transcript 補位:cc2 的 last_event_at / subtitle 是純記憶體,bridge 一重啟
+    # 就全空 —— 但 transcript 還在。P6 之前 tmux 那條的 updatedAt/preview 本來
+    # 就是從 transcript 讀的,所以這裡沿用同一個讀取器補位(記憶體有值時以記憶
+    # 體為準,它比較新)。mtime 0.0 視同沒有,不要送 0 給 app 的排序。
+    jsonl = _cc2_transcript_for_meta(meta)
+    t_mtime, t_preview = _cc_last_activity(jsonl) if jsonl else (0.0, "")
+    out = {
         "name": name,
         "workdir": meta.get("workdir") or "",
         "status": "archived" if st == "archived" else "running",
         "busy": st == "running",
         "awaiting": st == "waiting_approval",
-        # cc2 的 last_event_at 是純記憶體,重啟後是 None —— 照實給,
-        # 不假造時間(app 的排序會把它墊底,那是誠實的結果)。
-        "updatedAt": row.get("last_event_at"),
-        "preview": row.get("subtitle") or None,
+        "updatedAt": row.get("last_event_at") or (t_mtime or None),
+        "preview": row.get("subtitle") or (t_preview or None),
         "sessionId": meta.get("sdk_session_id"),
         "sessionTitle": row.get("title") or None,
         # claudeTitle 來自 tmux 的 pane_title,cc2 沒有 pane → 誠實給 None
@@ -20258,44 +19847,36 @@ def _cc2_as_cc_row(row: dict) -> dict:
         # 讓診斷分得出這條是哪個後端。app 不認得這個鍵也無妨(未知欄位容忍)。
         "backend": "cc2",
     }
+    # P2-F5 的 context/花費儀表:有才放這個 key(沒有時 app 整條隱藏)。
+    usage = _cc_usage_for_transcript(jsonl)
+    if usage:
+        out["usage"] = usage
+    return out
 
 
 @app.get("/ccsessions")
 async def cc_list(request: Request, archived: bool = False):
+    """這台機器上的 Claude Code session。
+
+    P6(2026-12-22)之後只剩 cc2/SDK 一個後端,所以這支就是 cc2 列的翻譯層。
+    `archived=true` 只回封存那批 —— 與 tmux 退役前的語意逐字相同。
+    """
     _check_auth(request)
-    if archived:
-        # Archived = disabled (enabled != 1) in the ccsess config.
-        rows = [{"name": n, "workdir": w, "status": "archived", "busy": False}
-                for n, w, e in _cc_conf_rows() if e != "1"]
-        rows += _cc2_rows_for_cc_list(include_archived=True)
-        return {"sessions": rows}
-    return {"sessions": (await _cc_sessions()) + _cc2_rows_for_cc_list()}
+    return {"sessions": _cc2_rows_for_cc_list(include_archived=archived)}
 
 
 def _cc2_rows_for_cc_list(include_archived: bool = False) -> list:
-    """`/ccsessions` 要併的 cc2 列。旗標關 → 空清單(零行為改變)。
+    """`/ccsessions` 的 cc2 列(翻成 app 既有的 CC 列形狀)。
 
-    撞名時**以 tmux 為準並略過 cc2 那條**:遷移期間同名可能同時存在於兩個
-    獨立命名空間(tmux 來自 ccsess 設定檔、cc2 來自自己的 registry),而使用者
-    看到兩個一樣的名字只會困惑。保守選既有的那條,並 log 下來 —— 撞名代表有
-    歷史殘留要清,不該安靜吞掉。
-    (規格 §4 建議「解析時 cc2 優先」,那是階段 2 要定的事;階段 1 只併列表,
-     先不改變任何既有 session 的行為。)
+    P6 之前這裡還要處理「tmux 與 cc2 撞名時以 tmux 為準」;tmux 後端退役後
+    命名空間只剩一個,**撞名規則整條退役**。
     """
-    if not (CC_LIST_INCLUDES_CC2 and cc_sdk.enabled()):
+    if not cc_sdk.enabled():
         return []
     try:
-        taken = {n for n, _w, e in _cc_conf_rows() if e == "1"}
-        out = []
-        for row in cc_sdk.registry().v2_rows(include_archived=include_archived):
-            r = _cc2_as_cc_row(row)
-            if r["name"] in taken:
-                _log_event("cc_name_collision", session=r["name"],
-                           kept="tmux", skipped="cc2")
-                continue
-            out.append(r)
-        return out
-    except Exception as _exc:  # noqa: BLE001 — 併列表失敗不該讓整支端點掛
+        return [_cc2_as_cc_row(row) for row
+                in cc_sdk.registry().v2_rows(include_archived=include_archived)]
+    except Exception as _exc:  # noqa: BLE001 — 列表失敗不該讓整支端點掛
         _log_exc("_cc2_rows_for_cc_list", _exc, expected=True)
         return []
 
@@ -20309,565 +19890,81 @@ async def cc_session_rename(name: str, request: Request):
         raise HTTPException(status_code=400, detail="name required")
     if any(ch in new_name for ch in "/|:\n\r\t"):
         raise HTTPException(status_code=400, detail="unsupported session name")
-    rows = _cc_conf_rows()
-    current = next((r for r in rows if r[0] == name), None)
-    # cc2 後端:走結構化 rename(registry 會一併搬 secret/digest/待審等待者)
-    if _cc_backend(name) == "cc2":
-        return await v2_cc2_rename(name, request)
-    if not current:
+    # 結構化 rename(registry 會一併搬 secret/digest/待審等待者)。
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    try:
-        p = await asyncio.create_subprocess_exec(
-            os.path.expanduser("~/.local/bin/ccsess"), "rename", name, new_name,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        out, err = await p.communicate()
-        if p.returncode != 0:
-            detail = (err or out or b"rename failed").decode("utf-8", "replace")[:300]
-            raise HTTPException(status_code=502, detail=detail)
-        status = "running" if await _tmux_alive(new_name) else "down"
-        return {"ok": True, "session": {"name": new_name, "workdir": current[1], "status": status}}
-    except HTTPException:
-        raise
-    except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=str(e))
+    return await v2_cc2_rename(name, request)
 
 
-def _resolve_ccsess() -> str | None:
-    """找既有的 `ccsess`。找不到回 None → 呼叫端走原生實作。
-
-    解析順序(由明示到慣例):
-      1. `CCSESS_BIN` env —— 自己指定的優先,指到不存在的檔就當沒有。
-      2. `~/.local/bin/ccsess` —— 維護者機器上的那支。
-      3. `PATH` 上的 `ccsess`。
-    """
-    env = os.environ.get("CCSESS_BIN")
-    if env:
-        p = os.path.expanduser(env)
-        return p if os.access(p, os.X_OK) else None
-    legacy = os.path.expanduser("~/.local/bin/ccsess")
-    if os.access(legacy, os.X_OK):
-        return legacy
-    return shutil.which("ccsess")
-
-
-# ── 原生 CC session 管理(不依賴 ccsess)──────────────────────────────────
+# ⚠️ P6(2026-12-22):**原生 spawn 層**整個刪了 —— `_cc_spawn_flags`、
+# `_cc_cli_version`、`_cc_hook_events_to_install`、`_cc_native_hooks`、
+# `_cc_native_claude_cmd`、`_cc_native_trust_unblock`、`_cc_native_launch`、
+# `_cc_native`、`_resolve_ccsess`、`_run_ccsess`,以及 `_CC_PANE_SHELL` /
+# `_CC_MAX_APPEND_PROMPT` 那幾個只服務它的常數。
 #
-# 為什麼存在:bridge 建立 Claude Code session 一律 shell out 到
-# `~/.local/bin/ccsess` —— 一支 1216 行的 zsh,**只存在維護者的機器上**
-# (不在 repo、不在安裝腳本、不在 DMG)。照官網流程裝完的人從手機建 session
-# 一律 502。
+# 那一層做的是「在 tmux 裡起一個 `claude` 行程」:組 launch flags、寫
+# `settings.json` 的 hooks、繞過首次信任提示、必要時退回維護者的 `ccsess` CLI。
+# cc2 的 session 是 **bridge 行程內的 SDK client**,沒有行程要 spawn、
+# 沒有 pane 要開。
 #
-# 曾經考慮把那支腳本收進公開 repo,查下去發現不必:
+# ⚠️ 一個**保留**的鄰居,別一起掃掉:`_pretrust_claude_dir` ——
+# `cc_session_create` 與 `app_delegation_create` 都還在用(新 workdir 的首次信任)。
 #
-#  · `sessions.conf` 的讀寫 bridge **本來就有自己的一套**
-#    (`_cc_conf_rows` / `_cc_conf_upsert` / `_cc_conf_backup`)——
-#    `register` 這個動詞呼叫出去做,等於同一份名單有兩個寫者。
-#  · 那支腳本的厚度是**維護者個人多 session 艦隊**用的(park/wake、壓縮接力包、
-#    開機自癒、auth 卡住發 TG 通知)。bridge 只用到六個動詞,每一個都是
-#    「寫 conf」或「兩行 tmux」。
-#  · 它最關鍵的兩段邏輯(spawn flags 映射、hooks 寫入)**本來就是 Python**,
-#    只是內嵌在 zsh 裡。搬進 bridge 是回家,不是重寫。
+# pin 那幾支(`_cc_pin_name` / `_cc_write_model_pin` / `_cc_read_pin`,以及
+# `_CC_MODEL_PIN_DIR` / `_CC_REMOTE_PIN_DIR` / `_CC_STRICT_MCP_DIR` /
+# `_CC_ARCHIVE_DIR` 這組常數)**也刪了** —— 查證過:真正還在讀 model pin 的是
+# `_cc_read_spawn_config`,它自己拼路徑(`~/.config/ccsess/model/<name>`),
+# 不經過這些 wrapper;cc2 的 RC 與 spawn 設定走 cc_sdk 自己的
+# `~/.config/ccsess/spawn/<name>.json` 與 `CCSESS_SECRET_DIR`。
+# 換句話說,刪掉的是沒人呼叫的那層殼,不是那組檔案。
 #
-# 所以策略是**優先用既有的 ccsess,沒有就走這裡**(見 `_run_ccsess`):
-# 維護者的機器行為零變化,其他人也能用,而且沒有任何私人腳本進公開 repo。
-
-_CC_PANE_SHELL = os.environ.get("CCSESS_PANE_SHELL", "/bin/bash")
-_CC_HOOK_URL = os.environ.get(
-    "CCSESS_HOOK_URL", "http://127.0.0.1:8081/ccsessions/_hook")
-_CC_MODEL_PIN_DIR = os.path.expanduser("~/.config/ccsess/model")
-_CC_REMOTE_PIN_DIR = os.path.expanduser("~/.config/ccsess/remote-control")
-_CC_STRICT_MCP_DIR = os.path.expanduser("~/.config/ccsess/strict-mcp")
-_CC_ARCHIVE_DIR = os.path.expanduser("~/.local/share/ccsess/archive")
-
-# `claude --help` 實測(2.1.207)。permission-mode 比 bridge 自己的白名單多一個
-# `dontAsk` —— 對 CLI 有效的值就不該在這裡被擋掉。
-_CC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-_CC_PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions",
-                        "manual", "dontAsk", "plan")
-_CC_MAX_APPEND_PROMPT = 8000      # send-keys 是逐字打進 pane,超長 prompt 不走這條
-
-
-def _cc_pin_name(name: str) -> str:
-    """pin 檔名的消毒規則,必須與 `_cc_write_remote_control_pin` 一致。"""
-    return re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-
-
-def _cc_write_model_pin(name: str, model: str) -> None:
-    """落 model pin(= 現用/下次 spawn 要帶的模型)。
-
-    live `/model` 切換成功後要更新它,否則 status 讀到的還是 spawn 時的舊值
-    (2026-11-02:app 設定面板模型 picker 不亮的另一半)—— 而且順帶讓
-    session 重啟後沿用使用者選的模型,不彈回 spawn 預設。寫失敗留痕不炸:
-    pin 只是個優化,掉了下次切換會補回。"""
-    try:
-        os.makedirs(_CC_MODEL_PIN_DIR, exist_ok=True)
-        with open(os.path.join(_CC_MODEL_PIN_DIR, _cc_pin_name(name)),
-                  "w", encoding="utf-8") as f:
-            f.write((model or "").strip() + "\n")
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_write_model_pin", _exc, expected=True)
-
-
-def _cc_read_pin(directory: str, name: str) -> str:
-    """讀一個 pin 檔;沒設定就回空字串。
-
-    「檔案不存在」是**預期**的(大多數 session 沒有 model/remote pin),安靜
-    跳過;其他錯(權限、編碼、壞掉的符號連結)要留痕 —— 那種失敗會讓 session
-    少掉一個旗標而完全看不出原因。repo 的 `test_robustness_pack` 守門就是在
-    擋「吞掉例外又不留痕」,它抓到了這裡的第一版寫法。
-    """
-    path = os.path.join(directory, _cc_pin_name(name))
-    try:
-        with open(path, encoding="utf-8") as f:
-            return f.read().strip()
-    except FileNotFoundError:
-        return ""
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_read_pin", _exc, expected=True)
-        return ""
-
-
-def _cc_spawn_flags(name: str, model_done: bool) -> list[str]:
-    """把 bridge 自己寫的 spawn pin(JSON)映射成 claude 的 argv。
-
-    規則逐條照搬 ccsess 的 `spawn_pin_flags`,包含它的寬容姿態:
-    **任何看不懂的值都只跳過那一項,絕不擋住啟動** —— 一個打錯的 effort
-    不該讓使用者連 session 都開不起來。
-    """
-    path = os.path.join(CCSESS_SPAWN_DIR, name + ".json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            cfg = json.load(f)
-    except FileNotFoundError:
-        return []
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_spawn_flags.load", _exc, expected=True)
-        return []
-    if not isinstance(cfg, dict):
-        _log_event("cc_spawn_flags_ignored", session=name, why="not_an_object")
-        return []
-
-    def text(key):
-        v = cfg.get(key)
-        return v.strip() or None if isinstance(v, str) else None
-
-    argv: list[str] = []
-    if not model_done:
-        m = text("model")
-        if m:
-            argv += ["--model", m]
-
-    e = cfg.get("effort")
-    if e is not None:
-        e = str(e).strip()
-        if e in _CC_EFFORTS:
-            argv += ["--effort", e]
-        else:
-            _log_event("cc_spawn_flag_skipped", session=name, field="effort", value=e)
-
-    pm = cfg.get("permission_mode")
-    if pm is not None:
-        pm = str(pm).strip()
-        if pm in _CC_PERMISSION_MODES:
-            argv += ["--permission-mode", pm]
-        else:
-            _log_event("cc_spawn_flag_skipped", session=name,
-                       field="permission_mode", value=pm)
-
-    # --max-budget-usd / --fallback-model 官方註明只在 --print 生效;實測互動
-    # TUI 會接受而不報錯,所以照傳,讓 pin 的意圖完整保留給支援它的版本。
-    b = cfg.get("max_budget_usd")
-    if b is not None:
-        if isinstance(b, bool) or not isinstance(b, (int, float)) \
-                or not math.isfinite(b) or b <= 0:
-            _log_event("cc_spawn_flag_skipped", session=name, field="max_budget_usd")
-        else:
-            argv += ["--max-budget-usd",
-                     ("%.4f" % float(b)).rstrip("0").rstrip(".") or "0"]
-
-    fb = text("fallback_model")
-    if fb:
-        argv += ["--fallback-model", fb]
-
-    ap = cfg.get("append_system_prompt")
-    if isinstance(ap, str) and ap.strip():
-        if len(ap) > _CC_MAX_APPEND_PROMPT:
-            _log_event("cc_spawn_flag_skipped", session=name,
-                       field="append_system_prompt", length=len(ap))
-        else:
-            argv += ["--append-system-prompt", ap]
-    return argv
-
-
-_CC_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
-
-
-def _cc_cli_version() -> tuple | None:
-    """這台 `claude` 的版本 tuple(例:(2, 1, 337));解不出來回 None。
-    一個行程只解一次 —— CLI 不會在行程生命週期內換版。
-
-    官方安裝器把 `claude` 做成指向 `~/.local/share/claude/versions/<version>`
-    的 symlink,版本就在路徑裡 —— 一次 realpath 就夠。
-
-    **刻意不 fork `claude --version` 當退路**,兩個理由:
-      ‧ `_cc_native_hooks` 是同步函式、跑在 event loop 上,實測一次 fork 要
-        0.25 秒(fix/debt-eventloop-remnants 那條線正在清這類阻塞);
-      ‧ 裸 `subprocess.*` 是本 repo 棘輪(scripts/ratchet)擋死的新債。
-    解不出來的安裝佈局(例如 npm global)就回 None,呼叫端保守走舊的兩個
-    hook —— 少一道終止訊號,但第一刀與第二刀都不依賴它,行為等於修前。
-    """
-    if _CC_CLI_VERSION_CACHE:
-        return _CC_CLI_VERSION_CACHE[0]
-    parsed = None
-    try:
-        m = _CC_VERSION_RE.match(os.path.basename(os.path.realpath(CLAUDE_BIN)))
-        parsed = tuple(int(g) for g in m.groups()) if m else None
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_cli_version", _exc, expected=True)
-        parsed = None
-    _CC_CLI_VERSION_CACHE.append(parsed)
-    return parsed
-
-
-def _cc_hook_events_to_install() -> tuple:
-    """要寫進使用者 settings.json 的 hook 事件名。
-
-    `StopFailure` / `Interrupt` 只在確認 CLI 認得時才裝 —— 理由見
-    `_CC_EXTRA_HOOK_MIN_VERSION` 的註解(不認得的事件名會讓整個 hooks 物件
-    的 schema 檢查掛掉,連本來好的那兩個一起賠進去)。版本問不到就保守走舊的。
-    """
-    ver = _cc_cli_version()
-    if ver and ver >= _CC_EXTRA_HOOK_MIN_VERSION:
-        return _CC_TRACKED_HOOK_EVENTS
-    return ("UserPromptSubmit", "Stop")
-
-
-def _cc_native_hooks(workdir: str) -> None:
-    """把回合追蹤用的 hook 併進 `<workdir>/.claude/settings.json`。
-
-    這不是選配:app 的回合追蹤、審核流程都靠 `/ccsessions/_hook` 收事件。
-    少了它 session 開得起來,但「現在跑到哪」會永遠停住 —— 又一種安靜的壞。
-
-    裝哪些事件見 `_cc_hook_events_to_install`:起手 UserPromptSubmit + Stop,
-    CLI 夠新再補 StopFailure(API 錯誤結束的那一輪**取代** Stop 發)與
-    Interrupt —— 只裝 Stop 會對這兩類結束瞎掉,那正是 2026-12-06 機主回報
-    「回覆中卡十分鐘」的 hook 側根因。
-
-    合併而不是覆寫:那個檔案是**使用者的**,裡面可能有他自己的 hook 與設定。
-    壞 JSON 一律不動(寧可沒有 hook,也不要把人家的設定檔寫壞)。
-    """
-    wd = workdir if os.path.isdir(workdir) else os.path.expanduser("~")
-    path = os.path.join(wd, ".claude", "settings.json")
-    cmd = (f"curl -s --max-time 2 -X POST {_CC_HOOK_URL} "
-           "-H 'Content-Type: application/json' -d @- >/dev/null 2>&1 || true")
-    data: dict = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            loaded = json.load(f)
-        if not isinstance(loaded, dict):
-            _log_event("cc_hooks_skipped", path=path, why="root_not_object")
-            return
-        data = loaded
-    except FileNotFoundError:
-        pass
-    except Exception as _exc:  # noqa: BLE001 — 壞 JSON:不碰
-        _log_exc("cc_native_hooks.read", _exc, expected=True)
-        return
-
-    hooks = data.setdefault("hooks", {})
-    if not isinstance(hooks, dict):
-        _log_event("cc_hooks_skipped", path=path, why="hooks_not_object")
-        return
-    entry = {"hooks": [{"type": "command", "command": cmd}]}
-    changed = False
-    for event in _cc_hook_events_to_install():
-        lst = hooks.setdefault(event, [])
-        if not isinstance(lst, list):
-            _log_event("cc_hooks_skipped", path=path, why=f"{event}_not_list")
-            return
-        # 已經有一條指向同一個 URL 的就不重複加(重跑 ensure 不該越疊越多)。
-        if any(_CC_HOOK_URL in json.dumps(h, ensure_ascii=False) for h in lst):
-            continue
-        lst.append(entry)
-        changed = True
-    if not changed:
-        return
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)          # 換檔而不是就地改寫:中途失敗不留半截
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_native_hooks.write", _exc, expected=True)
-
-
-def _cc_native_claude_cmd(workdir: str, name: str) -> str:
-    """組出要 send-keys 進 pane 的那一行 claude 啟動指令。"""
-    _cc_native_hooks(workdir)
-    argv: list[str] = [CLAUDE_BIN]
-
-    model = _cc_read_pin(_CC_MODEL_PIN_DIR, name)
-    if model:
-        argv += ["--model", model]
-    if os.path.exists(os.path.join(_CC_STRICT_MCP_DIR, _cc_pin_name(name))):
-        argv.append("--strict-mcp-config")
-    remote = _cc_read_pin(_CC_REMOTE_PIN_DIR, name)
-    if remote:
-        log_dir = os.path.expanduser("~/.local/share/ccsess/logs")
-        os.makedirs(log_dir, exist_ok=True)
-        argv += ["--remote-control", remote,
-                 "--debug-file", os.path.join(log_dir,
-                                              f"remote-control-{_cc_pin_name(name)}.log")]
-    argv += _cc_spawn_flags(name, model_done=bool(model))
-
-    line = " ".join(shlex.quote(a) for a in argv)
-
-    # BYO API key:值只在 pane 裡就地 `$(cat ...)` 展開成該程序的環境變數 ——
-    # 不進 argv(ps 看不到)、不進 log、scrollback 也只看得到路徑。
-    secret = os.path.join(CCSESS_SECRET_DIR, name)
-    if os.path.isfile(secret) and os.path.getsize(secret) > 0:
-        line = f'ANTHROPIC_API_KEY="$(cat {shlex.quote(secret)})" ' + line
-        _log_event("cc_spawn_byo_key", session=name)
-    return line
-
-
-async def _cc_native_trust_unblock(name: str, workdir: str) -> None:
-    """Claude Code 在新 workdir 第一次啟動會卡在「Yes, I trust this folder」。
-
-    對 bridge 來說那看起來像 session 死掉:程序活著,但歷史與輸入都不前進。
-    只對**使用者自己登記過的 workdir**(就是這條 session 的 dir)自動確認,
-    不對任意路徑按 —— 自動回答「我信任這個資料夾」是安全決定,範圍只能窄。
-    """
-    for _ in range(30):
-        await asyncio.sleep(1)
-        rc, pane, _ = await _tmux_run("capture-pane", "-p", "-t", f"={name}:")
-        if rc != 0:
-            return
-        if "trust" in pane.lower() and "folder" in pane.lower():
-            await _tmux_run("send-keys", "-t", f"={name}:", "Enter")
-            _log_event("cc_trust_prompt_confirmed", session=name, workdir=workdir)
-            return
-        if pane.strip():
-            # 畫面已經有別的東西(TUI 起來了)→ 沒有信任提示要處理。
-            return
-
-
-async def _cc_native_launch(name: str, workdir: str) -> None:
-    _require_tmux()
-    wd = workdir if os.path.isdir(workdir) else os.path.expanduser("~")
-    rc, _, err = await _tmux_run("new-session", "-d", "-s", name, "-c", wd,
-                                 _CC_PANE_SHELL, "--noprofile", "--norc")
-    if rc != 0:
-        raise http_err(502, "TMUX_FAILED", "tmux new-session failed", err[:300])
-    # 用 send-keys 啟動而不是把 claude 當 pane 指令:claude 退出時 pane 會回到
-    # shell,自癒才看得出「session 在、但 claude 死了」。
-    cmd = _cc_native_claude_cmd(wd, name)
-    rc, _, err = await _tmux_run("send-keys", "-t", f"={name}:", cmd, "Enter")
-    if rc != 0:
-        raise http_err(502, "TMUX_FAILED", "tmux send-keys failed", err[:300])
-    _log_event("cc_native_launched", session=name, workdir=wd)
-    asyncio.create_task(_cc_native_trust_unblock(name, wd))
-
-
-async def _cc_native(verb: str, *rest) -> str:
-    """ccsess 的原生替身。只實作 bridge 真正用到的那幾個動詞。"""
-    if verb in ("new", "register"):
-        name = rest[0] if rest else ""
-        workdir = rest[1] if len(rest) > 1 else os.path.expanduser("~")
-        if not name:
-            raise http_err(400, "BAD_REQUEST", "session name required", "")
-        # 同 workdir 防呆:兩條 CC session 共用一個目錄會因為 `claude --continue`
-        # 按 workdir 接續而**互搶同一條對話歷史**(2026-07-12 實害)。
-        for n, wd, _en in _cc_conf_rows():
-            if n != name and wd and os.path.abspath(wd) == os.path.abspath(workdir):
-                raise http_err(409, "WORKDIR_TAKEN",
-                               f"workdir already used by session '{n}'",
-                               "同一個目錄給兩條 session 會互搶對話歷史;"
-                               "換個目錄,或先封存舊的那條。")
-        # 先確認 tmux 在,**再**動設定檔:否則缺 tmux 時名單已登記、session 卻起不來,
-        # 之後每次 ensure 都在失敗重試。
-        if verb == "new":
-            _require_tmux()
-        _cc_conf_backup()
-        _cc_conf_upsert(name, workdir, "1")
-        if len(rest) > 2 and rest[2]:
-            _cc_write_model_pin(name, str(rest[2]))
-        if verb == "new":
-            await _cc_native_launch(name, workdir)
-        return ""
-
-    if verb == "enable":
-        name = rest[0]
-        row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-        if not row:
-            raise http_err(404, "SESSION_NOT_FOUND", f"no such session '{name}'", "")
-        _cc_conf_backup()
-        _cc_conf_upsert(name, row[1], "1")
-        return ""
-
-    if verb == "ensure":
-        started = []
-        for n, wd, en in _cc_conf_rows():
-            if en != "1":
-                continue
-            rc, _, _ = await _tmux_run("has-session", "-t", f"={n}")
-            if rc == 0:
-                continue
-            try:
-                await _cc_native_launch(n, wd)
-                started.append(n)
-            except Exception as _exc:  # noqa: BLE001 — 一條起不來不該擋住其他條
-                _log_exc("cc_native_ensure", _exc, expected=True)
-        return "\n".join(started)
-
-    if verb == "archive":
-        name = rest[0]
-        # 先存 scrollback 再殺 —— 反過來就什麼都留不下。
-        try:
-            os.makedirs(_CC_ARCHIVE_DIR, exist_ok=True)
-            rc, pane, _ = await _tmux_run("capture-pane", "-p", "-S", "-10000",
-                                          "-t", f"={name}:")
-            if rc == 0 and pane:
-                stamp = time.strftime("%Y%m%d-%H%M%S")
-                with open(os.path.join(_CC_ARCHIVE_DIR,
-                                       f"{_cc_pin_name(name)}-{stamp}.log"),
-                          "w", encoding="utf-8") as f:
-                    f.write(pane)
-        except Exception as _exc:  # noqa: BLE001 — 存不下也要能封存
-            _log_exc("cc_native_archive.scrollback", _exc, expected=True)
-        await _tmux_run("kill-session", "-t", f"={name}")
-        row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-        if row:
-            _cc_conf_backup()
-            _cc_conf_upsert(name, row[1], "0")
-        return ""
-
-    if verb == "login":
-        name = rest[0]
-        rc, _, _ = await _tmux_run("has-session", "-t", f"={name}")
-        if rc != 0:
-            raise http_err(409, "SESSION_NOT_RUNNING",
-                           "session not running",
-                           "這條 session 沒在跑,先啟動它再登入。")
-        await _tmux_run("send-keys", "-t", f"={name}:", "/login", "Enter")
-        return "login sent"
-
-    raise http_err(501, "CCSESS_VERB_UNSUPPORTED",
-                   f"native ccsess does not implement '{verb}'",
-                   f"原生實作只支援 new/register/enable/ensure/archive/login;"
-                   f"需要 '{verb}' 的話請安裝 ccsess 並用 CCSESS_BIN 指定。")
-
-
-async def _run_ccsess(*args):
-    """跑 ccsess 的一個動詞 —— 有那支腳本就用它,沒有就走原生實作。
-
-    順序是刻意的:**維護者機器上的 `~/.local/bin/ccsess` 優先**。那支腳本
-    累積了很多現場硬化(park/wake、壓縮接力包、auth 卡住通知),他的工作流
-    依賴它,不該因為 bridge 多了原生路徑就被換掉。其他人沒有那支腳本,走
-    原生,只做 app 真正需要的六個動詞。
-    """
-    exe = _resolve_ccsess()
-    if not exe:
-        return await _cc_native(*args)
-    p = await asyncio.create_subprocess_exec(
-        exe, *args,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        out, err = await asyncio.wait_for(p.communicate(), 30)
-    except asyncio.TimeoutError:
-        try:
-            p.kill()
-        except ProcessLookupError:
-            pass
-        _log_event("ccsess_timeout", args=" ".join(str(a) for a in args[:3]))
-        raise http_err(502, "TMUX_FAILED", "ccsess timed out", "ccsess timed out (30s)")
-    if p.returncode != 0:
-        detail = (err or out or b"ccsess failed").decode("utf-8", "replace")[:300]
-        raise http_err(502, "TMUX_FAILED", "ccsess failed", detail)
-    return (out or b"").decode("utf-8", "replace")
+# ⚠️ 已知落差(照實記):`_cc_native_hooks` 是唯一會把 `/ccsessions/_hook` 的
+# hook 設定寫進 workdir 的地方。它隨這一刀走,所以**新 workdir 不會自動裝
+# hook** —— 不過這個落差在 P6 之前就存在了(cc2 的建立路徑本來就沒呼叫它),
+# 不是這一刀造成的。hook 端點本身還在線上。
 
 
 @app.post("/ccsessions/{name}/archive")
 async def cc_session_archive(name: str, request: Request):
-    """Archive a Claude Code session (saves scrollback, kills tmux, disables), or
-    unarchive it when the body has {"archived": false} (re-enable + relaunch)."""
+    """封存 / 解除封存一條 Claude Code session。
+
+    P6 之後只剩 cc2:封存就是 registry 的一個旗標,沒有 tmux 要殺、
+    也沒有 scrollback 要存。
+    """
     _check_auth(request)
-    try:
-        body = await request.json()
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_session_archive", _exc, expected=True)
-        body = {}
-    # cc2 後端:封存只是 registry 的旗標,沒有 tmux 要殺、沒有 scrollback 要存
-    if _cc_backend(name) == "cc2":
-        return await v2_cc2_archive(name, request)
-    if body.get("archived") is False:
-        await _run_ccsess("enable", name)
-        await _run_ccsess("ensure")          # relaunch the now-enabled session
-        return {"ok": True, "archived": False}
-    await _run_ccsess("archive", name)
-    return {"ok": True, "archived": True}
-
-
-_CC_COMPRESS_RUNNING: dict = {}   # name -> started_ts(防重複點;compress 要跑數分鐘)
+    if _cc_backend(name) != "cc2":
+        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
+    return await v2_cc2_archive(name, request)
 
 
 @app.post("/ccsessions/{name}/compress")
 async def cc_session_compress(name: str, request: Request):
-    """使用者主動觸發 `ccsess compress <name>`(自建工具:壓接力包落盤 → 清
-    context → 重啟接回)。跑數分鐘,故 fire-and-forget:立即回 started,
-    進度由 session 重啟本身呈現(app 端 status 會看到斷線→回來)。"""
+    """壓縮(= 清 context)。P6 之後只剩 cc2 的結構化 compact。
+
+    退役掉的是 `ccsess compress`:那支要跑數分鐘(壓接力包落盤 → 清 context →
+    重啟 tmux 接回),所以舊路徑是 fire-and-forget + 15 分鐘防重複點。SDK 這邊
+    是同步呼叫 `/compact`,沒有重啟、也沒有那段離線窗,整套節流跟著退役。
+    """
     _check_auth(request)
-    if _cc_backend(name) == "cc2":
-        return await v2_cc2_compact(name, request)
-    if not any(row[0] == name for row in _cc_conf_rows()):
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    now = time.time()
-    started = _CC_COMPRESS_RUNNING.get(name, 0)
-    if started and now - started < 900:
-        raise http_err(409, "COMPRESS_RUNNING",
-                       f"{name} 壓縮已在進行({int(now - started)}s 前啟動)")
-    _CC_COMPRESS_RUNNING[name] = now
-
-    async def _run():
-        try:
-            p = await asyncio.create_subprocess_exec(
-                os.path.expanduser("~/.local/bin/ccsess"), "compress", name,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            out, _ = await asyncio.wait_for(p.communicate(), 1200)
-            _log_event("cc_compress_done", session=name, rc=p.returncode,
-                       tail=(out or b"").decode("utf-8", "replace")[-200:])
-        except Exception as e:  # noqa: BLE001
-            _log_event("cc_compress_failed", session=name,
-                       error=type(e).__name__, error_message=str(e)[:160])
-        finally:
-            _CC_COMPRESS_RUNNING.pop(name, None)
-
-    task = asyncio.get_running_loop().create_task(_run())
-    _BG_TASKS.add(task)
-    task.add_done_callback(_BG_TASKS.discard)
-    return {"ok": True, "session": name, "action": "compress", "started": True,
-            "message": f"已啟動 {name} 壓縮(接力包→清 context→重啟),session 會短暫離線再回來"}
+    return await v2_cc2_compact(name, request)
 
 
 @app.post("/ccsessions/{name}/login")
 async def cc_session_login(name: str, request: Request):
-    """Open Claude Code's official login flow for a managed session.
+    """登入流程。
 
-    This endpoint is intentionally user initiated. It does not rotate tokens,
-    switch providers, or fall back to an API key; `ccsess login` owns the tmux
-    recovery needed to put `/login` into the correct Claude TUI.
+    P6 之後這支永遠回 409:它原本做的事是 `ccsess login` —— 把 `/login` 打進
+    **正確的那個 Claude TUI**,整套機制建立在 tmux pane 上。SDK 後端沒有 pane,
+    登入由 CLI 自己的憑證(`claude setup-token` / OAuth)負責。
+    回 409 而不是拿掉路由:app 舊版按下去才會看到可行動的說明,而不是一個
+    404「session 不存在」的誤導。
     """
     _check_auth(request)
-    if not any(row[0] == name for row in _cc_conf_rows()):
-        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    out = (await _run_ccsess("login", name)).strip()
-    return {
-        "ok": True,
-        "session": name,
-        "action": "login",
-        "message": out or f"已在 {name} 開啟登入流程",
-    }
+    raise http_err(409, "CC2_LOGIN_UNSUPPORTED",
+                   "SDK 後端沒有可以打字的 TUI;請在主機上用 "
+                   "`claude setup-token` 或官方登入流程完成授權。")
 
 
 def _pretrust_claude_dir(path: str):
@@ -20895,20 +19992,6 @@ def _pretrust_claude_dir(path: str):
         pass
 
 
-async def _cc_wait_ready(name: str, timeout: float = 12.0):
-    """Poll until the new session's Claude TUI is actually up, so the app opens a
-    live session instead of flashing offline while it boots."""
-    deadline = asyncio.get_event_loop().time() + timeout
-    while asyncio.get_event_loop().time() < deadline:
-        if await _tmux_alive(name):
-            _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-            pane = pane.lower()
-            if "for shortcuts" in pane or "esc to interrupt" in pane or "❯" in pane:
-                return True
-        await asyncio.sleep(0.6)
-    return False
-
-
 def _pocket_lane_bindings() -> dict:
     try:
         with open(POCKET_AGENT_LANES, encoding="utf-8") as f:
@@ -20921,11 +20004,17 @@ def _pocket_lane_bindings() -> dict:
         return {}
 
 
-def _pocket_lane_note(provider: str, tmux_name: str, native_id: str, cwd: str,
+def _pocket_lane_note(provider: str, lane_ref: str, native_id: str, cwd: str,
                       title: str = "") -> None:
+    """記下「Pocket 的這個 provider 分頁目前綁哪一條原生對話」。
+
+    ⚠️ 磁碟上的鍵仍叫 `tmux`(P6 之後裝的是 cc2 的 session 名,不是 tmux
+    session)—— 這份 JSON 與 `/app/v1/agent-lanes` 的回應形狀是 app 在讀的,
+    改鍵名會讓舊版 app 讀不到綁定。要改名請連 app 一起改。
+    """
     d = _pocket_lane_bindings()
     d[provider] = {
-        "tmux": tmux_name,
+        "tmux": lane_ref,
         "native_id": native_id,
         "cwd": cwd,
         "title": title,
@@ -20939,7 +20028,7 @@ def _pocket_lane_note(provider: str, tmux_name: str, native_id: str, cwd: str,
         os.replace(tmp, POCKET_AGENT_LANES)
     except Exception as e:  # noqa: BLE001
         _log_event("pocket_lane_bindings_write_failed",
-                   provider=provider, tmux=tmux_name, error=str(e)[:160])
+                   provider=provider, tmux=lane_ref, error=str(e)[:160])
 
 
 def _pocket_existing_dir(raw: str | None, fallback: str = HOME_ROOT) -> str:
@@ -20954,27 +20043,6 @@ def _pocket_existing_dir(raw: str | None, fallback: str = HOME_ROOT) -> str:
                    f"workdir missing: {raw or fallback or '(none)'}")
 
 
-async def _pocket_tmux_replace(name: str, cwd: str, argv: list[str]) -> None:
-    if await _tmux_alive(name):
-        rc, _, err = await _tmux_run("kill-session", "-t", name)
-        if rc != 0:
-            raise http_err(502, "TMUX_FAILED", "tmux kill-session failed",
-                           (err or "tmux kill-session failed")[:200])
-    rc, _, err = await _tmux_run("new-session", "-d", "-s", name, "-c", cwd, *argv)
-    if rc != 0:
-        raise http_err(502, "TMUX_FAILED", "tmux new-session failed",
-                       (err or "tmux new-session failed")[:200])
-    # Keep the lane visible/re-attachable even after the app disconnects or the
-    # agent exits, matching the manual `codex-current` recovery setup.
-    await _tmux_run("set-option", "-t", name, "remain-on-exit", "on")
-    await _tmux_run("set-option", "-t", name, "destroy-unattached", "off")
-    _PANE_CACHE.pop(name, None)
-    # 標題快取也要一起丟:這裡是**同名換了一條新 session**,留著的舊標題(例如
-    # 前一條還停在 spinner 前綴)會被 `_cc_busy_verdict` 當成新 session 的忙碌
-    # 訊號 —— 快取只能存在同一條 session 的生命週期內。
-    _CC_TITLE_CACHE.pop(name, None)
-
-
 async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
     sid = str(body.get("session_id") or body.get("sessionId")
               or body.get("sid") or "").strip()
@@ -20985,14 +20053,20 @@ async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
                 or body.get("title") or source_name or "").strip()
 
     if source_name:
-        row = next((r for r in _cc_conf_rows() if r[0] == source_name), None)
-        if row:
-            cwd = cwd or row[1]
-            jsonl = await _cc_session_jsonl(source_name, row[1])
-            head_sid, head_title = _cc_session_head(jsonl)
+        # ⚠️ P6(2026-12-22):來源從 ccsess 設定檔改查 cc2 registry。補 sid 的
+        # 方式不變 —— 讀那條 session 自己的 transcript 檔頭(app 常常只送得出
+        # 名字,sid 要我們自己認)。
+        sess = cc_sdk.registry().get(source_name) if cc_sdk.enabled() else None
+        if sess is not None:
+            cwd = cwd or (sess.workdir or "")
             if not _cc_valid_sid(sid):
+                sid = sess.sdk_session_id or sid
+            if not _cc_valid_sid(sid):
+                head_sid, head_title = _cc_session_head(
+                    cc_sdk.transcript_path(sess))
                 sid = head_sid or sid
-            title = title or head_title or source_name
+                title = title or head_title or source_name
+            title = title or source_name
 
     if not _cc_valid_sid(sid):
         raise http_err(409, "SESSION_ID_MISSING",
@@ -21008,99 +20082,60 @@ async def _pocket_selected_cc(body: dict) -> tuple[str, str, str, str]:
     return sid, cwd, title, source_name
 
 
-async def _pocket_bind_cc_source(name: str, sid: str, cwd: str,
-                                 title: str) -> dict:
-    """Bind Pocket to an existing ccsess without replacing its remote control.
+async def _pocket_activate_cc_lane(body: dict) -> dict:
+    """把 Pocket 的 CC 分頁綁到一條**原生 Claude 對話**(sid)。
 
-    A live Claude App session is already the single owner of its transcript.
-    Pocket controls that same tmux pane; cloning the sid into `pocket-cc` would
-    archive the original remote-control card and create two transcript writers.
+    P6(2026-12-22)之前:在既有的具名 tmux 上原地重啟
+    `claude --resume <sid> --remote-control <name>`,好讓 Claude App 那張遙控卡
+    繼續活著;沒有來源名字時退到固定的 `pocket-cc` lane。那整套建立在 pane、
+    remote-control pin 與 `_pocket_tmux_replace` 上。
+
+    現在:**接成一條 cc2 session** —— 同一份 transcript、同一個 workdir,
+    bridge 自己是唯一寫入者。
+
+    ⚠️ 已知落差(不是這一刀造成的,但這一刀讓它變成唯一狀態):Agent SDK
+    **不吃 `--remote-control`**,所以「官方 Claude App 與 Pocket 同時看同一條、
+    互相接手」在這條路上做不到。RC 接手是另一條待辦,不要在這裡假裝它還在。
+
+    雙寫防護照舊:同一條 transcript 不准有第二個寫入者 ——
+      · 名字已經在 registry 且指向**別的** sid → 409(與舊的
+        `SOURCE_SESSION_CHANGED` 同碼,app 的處理不用改)
+      · sid 正被另一個 claude 行程持有 → 409 SESSION_HELD
     """
-    # 12-21 遷移殭屍案:persona/gateway 重啟或 lane 消失時會對名下所有來源
-    # 重綁;名字遷到 cc2 之後,這裡的「不在就生 tmux」會把同一條對話再開一個
-    # CLI(雙寫 transcript),且撞名規則 tmux 優先,cc2 路由被整個蓋掉。
-    # cc2-backed 的名字一律拒絕 tmux 重綁,呼叫端改走卡片流 claude_code:{name}。
-    if cc_sdk.registry().get(name) is not None:
-        raise http_err(409, "SOURCE_IS_CC2",
-                       "此 session 已遷移到 cc2,不再有 tmux lane",
-                       f"{name} is cc2-backed; use claude_code:{name}")
-    _cc_write_remote_control_pin(name)
-    running = await _tmux_alive(name)
-    status = "running"
-    if running:
-        current_sid = await _cc_pane_session_id(name)
-        if current_sid and current_sid != sid:
+    sid, cwd, title, source_name = await _pocket_selected_cc(body)
+    if not cc_sdk.enabled():
+        raise http_err(409, "CC_SDK_DISABLED",
+                       "cc2 provider 未啟用(需 CC_SDK_PROVIDER=1)")
+    base = re.sub(r"[^A-Za-z0-9_-]", "-", source_name).strip("-")[:64]
+    name = base or f"hist-{sid[:8]}"
+    reg = cc_sdk.registry()
+    sess = reg.get(name)
+    if sess is not None:
+        if sess.sdk_session_id and sess.sdk_session_id != sid:
             raise http_err(409, "SOURCE_SESSION_CHANGED",
                            "Claude session changed; refresh and reconnect",
                            f"{name} now points at a different session id")
-        if not await _cc_pane_has_remote_control(name):
-            _CC_HOOK_STATE.pop(name, None)
-            _CC_SID_CACHE.pop(name, None)
-            _CC_SID_PINS.pop(name, None)
-            await _pocket_tmux_replace(name, cwd, _cc_remote_resume_argv(name, sid))
-            ready = await _cc_wait_ready(name)
-            status = "running" if ready else "starting"
+        if not sess.sdk_session_id:
+            sess.sdk_session_id = sid
+        if cwd and not sess.workdir:
+            sess.workdir = cwd
     else:
-        _CC_HOOK_STATE.pop(name, None)
-        _CC_SID_CACHE.pop(name, None)
-        _CC_SID_PINS.pop(name, None)
-        await _pocket_tmux_replace(name, cwd, _cc_remote_resume_argv(name, sid))
-        ready = await _cc_wait_ready(name)
-        status = "running" if ready else "starting"
-
-    await _cc_register_explicit_resume(name, cwd)
-    _cc_write_resume_pin(name, sid)
-    _cc_cache_sid(name, sid, pin=True)
-    _cc_mark_app_owned(name)
+        # 不准接**正被別人持有**的那條(終端機開著的 claude、別的 bridge)——
+        # SDK/CLI 都沒有檔案鎖,兩個寫入者會讓 transcript 的父子鏈分岔。
+        if sid in cc_sdk._live_session_ids():
+            raise http_err(409, "SESSION_HELD",
+                           "這條對話正被另一個 claude 行程持有;等它結束再接")
+        sess = reg.ensure(name, workdir=cwd)
+        sess.sdk_session_id = sid
+        sess._seed_history()              # 畫面一進去就有上下文
+        sess._upsert_resume_hint_card()
+    reg.save()
     _pocket_lane_note("claude_code", name, sid, cwd, title)
-    _log_event("pocket_cc_source_bound", tmux=name,
+    _log_event("pocket_cc_source_bound", session=name,
                native_hash=_short_hash(sid), cwd_hash=_short_hash(cwd),
-               reused=running)
-    return {"name": name, "workdir": cwd, "status": status,
-            "sessionId": sid, "sessionTitle": title or None}
-
-
-async def _pocket_activate_cc_lane(body: dict) -> dict:
-    sid, cwd, title, source_name = await _pocket_selected_cc(body)
-    if source_name and source_name != POCKET_CC_TMUX:
-        return await _pocket_bind_cc_source(source_name, sid, cwd, title)
-
-    lane = POCKET_CC_TMUX
-    _cc_write_remote_control_pin(lane)
-    if await _tmux_alive(lane):
-        current_sid = await _cc_pane_session_id(lane)
-        if current_sid == sid:
-            status = "running"
-            if not await _cc_pane_has_remote_control(lane):
-                _CC_HOOK_STATE.pop(lane, None)
-                _CC_SID_CACHE.pop(lane, None)
-                _CC_SID_PINS.pop(lane, None)
-                await _pocket_tmux_replace(lane, cwd, _cc_remote_resume_argv(lane, sid))
-                ready = await _cc_wait_ready(lane)
-                status = "running" if ready else "starting"
-            await _cc_register_explicit_resume(lane, cwd)
-            _cc_write_resume_pin(lane, sid)
-            _cc_cache_sid(lane, sid, pin=True)
-            _cc_mark_app_owned(lane)
-            _pocket_lane_note("claude_code", lane, sid, cwd, title)
-            return {"name": lane, "workdir": cwd, "status": status,
-                    "sessionId": sid, "sessionTitle": title or None}
-
-    _CC_HOOK_STATE.pop(lane, None)
-    _CC_SID_CACHE.pop(lane, None)
-    _CC_SID_PINS.pop(lane, None)
-    await _pocket_tmux_replace(lane, cwd, _cc_remote_resume_argv(lane, sid))
-    await _cc_register_explicit_resume(lane, cwd)
-    _cc_write_resume_pin(lane, sid)
-    _cc_cache_sid(lane, sid, pin=True)
-    _cc_mark_app_owned(lane)
-    ready = await _cc_wait_ready(lane)
-    _pocket_lane_note("claude_code", lane, sid, cwd, title)
-
-    _log_event("pocket_lane_activate", provider="claude_code",
-               tmux=lane, native_hash=_short_hash(sid), cwd_hash=_short_hash(cwd))
-    return {"name": lane, "workdir": cwd,
-            "status": "running" if ready else "starting",
+               backend="cc2")
+    return {"name": name, "workdir": sess.workdir or cwd,
+            "status": "running" if sess.client is not None else "starting",
             "sessionId": sid, "sessionTitle": title or None}
 
 
@@ -21129,10 +20164,11 @@ async def _pocket_activate_cx_lane(body: dict) -> dict:
 async def app_agent_lane_activate(provider: str, request: Request):
     """Bind Pocket's provider page to a native session.
 
-    Claude Code reuses an existing named tmux in place so the Claude App remote
-    control remains alive. A fixed `pocket-cc` fallback is created only for a
-    history sid with no live/source session name. Codex keeps the existing
-    app-server control path without spawning a competing CLI process.
+    Claude Code:P6(2026-12-22)之前是「就地重啟具名 tmux、保住 Claude App 的
+    remote control」,沒有來源名字時退到固定的 `pocket-cc` lane。現在改成綁成
+    一條 **cc2 session**(同一份 transcript、bridge 是唯一寫入者)。
+    回應裡的 `tmux` 鍵因此裝的是 cc2 的 session 名 —— 鍵名為了相容舊 app 保留。
+    Codex 照舊只記邏輯綁定,不另外長一個會跟 app-server 搶同一條 thread 的 CLI。
     """
     _check_auth(request)
     body = await _json_body(request)
@@ -21174,50 +20210,14 @@ async def cc_session_create(request: Request):
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"cannot create workdir: {e}")
     _pretrust_claude_dir(wd)
-    # ── 階段 4 分流 ──────────────────────────────────────────────────────
+    # workdir 的四道檢查(必須在 home 底下、不能是 home 本身、自動建目錄、
+    # pretrust)刻意留在分流**之前** —— 它們與後端無關,任何新 session 都該過。
     #
-    # 擺在這裡(workdir 驗證**之後**)是刻意的:「必須在 home 底下」、「不能是
-    # home 本身」、自動建目錄、pretrust —— 這些檢查對兩個後端都該做,
-    # cc2 不該因為走新路就少掉一層防呆。
-    #
-    # **命名空間互斥**(規格 §4 規則 1):名字已存在於**任一**後端就 409。
-    # 兩邊是獨立命名空間(tmux 來自 ccsess 設定檔、cc2 來自自己的 registry),
-    # 從源頭擋住撞名,比事後在列表/解析三處各自去重可靠。
+    # 名字已存在就 409(P6 之前這裡還要跨兩個命名空間檢查,現在只剩一個)。
     if _cc_backend(name):
         raise http_err(409, "SESSION_EXISTS",
                        f"session {name} 已存在(後端:{_cc_backend(name)})")
-    if _cc_new_backend() == "cc2":
-        return await _cc_create_via_cc2(name, wd, body, request)
-    # P0 派工分級(2026-07-10):model 參數對應 ccsess 的 per-session model
-    # pin(`ccsess model <name> <model>`),讓企劃/大局思考類任務可指定旗艦
-    # 模型、機械性任務指定輕量模型,不必全域切換 delegation.model。
-    # spawn config(設計 §2.1):派互動 cc session 時套的 launch 配置。
-    # config.model 覆寫舊的 body.model;其餘 flags 落 ccsess pin(companion
-    # 端 honor)。api_key 落 0600 secret 檔。舊 app 不帶 config → 完全照舊。
-    try:
-        spawn_cfg = _spawn_config_validate(body.get("config"), "cc")
-    except SpawnConfigError as e:
-        raise HTTPException(status_code=400, detail=e.detail)
-    cc_model = (spawn_cfg.get("model") or body.get("model") or "").strip()
-    if cc_model:
-        spawn_cfg = {**spawn_cfg, "model": cc_model}
-    # 戶政(藍圖 §3.1):配額前檢在真正 spawn 之前——超額就地 429,不留孤兒。
-    reg_parent, reg_cls, reg_purpose = _registry_spawn_fields(body, default_cls="task")
-    _registry_precheck_or_429(reg_parent, reg_cls)
-    _cc_write_remote_control_pin(name)
-    redacted = _cc_write_spawn_pins(name, spawn_cfg) if spawn_cfg else {}
-    if redacted:
-        _log_event("cc_spawn_config", session=name, **redacted)
-    new_args = ["new", name, wd] + ([cc_model] if cc_model else [])
-    await _run_ccsess(*new_args)
-    _cc_mark_app_owned(name)   # 這條是 app 開的 → 只有它的審核會進 app(見 _cc_approval_watcher)
-    ready = await _cc_wait_ready(name)
-    _registry_register(f"claude_code:{name}", provider="claude_code", name=name,
-                       purpose=reg_purpose, cls=reg_cls, parent=reg_parent)
-    return {"ok": True, "session": {"name": name, "workdir": wd,
-                                    "status": "running" if ready else "starting",
-                                    "model": cc_model or None,
-                                    "spawn_config": _spawn_config_public(spawn_cfg)}}
+    return await _cc_create_via_cc2(name, wd, body, request)
 
 
 @app.put("/app/v1/owned-cc-sessions")
@@ -21242,14 +20242,16 @@ async def cc_set_app_owned(request: Request):
             s = s.split(":", 1)[1]
         if s and s not in seen:
             seen.add(s); clean.append(s)
-    try:
-        os.makedirs(os.path.dirname(APP_OWNED_CC), exist_ok=True)
-        with open(APP_OWNED_CC, "w") as f:
-            f.write("".join(x + "\n" for x in clean))
-    except Exception as e:  # noqa: BLE001
-        raise http_err(500, "WRITE_FAILED", f"could not write app-owned list: {e}")
-    _log_event("cc_app_owned_set", count=len(clean))
-    return {"ok": True, "count": len(clean), "names": clean}
+    # ⚠️ P6(2026-12-22):這份名單不再落盤。它唯一的用途是算「哪些 session 的
+    # TUI 確認框該被外送成審核」(`_cc_approval_scope_names`),而 cc2 的審批
+    # 一律由 SDK 主動回呼 —— 每一筆都是真的、都要送,沒有作用域這回事。
+    #
+    # **路由刻意保留**:舊版 app 開 CC session 時會打這支,收 404 會在畫面上
+    # 冒出錯誤。但也**不假裝存了** —— 回應明寫 `stored: False`,不要讓下一個
+    # 查為什麼名單是空的人以為是寫檔失敗。
+    _log_event("cc_app_owned_set_noop", count=len(clean))
+    return {"ok": True, "count": len(clean), "names": clean, "stored": False,
+            "note": "app-owned 名單在 P6 退役;cc2 的審批一律外送"}
 
 
 _CC_STREAM_TAIL_WINDOWS = (262_144, 4_194_304, 16_777_216)
@@ -21282,14 +20284,17 @@ def _cc_tail_lines_and_size(jsonl: str, replay: int):
 
 @app.get("/ccsessions/{name}/stream")
 async def cc_session_stream(name: str, request: Request, replay: int = 80):
-    """Live transcript of a ccsess session: replay the recent tail of its
+    """Live transcript of a CC session: replay the recent tail of its
     Claude Code jsonl, then follow it in real time (OpenAI-style SSE so the app
-    reuses its chat stream parser)."""
+    reuses its chat stream parser).
+
+    讀的是 transcript 檔,與後端是 tmux 還是 SDK 無關 —— P6 只換掉「名字 →
+    工作目錄」的來源(ccsess 設定檔 → cc2 registry)。
+    """
     _check_auth(request)
-    row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-    if not row:
+    workdir = _cc_workdir(name)
+    if not workdir:
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    workdir = row[1]
     cid = "ccsess-" + uuid.uuid4().hex[:16]
 
     def chunk(delta, finish=None):
@@ -21388,17 +20393,12 @@ async def cc_session_history(name: str, request: Request, offset: int = 0, limit
     """A page of older transcript events for scroll-back: the `limit` events that
     end `offset` events from the newest. `more` is true if older events remain."""
     _check_auth(request)
-    row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-    if row:
-        jsonl = await _cc_session_jsonl(name, row[1])
-    elif _cc_backend(name) == "cc2":
-        # cc2 後端:**共用同一個格式化器**。兩條路徑的 transcript 是同一種
-        # jsonl,所以只要給對路徑,回應自動是 `{text, more}` 這個 app 已經在吃
-        # 的形狀 —— 不必為 cc2 另寫一套翻頁(對照 `/app/v2/cc2/{name}/history`
-        # 回的是 `{messages,…}`,那是 cc2 的原生面,形狀不同)。
-        jsonl = cc_sdk.transcript_path(cc_sdk.registry().get(name))
-    else:
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
+    # **共用同一個格式化器**:回應是 `{text, more}` 這個 app 已經在吃的形狀
+    # ——不必為 cc2 另寫一套翻頁(對照 `/app/v2/cc2/{name}/history` 回的是
+    # `{messages,…}`,那是 cc2 的原生面,形狀不同)。
+    jsonl = cc_sdk.transcript_path(cc_sdk.registry().get(name))
     if not jsonl or not os.path.exists(jsonl):
         return {"text": "", "more": False}
     try:
@@ -21525,1335 +20525,179 @@ async def cc_history_transcript(sid: str, request: Request, limit: int = 200):
 
 @app.post("/cchistory/{sid}/resume")
 async def cc_history_resume(sid: str, request: Request):
-    """Resume a past session: `claude --resume <id>` in a new tmux session at
-    the session's own cwd, registered in CCSESS_CONF → it becomes a normal live
-    ccsession the app can talk to immediately. Returns its name."""
+    """把過去那條對話接回成一條活的 CC session,回它的名字。
+
+    P6(2026-12-22)之後接回的是 **cc2**:內核直接用
+    `v2_cc2_resume_history`(戶政、名稱規則、`_live_session_ids` 的持有者檢查
+    都在它裡面),這裡只負責取一個不撞名的名字、把回應翻回 app 既有的
+    `{ok, name, cwd}` 形狀 —— 不複製那些檢查,複製就會漂移。
+
+    退役掉的是「開一個新 tmux session 跑 `claude --resume <id>`、寫進
+    CCSESS_CONF、再落一份 `~/.config/ccsess/resume/<name>` pin」那整條路。
+    """
     _check_auth(request)
-    try:
-        body = await request.json()
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_history_resume", _exc, expected=True)
-        body = {}
-    path = _cchist_find(sid)
-    if not path:
-        raise HTTPException(status_code=404, detail="unknown history session")
-    meta = _cchist_meta(path) or {}
-    cwd = meta.get("cwd") or ""
-    if not cwd or not os.path.isdir(cwd):
-        raise HTTPException(status_code=409, detail=f"workdir missing: {cwd or '(none)'}")
-    # Unique tmux/conf name (user-suggested or cc-<id8>), never clobbering.
-    base = re.sub(r"[^A-Za-z0-9_-]", "-", (body.get("name") or "").strip()) or f"cc-{sid[:8]}"
-    existing = {r[0] for r in _cc_conf_rows()}
+    body = await _json_body(request)
+    base = re.sub(r"[^A-Za-z0-9_-]", "-", (body.get("name") or "").strip()) \
+        or f"cc-{sid[:8]}"
+    # 不撞名(cc2 的 registry 是現在唯一的命名空間)。
     name, i = base, 2
-    while name in existing or await _tmux_alive(name):
+    while _cc_backend(name):
         name, i = f"{base}-{i}", i + 1
-    _cc_write_remote_control_pin(name)
-    rc, _, err = await _tmux_run("new-session", "-d", "-s", name, "-c", cwd,
-                                 *_cc_remote_resume_argv(name, sid))
-    if rc != 0:
-        raise http_err(502, "TMUX_FAILED", "tmux new-session failed",
-                       (err or "tmux new-session failed")[:200])
-    # conf 單一寫者:走 ccsess register(內含 conf 鎖),不再直接 append ——
-    # 裸 append 會被 ccsess 端 mktemp+mv 全檔重寫蓋掉,或讓 rename 讀到半新不舊。
-    await _cc_register_explicit_resume(name, cwd)
-    # 精準 resume pin:這條 session 是明確 --resume <sid> 起的,直接落 pin,
-    # 重開機後 ensure 走 --resume 接回同一條對話(不再靠 --continue 猜目錄)。
+    out = await v2_cc2_resume_history(sid, _BodyShim(request, {"name": name}))
+    _log_event("cc_history_resume", session_id=sid, name=name,
+               cwd=out.get("workdir") or "")
+    return {"ok": True, "name": name, "cwd": out.get("workdir") or ""}
+
+
+async def _cc2_input_core(name: str, session_id: str, body: dict) -> dict:
+    """cc2 輸入核心 —— v1 `/ccsessions/{name}/input` 與 v2 統一路由共用。
+
+    `name` = cc2 session 名,`session_id` = 回傳要回填的對外 id(v1 給
+    `cc2:{name}`,v2 給呼叫端原本那個,例如 `claude_code:{name}`)。
+    兩條路共用一支是**硬需求**:冪等閘門與附件轉存各寫一份,就是 10-25
+    「重複泡泡」那類事故的種子。
+
+    忙碌 → 排隊(turn end 後 drain,同 CX pending_inputs 語意);turn 本體與
+    卡片流全在 cc_sdk.py,這裡只做驗證與轉發。
+    """
+    content = (body.get("content") or body.get("text") or "").strip()
+    attachments = body.get("attachments") or []
+    sess = cc_sdk.registry().get(name)
+    # 附件轉發 —— 與 tmux CC(`_cc_input_core_locked`)同一套:存到本機、
+    # 語音先轉寫成文字、其餘把 on-disk 路徑接進訊息(Claude Code 的 Read
+    # 讀得了檔案、也看得懂圖),並把帶 path 的 metadata 餵進 input.accepted
+    # 卡,app 才顯示得出縮圖而不是「來源已失效」。
+    # 原本 cc2 一律 400 拒收,而附件是 Pocket 的主要輸入方式之一。
+    att_meta: list = []
+    if attachments:
+        _att_guard(attachments)
+        stt_lang = str(body.get("stt_lang") or "").strip()
+        saved: list[str] = []
+        voice_lines: list[str] = []
+        for a in attachments:
+            path = _save_attachment(a, (a or {}).get("filename") or "file")
+            if not path:
+                continue
+            if (a or {}).get("kind") == "audio":
+                t = await asyncio.to_thread(_transcribe, path, "", stt_lang)
+                if t:
+                    voice_lines.append(t)
+            else:
+                saved.append(path)
+                meta = {"path": path, "available": True}
+                for k in ("kind", "filename", "mime"):
+                    if (a or {}).get(k) not in (None, ""):
+                        meta[k] = a.get(k)
+                att_meta.append(meta)
+        if voice_lines:
+            content = (content + " " + " ".join(voice_lines)).strip()
+        if saved:
+            refs = " ".join(saved)
+            content = (content
+                       + f"  [附件已存到本機,請用 Read 讀取/檢視: {refs}]").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="empty")
+    # client_id 冪等閘門 —— 與 tmux CC(`_cc_input_core`)、CX、persona 同一套。
+    # cc2 原本收了 client_id 卻只拿去餵卡片:手機換網的瞬間新舊兩條連線各送
+    # 一次,就是**重複執行一次指令**(cc2 能跑 shell,比重複顯示嚴重得多)。
+    # tmux 那邊 2026-10-25 已修,cc2 漏了;而 cc2 現在還是 team worker 的
+    # 預設 provider(CC_DEFAULT_PROVIDER),風險是實際存在的。
+    cid = str(body.get("client_id") or "").strip()
+    entry, prior = await _cc_input_claim(f"cc2:{name}", cid)
+    if prior is not None:
+        _log_event("cc2_input_deduped", session=name, client_id=cid[:16])
+        return await _cc_input_replay(prior)
     try:
-        pdir = os.path.expanduser("~/.config/ccsess/resume")
-        os.makedirs(pdir, exist_ok=True)
-        tmp = os.path.join(pdir, name + ".tmp")
-        with open(tmp, "w") as f:
-            f.write(sid + "\n")
-        os.replace(tmp, os.path.join(pdir, name))
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_history_resume#2", _exc, expected=True)
-        pass
-    _log_event("cc_history_resume", session_id=sid, name=name, cwd=cwd)
-    return {"ok": True, "name": name, "cwd": cwd}
+        res = await sess.submit(content, attachments=att_meta, client_id=cid)
+    except BaseException:
+        _cc_input_release(entry)   # 失敗要放掉,否則重試被自己擋一個 TTL
+        raise
+    out = {"ok": True, "session_id": session_id, "accepted": True, **res}
+    if att_meta:
+        out["attachments"] = len(att_meta)
+    _cc_input_settle(entry, out)
+    return out
 
 
 @app.post("/ccsessions/{name}/input")
 async def cc_session_input(name: str, request: Request):
-    """Type a line into the live Claude Code session (tmux send-keys), exactly
-    as if you SSH-attached and typed it. Sent literally, then Enter."""
+    """送一則訊息給這條 Claude Code session。
+
+    P6(2026-12-22)之前是「把字貼進 tmux pane 再按 Enter」—— 和 SSH 進去手打
+    逐字相同。SDK 後端沒有 pane,改成 `sess.submit()`:忙碌時排隊,turn 結束
+    後 drain(同 CX pending_inputs 語意)。
+
+    與 v2 `/app/v2/sessions/{id}/input` 走**同一支核心**,冪等閘門(client_id)
+    與附件轉存都在那裡 —— 兩條路不准各寫一份(那正是 10-25 重複泡泡與
+    12-06 假忙碌兩案的共同形狀)。
+    """
     _check_auth(request)
-    if not any(r[0] == name for r in _cc_conf_rows()):
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    body = await request.json()
-    return await _cc_input_core(name, body)
+    body = await _json_body(request)
+    return await _cc2_input_core(name, f"cc2:{name}", body)
 
 
-async def _cc_input_core(name: str, body: dict) -> dict:
-    """cc 輸入的**冪等外殼** — v1 `/ccsessions/{name}/input` 與 v2 統一路由共用。
-
-    帶 client_id 的重複請求不再貼第二次字進 TUI,改回放第一次的結果。
-    沒帶 client_id 的呼叫端維持原行為(不擋)—— 去重要有鍵才做得到。
-
-    為什麼需要(2026-10-25 機主實機):同一則訊息送出兩次,畫面兩顆一樣的泡泡。
-    bridge 日誌實證同一則 POST 來自**兩個不同來源位址**(tailnet 與 IPv6 公網
-    各一次)—— 人在移動、手機換網的瞬間新舊兩條連線各送了一次。persona 與 CX
-    早就有這層閘門(`_APP_TURN_INFLIGHT` / `_CX_INPUT_INFLIGHT`),CC 一直沒有:
-    它收了 client_id 卻只拿去餵卡片。CC 的送出是「貼進 live TUI 再按 Enter」,
-    重送就是**重複執行一次指令**,比重複顯示嚴重得多。
-    """
-    client_id = str(body.get("client_id") or "").strip()
-    entry, prior = await _cc_input_claim(name, client_id)
-    if prior is not None:
-        _log_event("cc_input_deduped", session=name, client_id=client_id[:16])
-        return await _cc_input_replay(prior)
-    if entry is None:
-        return await _cc_input_core_locked(name, body)   # 沒帶鍵:原行為
-    try:
-        result = await _cc_input_core_locked(name, body)
-    except BaseException:
-        # 失敗一定要釋放 —— `_cc_paste_text` 本來就會用 409 要求 app 重送,
-        # 不放掉 claim 的話那個「請重送」會被自己擋整整一個 TTL。
-        _cc_input_release(entry)
-        raise
-    _cc_input_settle(entry, result)
-    return result
-
-
-async def _cc_input_core_locked(name: str, body: dict) -> dict:
-    """cc 輸入核心 — 附件轉存＋語音轉寫＋tmux bracketed paste。
-    冪等由外殼 `_cc_input_core` 負責,這裡只管真正把字送進去。"""
-    _registry_call_safe("touch", f"claude_code:{name}")   # 戶政:活動記帳
-    text = (body.get("text") or body.get("content") or "").strip()
-    client_id = str(body.get("client_id") or "").strip()
-    _att_guard(body.get("attachments"))   # 修復單「附件限制」:直送口件數閥
-    # Relay layer (like the persona attachment path): persist any attachments and
-    # inject their on-disk paths into the typed line. Claude Code can Read files
-    # (and sees images natively), so a bare path is enough — no vision pre-pass.
-    # Audio attachments are transcribed (voice message → typed command).
-    saved = []
-    att_meta = []
-    voice_lines = []
-    # app 的介面語言(v2 input 的 `stt_lang`)優先於 STT_LANG_DEFAULT —— 介面切
-    # 英文時語音就該用英文辨識,不能被機主的預設鎖成中文。沒帶就落兜底。
-    stt_lang = str(body.get("stt_lang") or "")
-    for a in (body.get("attachments") or []):
-        path = _save_attachment(a, a.get("filename") or "file")
-        if not path:
-            continue
-        if a.get("kind") == "audio":
-            t = await asyncio.to_thread(_transcribe, path, "", stt_lang)
-            if t:
-                voice_lines.append(t)
-        else:
-            saved.append(path)
-            # 附件 metadata 帶上真實 on-disk 路徑(比照人格 _persona_prepare_turn),
-            # input.accepted 卡片才有可載來源 → app 走 /file?path= 顯示圖片,不再
-            # 「來源已失效」。原本傳 _input_attachment_summary 會把 path 剝光(keep-list
-            # 只有 kind/filename/mime),CC 卡片因此拿不到來源。
-            meta = {"path": path, "available": True}
-            for k in ("kind", "filename", "mime"):
-                if a.get(k) not in (None, ""):
-                    meta[k] = a.get(k)
-            att_meta.append(meta)
-    if voice_lines:
-        text = (text + " " + " ".join(voice_lines)).strip()
-    visible_text = text
-    if saved:
-        # SINGLE-LINE reference (no embedded newlines — a newline in send-keys/
-        # paste submits the prompt early). Claude Code's Read tool handles image
-        # files too, so a bare path is enough.
-        refs = " ".join(saved)
-        text = (text + f"  [附件已存到本機,請用 Read 讀取/檢視: {refs}]").strip()
-    if not text:
-        raise HTTPException(status_code=400, detail="empty")
-    receipt = await _cc_paste_text(name, text)
-    _cc_feed_input_accepted(name, client_id, visible_text, att_meta,
-                            typed_text=text)
-    # 排隊空窗回音:輸入落地「當下」就發 status 事件,不等 transcript digest。
-    # session 若正忙上一輪,pane 不會立即轉 busy,舊行為是 app 一路顯示
-    # 「待命」直到真正接手(可能好幾分鐘)——使用者看起來就是沒反應。
-    # follower 在 queued 寬限內不以 idle 蓋掉;真 busy 一出現即交還正常路徑。
-    store = _cc_card_store(name)
-    store.dispatch_pending = True
-    store.dispatch_started_at = time.time()
-    store.dispatch_card_seq = max(store.card_seq.values(), default=store.seq)
-    store.queued_until = time.time() + _CC_QUEUED_GRACE_SECS
-    store.set_status({"busy": True, "mode": None, "prompt": None,
-                      "phase": "queued", "label": "已排入佇列,等待接手…"})
-    # delivery 語意(2026-07-28):200 不再一律等於「已送達」。
-    #   accepted — 已經確認被 CLI 收走並開跑
-    #   queued   — CLI 收下但還在忙上一輪(或我們無法在預算內確認)→ app 顯示
-    #              排隊態,等 transcript 回顯才轉「已送達」
-    # 「沒被收下」在 _cc_paste_text 就已丟 409 CC_INPUT_NOT_ACCEPTED,走不到這。
-    return {"ok": True,
-            "delivery": receipt.get("delivery", "accepted"),
-            "confirmed": bool(receipt.get("confirmed")),
-            "enter_retries": receipt.get("attempts", 0)}
-
-
-async def _tmux_run_stdin(args: list, data: bytes,
-                          timeout: float = _TMUX_TIMEOUT):
-    """同 _tmux_run,但把 data 餵進 stdin(load-buffer 用)。"""
-    try:
-        p = await asyncio.create_subprocess_exec(
-            TMUX_BIN, *args,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    except (FileNotFoundError, PermissionError):
-        _tmux_missing_note()
-        return 127, "", "tmux not installed"
-    try:
-        out, err = await asyncio.wait_for(p.communicate(input=data), timeout)
-    except asyncio.TimeoutError:
-        try:
-            p.kill()
-        except ProcessLookupError:
-            pass
-        _log_event("tmux_timeout", args=" ".join(str(a) for a in args[:4]),
-                   timeout_s=timeout)
-        return 124, "", "tmux timed out"
-    return (p.returncode,
-            (out or b"").decode("utf-8", "replace"),
-            (err or b"").decode("utf-8", "replace").strip())
-
-
-# ── CC 送出驗證(2026-07-28 靜默掉訊息事故)────────────────────────────────
-# 現場:CLI 正在跑工具(pane 顯示 spinner + `100% context used`),Pocket 送出的
-# 那句話停在 `❯` 輸入框裡沒送出,bridge 卻回了 200 —— app 顯示「已送達」,
-# 訊息實際永遠不會被處理。比 UI 錯亂嚴重:使用者不知道要重送。
+# ⚠️ P6(2026-12-22)這裡整層刪掉了:`_cc_input_core`(冪等外殼)、
+# `_cc_paste_text`(貼進 pane + 驗證真的被收下)、`_cc_verify_submitted`、
+# `_cc_force_clear_composer`、`_cc_ghostless_pane`、`_cc_console_pane`、
+# `_tmux_run_stdin`,以及整組 composer/shell-mode/survey-overlay 偵測。
 #
-# 根因不在「沒有驗證」(2026-07-14 已經加了回讀重試),而在**驗證是 fail-open**:
-#   1) `pane.rfind("❯") < 0` 直接當成功。畫面重繪、overlay 蓋住、輸入框被
-#      擠出可視區時看不到提示符 —— 「看不到輸入框」是未知,不是成功。
-#   2) 用「輸入框裡看不到我們的字」單一快照當成功。但 CLI 忙碌時貼上的字有
-#      可能還沒被 render 出來(PTY 還沒被讀走),此時輸入框當然是空的 ——
-#      這正是現場那筆「0 次 cc_paste_enter_retry 就回 200」的來源。
-#      **不能用「沒看到」證明送出**,要先看到字真的出現過,再看到它離開。
-#   3) 子字串比對對空白/換行敏感:Claude Code 的輸入框用 U+00A0 當提示符後
-#      的間隔,長句在 80 欄會折行,兩者都會讓 probe 對不上 → 假清空。
-# 另外多路徑併發送出(app 的 drainNext + 離線補送 + 使用者手動)會交錯打進
-# 同一個 pane,C-u/paste/Enter 三步互相插隊 —— 這裡補 per-session 序列化鎖。
-# 第三個標記是 **shell 模式**(輸入以 `!` 開頭時 Claude Code 把提示符從 `❯`
-# 換成 `!`)。2026-10-09 機主回報「在 Pocket 的 CC 分頁貼 ! 開頭的指令一直送
-# 不出去,官方 app 卻正常」—— 真因就在這裡:只認 ❯/› 的話 shell 模式下整段
-# 驗證預算都找不到輸入框,`_cc_verify_submitted` 判 `composer_missing` →
-# 409「CC 現在不在可輸入狀態」,訊息還被 C-u 清掉。實測 pane:
-#   normal → '❯ '            shell → '! echo hello'
-# 用 `!` + U+00A0 而不是裸 `!`:transcript 裡的回顯是普通空格
-# ('! echo hello'),拿裸 `!` 當標記會把回顯誤判成輸入框。
-_CC_COMPOSER_MARKS = ("❯", "›", "!\u00a0")   # \u00a0 寫成逸出序列:裸 NBSP 太容易被編輯器吃掉
-_CC_CONTEXT_FULL_RE = re.compile(r"(?:9[5-9]|100)\s*%\s*context\s+used",
-                                 re.IGNORECASE)
-_CC_VERIFY_BUDGET_SECS = 8.0        # 驗證總預算(手機 POST 可接受的等待上限)
-_CC_VERIFY_SETTLE_SECS = 0.8        # 送 Enter 後先讓 TUI 消化貼上再回讀
-_CC_VERIFY_POLL_SECS = 0.5          # 之後的回讀間隔
-_CC_VERIFY_MAX_ENTER_RETRIES = 4    # 卡住時最多補幾次 Enter
-_CC_PASTE_LOCKS: dict = {}
-
-
-def _cc_paste_lock(name: str) -> asyncio.Lock:
-    """同一個 session 的貼上/送出全序列化 —— 併發打進同一個 pane 會讓
-    C-u(清空)插到別人的 paste 與 Enter 中間,兩則都可能擱淺。"""
-    lock = _CC_PASTE_LOCKS.get(name)
-    if lock is None:
-        lock = asyncio.Lock()
-        _CC_PASTE_LOCKS[name] = lock
-    return lock
-
-
-def _cc_squash(s: str) -> str:
-    """比對用正規化:拿掉所有空白(含 U+00A0)與換行。
-    輸入框把提示符後的間隔畫成 NBSP、長句在 80 欄折行,原字串比對會假性
-    對不上;拿掉空白後「字有沒有還在框裡」才問得準。"""
-    return "".join((s or "").split()).replace(" ", "")
-
-
-def _cc_composer_split(pane: str):
-    """把畫面切成 (提示符以上的內容, 輸入框區域)。找不到提示符時輸入框回
-    **None** —— 呼叫端必須把 None 當「未知」處理,不准當成「已清空 = 已送出」。
-    輸入框在下邊框收尾:框下面還有 statusline / 背景 agent 清單,整段吃進來
-    會讓短訊息(1-3 字)在那些文字裡誤中,判成「還卡在框裡」。"""
-    idx = max(pane.rfind(m) for m in _CC_COMPOSER_MARKS)
-    if idx < 0:
-        lines = pane.splitlines()
-        for i in range(len(lines) - 1, max(-1, len(lines) - 13), -1):
-            if lines[i].lstrip().startswith(">"):    # 舊版 layout 的提示符
-                idx = sum(len(x) + 1 for x in lines[:i])
-                break
-        if idx < 0:
-            return pane, None
-    out = []
-    for ln in pane[idx:].splitlines():
-        s = ln.strip()
-        if out and s and set(s) <= {"─", "-", "═", "━", "│"}:
-            break                                    # 輸入框下邊框 → 收尾
-        out.append(ln)
-    return pane[:idx], "\n".join(out)
-
-
-def _cc_composer_region(pane: str) -> str | None:
-    return _cc_composer_split(pane)[1]
-
-
-def _cc_composer_is_empty(pane: str) -> bool:
-    """輸入框裡除了提示符之外還有沒有字。看不到輸入框時保守回 False
-    (不知道 = 不要當成清乾淨了)。"""
-    region = _cc_composer_region(pane)
-    if region is None:
-        return False
-    body = region
-    for mark in _CC_COMPOSER_MARKS:
-        body = body.replace(mark, "")
-    return not body.strip()
-
-
-def _cc_shell_mode(pane: str) -> bool:
-    """輸入框是不是停在 shell 模式(提示符 `!` 而不是 `\u276f`)。
-
-    用整行開頭比對、而且要求後面是 NBSP —— transcript 裡指令的回顯是
-    `! echo hello`(普通空格),不能當成輸入框。"""
-    region = _cc_composer_region(pane)
-    if not region:
-        return False
-    return region.splitlines()[0].lstrip().startswith("!\u00a0")
-
-
-_CC_SURVEY_MARK = "How is Claude doing this session?"
-
-def _cc_survey_overlay(pane: str) -> bool:
-    """CC 的評分問卷(How is Claude doing?)有沒有蓋住輸入框。
-
-    這個框是 2026-11-13 與 11-15 **兩天內兩次**把機主的 shan-ops 卡死的
-    犯人:它佔走輸入框的位置,bridge 掃不到 composer → 手機端只會說
-    「不在可輸入狀態」,而使用者完全看不到有個框在等按鍵。
-
-    判定刻意用**雙條件**:問卷文字出現在畫面**尾段**、而且輸入框真的
-    不見了。少任何一個都不算 —— 對話內容裡聊到這個 bug 時,transcript
-    會原封不動帶著同一句英文(11-13 的對話就有),單看文字必誤觸。
-    """
-    tail = "\n".join(pane.rstrip().splitlines()[-15:])
-    if _CC_SURVEY_MARK not in tail or "0: Dismiss" not in tail:
-        return False
-    _, region = _cc_composer_split(pane)
-    return region is None
-
-
-def _cc_not_accepted_reason(pane: str) -> str:
-    """文字卡在輸入框時,分辨 CLI 是處在哪種「吃掉 Enter」的狀態。"""
-    if _CC_CONTEXT_FULL_RE.search(pane):
-        return "context_full"
-    if _cc_survey_overlay(pane):
-        return "survey_blocking"
-    if _cc_prompt(pane):
-        return "awaiting_prompt"
-    return "composer_stuck"
-
-
-_CC_NOT_ACCEPTED_HINT = {
-    "context_full": "CC 這條線 context 已滿,先 /compact 或壓縮再送",
-    "awaiting_prompt": "CC 正在等你回覆畫面上的選項,先處理再送",
-    "composer_stuck": "CC 沒有收下這則訊息,請重送",
-    "survey_blocking": "CC 跳出了評分問卷擋住輸入框,自動關閉沒有成功 —— "
-                       "請在那台機器按一下 0 關掉後重送",
-    "composer_missing": "CC 現在不在可輸入狀態(啟動中或有對話框蓋住畫面),"
-                        "處理完再重送",
-    "never_rendered_idle": "CC 沒有收下這則訊息(當時是待命中,收到就會立刻開跑),"
-                           "請重送",
-    "shell_mode_stuck": "CC 的輸入框卡在 shell 模式(提示符是 !),退不出來 —— "
-                        "到那台機器上按一下 Backspace 或 Esc 清掉再送",
-}
-
-# idle 判死前的最後一次機會:Enter 落地到 spinner 畫出來還有幾百毫秒,
-# 驗證預算剛好卡在這個空隙用完時不能就地判死。
-_CC_IDLE_REGRASP_SECS = 1.5
-
-# 退出 shell 模式之後等重畫:0.2s × 5 = 1s 預算(實機一次重畫 ~100-300ms)。
-_CC_SHELL_RESET_POLL_SECS = 0.2
-_CC_SHELL_RESET_POLLS = 5
-# 退出 shell 模式前要先把框清空,折行的殘字一次 C-u 清不完 —— 最多清幾次。
-_CC_SHELL_CLEAR_TRIES = 4
-# 逐字刪的輪數與單輪上限(照輸入框字數算,上限擋住畫面解析異常時的暴走)。
-_CC_CLEAR_ROUNDS = 5
-_CC_CLEAR_MAX_KEYS = 2000
-# 每輪刪完等重畫的秒數逐輪加碼:0.2+0.3+0.4+0.5+0.6 ≈ 2s 總預算。
-# 2026-10-10 實機:滿載(100% context)的 TUI 要消化兩百多顆 BSpace,固定
-# 0.2s × 3 輪不夠 —— 當天 17 筆 cc_composer_clear_failed 多半是「其實刪掉了,
-# 只是回讀到還沒重畫的舊畫面」。加碼等待比加輪數便宜(空框時仍然零成本)。
-_CC_CLEAR_WAIT_STEP_SECS = 0.1
-
-# 輸入框裡的**灰字**(SGR 2 dim)是 Claude Code 記著的「上一則沒送出的草稿」
-# 提示,**不是**框裡真的有字:BSpace 刪不掉(框本來就是空的),而 `capture-pane`
-# 的純文字畫面上它跟真殘字長得一模一樣。
+# 那一整層在解一個 cc2 根本沒有的問題:「字到底有沒有真的進到 TUI」。
+# SDK 的 `sess.submit()` 要嘛回傳、要嘛丟例外,沒有「貼了但 TUI 沒收」這個
+# 中間態 —— `CC_INPUT_NOT_ACCEPTED` / `context_full` 那組 409 因此一起退役。
+# v1 `/ccsessions/{name}/input` 現在走 `_cc2_input_core`(見上面那個路由)。
 #
-# 2026-10-10 機主實害:Pocket-branch 整條線一則都送不進去、重試也沒用。現場
-# `capture-pane -pe` 是 `ESC[39m❯ ESC[2m把 gateway.shan.house 那兩個 preset…`
-# —— 灰的。打一個字進去,整行灰字就被取代(= 框真的是空的);刪掉那個字,
-# 灰字又回來。於是「清框」永遠失敗,而清框失敗一律 409 的新守門把**每一則**
-# 都擋掉了。框線走的是 256 色灰(`38;5;244`)不是 dim,所以只剪 dim 不會把
-# 輸入框的邊界剪掉。
-_CC_DIM_RUN_RE = re.compile(r"\x1b\[2m.*?(?:\x1b\[(?:0|22)m|$)", re.M)
-_CC_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]"
-                         r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+# ⚠️ 冪等閘門(client_id 去重)**不是**跟著一起沒了 —— 它在
+# `_cc2_input_core` 裡。2026-10-25 換網雙送那個病灶還在,別再拔一次。
 
 
-async def _cc_ghostless_pane(name: str) -> str | None:
-    """帶色碼抓一次畫面,**剪掉灰字草稿提示**後回純文字畫面(抓不到回 None)。
-
-    判「輸入框到底空不空」只能用這個視圖 —— 純文字畫面分不出真殘字和灰字。
-    """
-    rc, pane, _ = await _tmux_run("capture-pane", "-pe", "-t", name)
-    if rc or not pane:
-        return None
-    return _CC_ANSI_RE.sub("", _CC_DIM_RUN_RE.sub("", pane))
-
-
-async def _cc_force_clear_composer(name: str, pane: str):
-    """把輸入框清到空,回 (清乾淨了嗎, 最新畫面)。
-
-    2026-10-10 在機主兩條卡死的 session 上實測三種手法:
-      ‧ `C-u`              → 只清游標那一行,**多行殘字清不掉**(FLiPER 連按 6 次無效)
-      ‧ `C-u`+`BSpace` 交替 → 會誤觸自動建議**把字補回來**,越清越多
-      ‧ `BSpace` ×N 逐字刪  → 唯一可靠
-    所以逐字刪:照輸入框目前的字數算次數(多給一點餘裕),重讀畫面確認,
-    最多幾輪、每輪多等一點。空框時**一顆鍵都不送、也不多抓一次畫面**,
-    正常送出零成本。
-
-    看不到輸入框(啟動中的信任對話框、全螢幕 overlay…)時**立刻放棄且不送
-    任何鍵** —— 往對話框裡盲打幾十顆 BSpace 等於替機主亂按。
-    """
-    # 快路徑:純文字畫面就說是空的 → 收工,零 tmux 呼叫。
-    if _cc_composer_is_empty(pane):
-        return True, pane
-    escaped = False
-    for attempt in range(_CC_CLEAR_ROUNDS):
-        # 看起來有殘字 —— 先用剪掉灰字的視圖問一次「是不是其實空的」。
-        # 刪完一輪之後灰字會再冒出來(刪到空就顯示草稿提示),所以**每一輪**
-        # 都要用這個視圖判定,不能只在第一輪問。
-        view = await _cc_ghostless_pane(name)
-        if view is None:
-            view = pane
-        region = _cc_composer_region(view)
-        if region is None:
-            return False, pane
-        if _cc_composer_is_empty(view):
-            return True, pane
-        # 殘字帶路徑時,路徑自動完成選單可能開著:它會把刪掉的字補回來
-        # (越刪越多),選單本身又畫在輸入框裡,怎麼讀都不是空的。先 Escape
-        # 關掉選單再刪。pane 忙的時候不送 —— Escape 會中斷進行中的回合。
-        if not escaped and not _cc_pane_busy(pane):
-            await _tmux_run("send-keys", "-t", name, "Escape")
-            escaped = True
-        n = min(len(region) + 16, _CC_CLEAR_MAX_KEYS)
-        await _tmux_run("send-keys", "-t", name, "-N", str(n), "BSpace")
-        await asyncio.sleep(_CC_SHELL_RESET_POLL_SECS
-                            + attempt * _CC_CLEAR_WAIT_STEP_SECS)
-        pane = await _cc_capture_pane_fresh(name)
-    # 判死前最後一次也要用剪掉灰字的視圖 —— 不然「刪乾淨了但草稿提示冒出來」
-    # 會被判成清不掉,整條線就再也送不進東西(就是上面那筆實害)。
-    final = await _cc_ghostless_pane(name)
-    return _cc_composer_is_empty(final if final is not None else pane), pane
-
-
-async def _cc_verify_submitted(name: str, probes, gen0: int,
-                               pre_pane: str = "") -> dict:
-    """送 Enter 之後回讀 pane,判定貼上的文字**到底有沒有被 CLI 收走**。
-
-    回 {"state": ..., "reason": ..., "attempts": n, "pane": 最後一次畫面}
-      accepted    — 有正面證據:UserPromptSubmit hook 世代跳號 / 文字出現在
-                    輸入框以外(= 已進 transcript)/ 曾經在框裡、現在不在了。
-      stranded    — 補完 Enter 之後文字還卡在輸入框 → 必須回錯誤,不准回 200。
-      stranded/composer_missing — 整段預算裡都看不到輸入框(啟動中的信任
-                    對話框、全螢幕 overlay…)。實測真 CLI 就是這樣:字被打進
-                    看不見的輸入框然後留在那裡。當失敗處理,不當佇列。
-      unconfirmed — 輸入框看得到、也一直是空的,但從沒看到我們的字出現。
-                    既不能證明送出、也沒有擱淺證據(CLI 可能已經收進自己的
-                    佇列)→ 回「已排入佇列、尚未確認」,由 transcript 回顯
-                    收尾,**不謊稱已送達**。
-    """
-    deadline = time.monotonic() + _CC_VERIFY_BUDGET_SECS
-    seen_in_composer = False
-    attempts = 0
-    held_streak = 0
-    pane = ""
-    delay = _CC_VERIFY_SETTLE_SECS
-    if isinstance(probes, str):                      # 舊呼叫法相容
-        probes = [probes]
-    squashed_probes = [q for q in (_cc_squash(p) for p in probes) if q]
-
-    def _seen_in(hay: str) -> bool:
-        """頭尾任一探針出現就算看到(捲動時只有尾巴在畫面上)。"""
-        squashed = _cc_squash(hay)
-        return any(q in squashed for q in squashed_probes)
-    # 重送同一句話時,舊那則的回顯還留在畫面上 —— 拿它當「這次送出了」的
-    # 證據會再度變成假成功。貼上前畫面就有的字一律不計分。
-    stale_echo = bool(squashed_probes) and _seen_in(pre_pane)
-    while True:
-        await asyncio.sleep(delay)
-        delay = _CC_VERIFY_POLL_SECS
-        if _CC_TURN_GEN.get(name, 0) != gen0:
-            # UserPromptSubmit hook 跳號 = CLI 真的收到一則使用者輸入(權威)。
-            return {"state": "accepted", "reason": "turn_started",
-                    "attempts": attempts, "pane": pane}
-        pane = await _cc_capture_pane_fresh(name)
-        body, region = _cc_composer_split(pane)
-        # ① 先看「有沒有被收下」的正面證據,再看「是不是卡住」。
-        # 順序很重要:忙碌中送出時 Claude Code 會把訊息排進自己的佇列並在
-        # 輸入框上方回顯,但輸入框本身有幾百毫秒的清空延遲 —— 先判「卡住」
-        # 就會補 Enter,把同一則訊息**排進佇列兩次**(2026-07-28 真 CLI 實測
-        # 抓到重複)。只要它已經出現在輸入框以外,就是收下了,絕不再補 Enter。
-        # region is None(看不到輸入框)時不採信:分不出那段字是回顯還是被
-        # overlay 蓋住的輸入框殘字。
-        if region is not None and squashed_probes and not stale_echo \
-                and _seen_in(body):
-            return {"state": "accepted", "reason": "echoed_in_pane",
-                    "attempts": attempts, "pane": pane}
-        held = region is not None and _seen_in(region)
-        if held:
-            seen_in_composer = True
-            held_streak += 1
-            # ② 連續兩次都還在框裡才補 Enter:單一快照可能只是 TUI 消化貼上
-            # 的延遲,一看到就補 Enter 同樣會送出兩次。
-            if held_streak < 2 and time.monotonic() < deadline:
-                continue
-            if attempts >= _CC_VERIFY_MAX_ENTER_RETRIES or \
-                    time.monotonic() >= deadline:
-                return {"state": "stranded",
-                        "reason": _cc_not_accepted_reason(pane),
-                        "attempts": attempts, "pane": pane}
-            attempts += 1
-            held_streak = 0
-            # 補 Enter 之前先關掉可能開著的**自動完成選單**(2026-10-09 治本)。
-            #
-            # 機主從 Pocket 送含路徑的指令一直失敗(`composer_stuck`,attempts=4),
-            # 而 `!date` 這種沒有路徑的卻正常 —— 真因是貼上的文字只要結尾是路徑
-            # 片段,Claude Code 就會跳出路徑自動完成的下拉選單,**Enter 被選單吃掉**
-            # (變成「選這一項」而不是「送出」),補幾次都一樣。實機驗證:
-            #   貼 `!ls /private/tmp/claude-502/` → 選單出現 → Enter 無效 ×N
-            #   → Escape 關掉選單 → Enter 立刻送出。
-            # Escape 的安全性也實測過:**沒有選單時按它,輸入框的字原封不動**。
-            # 但 pane 正在跑回合時 Escape = 中斷那個回合,所以只在不忙時送。
-            if not _cc_pane_busy(pane):
-                await _tmux_run("send-keys", "-t", name, "Escape")
-            _log_event("cc_paste_enter_retry", session=name,
-                       probe_chars=sum(len(p) for p in probes), attempt=attempts,
-                       escaped=not _cc_pane_busy(pane))
-            await _tmux_run("send-keys", "-t", name, "Enter")
-            continue
-        held_streak = 0
-        if seen_in_composer:
-            return {"state": "accepted", "reason": "composer_cleared",
-                    "attempts": attempts, "pane": pane}
-        if time.monotonic() >= deadline:
-            if region is None:
-                # 整段預算都看不到輸入框 = TUI 不在可輸入狀態,字很可能被打進
-                # 被蓋住的輸入框裡擱淺(2026-07-28 真 CLI 實測就是這樣)。
-                return {"state": "stranded", "reason": "composer_missing",
-                        "attempts": attempts, "pane": pane}
-            return {"state": "unconfirmed", "reason": "never_rendered",
-                    "attempts": attempts, "pane": pane}
-
-
-# expect_dialog 的輪詢:確認框在 Enter 之後慢一拍才出現,等它最多這麼久。
-# 3.5s 比 cc_session_model 自己的 3.0s 確認框輪詢略長,確保「貼字層先看到框」
-# 不會反而比呼叫端晚。
-_CC_EXPECT_DIALOG_POLL_SECS = 3.5
-_CC_EXPECT_DIALOG_POLL_INTERVAL = 0.3
-
-
-async def _cc_paste_text(name: str, text: str, expect_dialog: bool = False) -> dict:
-    """tmux 貼字唯一原語(B1):bracketed paste,buffer 內容改走 load-buffer
-    stdin——set-buffer 把整段文字放 argv,長貼文/特殊字元踩 exec 邊界就 502,
-    這一整類從此消失。每步 rc/stderr 失敗即進 log(502 先可觀測再談修)。
-
-    送出後一律回讀 pane 驗證(見上方 _cc_verify_submitted):
-      * 卡在輸入框 → 清掉殘字並丟 409 CC_INPUT_NOT_ACCEPTED,**不准回 200**
-      * 確認送出   → {"delivery": "accepted"|"queued", "confirmed": True}
-      * 無法確認 + pane 真的在忙 → {"delivery": "queued", "confirmed": False}
-      * 無法確認 + pane 待命中   → 409(idle 不可能排隊,見下方 idle_recheck)
-    """
-    async with _cc_paste_lock(name):
-        return await _cc_paste_text_locked(name, text, expect_dialog=expect_dialog)
-
-
-async def _cc_console_pane(name: str) -> str:
-    """A familiar-looking prompt isn't proof: target the active pane by ID and verify its foreground job."""
-    rc, info, _ = await _tmux_run("display-message", "-p", "-t", name, "#{pane_id} #{pane_tty}")
-    parts = info.strip().split()
-    if not rc and len(parts) == 2 and re.fullmatch(r"%\d+", parts[0]) and parts[1].startswith("/dev/"):
-        try:
-            rc, out = await _capture_stdout("ps", "-t", parts[1][5:], "-o", "pgid=,tpgid=,command=", timeout=2)
-        except OSError:
-            rc, out = 1, ""
-        if not rc:
-            for line in out.splitlines():
-                p = line.split(None, 2)
-                if len(p) == 3 and p[0].isdigit() and p[0] == p[1] and host_discovery.is_claude_cmdline(p[2]):
-                    return parts[0]
-    raise http_err(403, "SCOPE_FORBIDDEN", "無法確認前景程序是 Claude Code，未送出輸入")
-
-
-async def _cc_paste_text_locked(name: str, text: str, expect_dialog: bool = False) -> dict:
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-
-    # 貼上前先看畫面:CLI 正停在「權限審核」這類選單時,貼進去的字只會變成
-    # 選單裡的垃圾輸入(而且送不出去)—— 與其之後回報擱淺,不如當場擋下並
-    # 告訴使用者要先處理選單。AskUserQuestion(semantic=question)容許自由
-    # 文字作答,放行。busy 中 _cc_prompt 本來就回 None,不影響正常送出。
-    remote = _CONSOLE_CC_INPUT.get()
-    target = await _cc_console_pane(name) if remote else name
-    if remote and (text.lstrip().startswith(("!", "/")) or re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text)):
-        raise http_err(403, "SCOPE_FORBIDDEN", "借用電腦只接受對話文字")
-    pre_pane = await _cc_capture_pane_fresh(target)
-    # 評分問卷自動關閉:按 **單鍵 0、不帶 Enter**(11-13 實機試過,0+Enter
-    # 反而關不掉)。機主已拍板不需要給評分(2026-11-15:「這個壞掉很好笑」)。
-    # 關完重拍畫面再走原流程;關不掉就讓後面的 reason 誠實回報 survey_blocking。
-    if _cc_survey_overlay(pre_pane):
-        await _tmux_run("send-keys", "-t", target, "0")
-        await asyncio.sleep(0.8)
-        pre_pane = await _cc_capture_pane_fresh(target)
-        _log_event("cc_survey_dismissed", session=name,
-                   cleared=not _cc_survey_overlay(pre_pane))
-    pre_prompt = _cc_prompt(pre_pane)
-    if pre_prompt and pre_prompt.get("semantic") != "question":
-        _log_event("cc_input_not_accepted", session=name, reason="awaiting_prompt",
-                   stage="pre_check", text_chars=len(text))
-        raise http_err(409, "CC_INPUT_NOT_ACCEPTED",
-                       "session is waiting on an on-screen prompt",
-                       _CC_NOT_ACCEPTED_HINT["awaiting_prompt"])
-
-    # shell 模式殘留(2026-10-09 機主實害):送過一則 `!` 開頭的指令之後,
-    # 輸入框會**留在** shell 模式,接下來從手機送的普通訊息就被當成 shell
-    # 指令執行掉 —— 使用者打的中文全餵給 zsh(`command not found: 執行了…`),
-    # 訊息根本沒進對話,而 app 那邊看起來只是「送出失敗」。
-    # 送出前先把模式對齊這一則的意圖:要送普通訊息、而框在 shell 模式 →
-    # C-u 清殘字 + BSpace(空框再退一格就離開 shell 模式)。
-    # **刻意不用 Esc** —— Esc 會中斷進行中的回合。
-    if not text.lstrip().startswith("!") and _cc_shell_mode(pre_pane):
-        # ⚠️ 第三層(2026-10-09 機主實害第二輪):**框裡有殘字時退不出去**。
-        # 當時 Pocket-branch 卡著一段折成兩行的舊 `!` 指令,連續 4 次
-        # `cc_shell_mode_reset {recovered: false}` —— 因為 `C-u` 只清一行,
-        # 框沒空 `BSpace` 就只是刪一個字,模式當然退不掉,那條 session 從此
-        # 一則訊息都送不進去。所以要**清到真的空為止**才退。
-        #
-        # 先 Escape:殘字若帶路徑,路徑自動完成選單可能開著,擋住後續按鍵。
-        # (Escape 只在 pane 不忙時送 —— 忙的時候它會中斷回合。)
-        if not _cc_pane_busy(pre_pane):
-            await _tmux_run("send-keys", "-t", name, "Escape")
-        _, pre_pane = await _cc_force_clear_composer(name, pre_pane)
-        await _tmux_run("send-keys", "-t", name, "BSpace")
-        # 退出之後要**等 TUI 重畫完**再判定。2026-10-09 實機:立刻回讀會讀到
-        # 還沒重畫的舊畫面 → recovered=false → 回一個假的 409,使用者看到紅字
-        # 失敗、app 自動重送才成功(功能是對的,但多閃一次錯誤)。輪詢到退出
-        # 為止,預算 1 秒,夠一次重畫還有餘。
-        for _ in range(_CC_SHELL_RESET_POLLS):
-            await asyncio.sleep(_CC_SHELL_RESET_POLL_SECS)
-            pre_pane = await _cc_capture_pane_fresh(name)
-            if not _cc_shell_mode(pre_pane):
-                break
-        _log_event("cc_shell_mode_reset", session=name,
-                   recovered=not _cc_shell_mode(pre_pane))
-        if _cc_shell_mode(pre_pane):
-            # 退不出來就**不准貼** —— 貼下去等於拿使用者的訊息當 shell 指令跑。
-            raise http_err(409, "CC_INPUT_NOT_ACCEPTED",
-                           "composer stuck in shell mode",
-                           _CC_NOT_ACCEPTED_HINT["shell_mode_stuck"])
-
-    # 貼上前**確定輸入框是空的**(2026-10-10 治本)。原本只送一次 C-u 當清場,
-    # 但 C-u 清不掉多行殘字 —— 上一則送失敗留下的字就會跟這一則黏在一起,
-    # 或是把驗證搞糊塗。空框時這一步零成本(不送鍵、不多抓畫面)。
-    cleared, pre_pane = await _cc_force_clear_composer(name, pre_pane)
-    if not cleared:
-        # 清不乾淨就**不准貼**(2026-10-10 機主實害)。原本只記一筆 log 然後
-        # 照樣貼下去,殘字和這一則就黏成一團送出去 —— 當天 log 裡抓到
-        # `!cd …bridge-safe-restart.sh!cd …bridge-safe` 同一條指令黏兩次。
-        # 寧可回 409 讓人處理(app 收到 409 不會自動重送,是標成可重試、等人
-        # 按重試),也不准送出一則機主根本沒打過的話。
-        reason = ("composer_missing" if _cc_composer_region(pre_pane) is None
-                  else _cc_not_accepted_reason(pre_pane))
-        _log_event("cc_composer_clear_failed", session=name, reason=reason,
-                   text_chars=len(text),
-                   composer=_cc_squash(_cc_composer_region(pre_pane) or "")[:120])
-        raise http_err(409, "CC_INPUT_NOT_ACCEPTED",
-                       f"composer still holds earlier text ({reason})",
-                       _CC_NOT_ACCEPTED_HINT[reason])
-
-    gen0 = _CC_TURN_GEN.get(name, 0)
-    buf = "pa-" + uuid.uuid4().hex[:8]
-    try:
-        if remote:
-            await _cc_console_pane(target)
-        rc_clear, _, e_clear = await _tmux_run("send-keys", "-t", target, "C-u")
-        rc_load, _, e_load = await _tmux_run_stdin(
-            ["load-buffer", "-b", buf, "-"],
-            text.encode("utf-8", "replace"))
-        rc_paste, _, e_paste = await _tmux_run("paste-buffer", "-t", target,
-                                               "-b", buf, "-p", "-d")
-        await asyncio.sleep(0.25)                    # let the editor settle
-        if remote:
-            await _cc_console_pane(target)
-        rc_enter, _, e_enter = await _tmux_run("send-keys", "-t", target, "Enter")
-    except HTTPException:
-        raise
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_paste_failed", session=name, text_chars=len(text),
-                   step="exec", error=f"{type(e).__name__}: {str(e)[:160]}")
-        raise HTTPException(status_code=500, detail=str(e))
-    if rc_load or rc_paste or rc_enter:              # don't false-report success
-        _log_event("cc_paste_failed", session=name, text_chars=len(text),
-                   step=("load" if rc_load else "paste" if rc_paste else "enter"),
-                   rc_clear=rc_clear, rc_load=rc_load, rc_paste=rc_paste,
-                   rc_enter=rc_enter,
-                   stderr=(e_load or e_paste or e_enter or "")[:200])
-        detail = (e_load or e_paste or e_enter or "tmux paste failed")[:200]
-        raise http_err(502, "TMUX_FAILED", "tmux paste failed", detail)
-    if rc_clear:
-        _log_event("cc_paste_clear_warn", session=name,
-                   rc=rc_clear, stderr=(e_clear or "")[:120])
-
-    # 頭 + 尾兩個探針(2026-10-10 治本):**長訊息會把輸入框捲動**,畫面上
-    # 只看得到尾巴 —— 只拿前 24 字去找,捲走之後永遠找不到,於是判「字沒卡在
-    # 框裡」,加上 pane 在忙就回 `queued` + 200。機主 07:28 那則(含附件註記
-    # 的長路徑)就是這樣被靜默吞掉:app 顯示「等待背景工作結果…」等到天荒
-    # 地老,訊息其實一直躺在輸入框裡。游標在尾端,所以尾巴一定看得到。
-    probes = [p for p in (text[:24].strip(), text[-24:].strip()) if p]
-    if not probes:
-        return {"delivery": "accepted", "confirmed": False, "attempts": 0}
-    verdict = await _cc_verify_submitted(name, probes, gen0, pre_pane)
-    pane = verdict.get("pane") or ""
-    # `/model`、`/add-dir` 這類 slash 指令一送出就被 CLI 吃掉、換成一個確認框 ——
-    # 字當然不在輸入框裡了,但那不是「沒送進去」,是**成功**。通用驗證看不到字就
-    # 判失敗(stranded/never_rendered),於是呼叫端收到假的 CC_INPUT_NOT_ACCEPTED,
-    # 而且確認框被晾在那裡沒人按(2026-10-25 機主實測:模型選了沒反應)。
-    # expect_dialog=True 的呼叫端(目前只有 /model)在這裡先看一眼:畫面上真的跳出
-    # 了確認框 → 當成已收下並交棒給呼叫端去按。**刻意不送 C-u** —— 確認框開著時
-    # C-u 會打進那個框。
-    if expect_dialog and verdict["state"] != "accepted":
-        # 確認框是在 Enter 之後**慢一拍**才畫出來的 —— 單看一張畫面會跟它的出現
-        # 賽跑而漏掉(2026-10-25 實測:第一次剛好抓到、第二次沒抓到,然後落進
-        # idle-recheck 分支誤判失敗)。所以在這裡輪詢一小段時間等它出現,而不是
-        # 只截一張。抓到就當已收下,交棒給呼叫端去按;**全程不送 C-u**。
-        _dlg_deadline = time.monotonic() + _CC_EXPECT_DIALOG_POLL_SECS
-        while True:
-            dlg_pane = await _cc_capture_pane_fresh(name)
-            # 兩種都算:一般選單(_cc_prompt)或 /model 的「Switch model?」框
-            # (_cc_prompt 看不到它,要專用偵測器)。
-            if _cc_prompt(dlg_pane) is not None or _cc_model_switch_key(dlg_pane) is not None:
-                _log_event("cc_paste_dialog_accepted", session=name,
-                           verify_state=verdict["state"], attempts=verdict["attempts"])
-                return {"delivery": "accepted", "confirmed": True,
-                        "attempts": verdict["attempts"], "dialog": True}
-            if time.monotonic() >= _dlg_deadline:
-                break
-            await asyncio.sleep(_CC_EXPECT_DIALOG_POLL_INTERVAL)
-    if verdict["state"] == "stranded":
-        # 2026-07-14 草稿擱淺 / 2026-07-28 靜默掉訊息:重試耗盡文字還在框裡。
-        # 舊行為回 200 = 沉默失敗;回 200 之外還有第二個坑 —— 殘字會變成跨
-        # 重開機的殭屍草稿,下一則送出時被 C-u 吃掉也可能與新字黏在一起。
-        # 這裡先把「我們貼的那段」清掉(框裡確定是我們的字才清),再誠實回 409。
-        await _tmux_run("send-keys", "-t", name, "C-u")
-        # 失敗時把**驗證器實際看到的畫面**留下來 —— 2026-10-09 連兩輪
-        # `composer_stuck`(attempts=4)查不出原因:指令明明跑掉了,驗證器卻
-        # 一直在輸入框裡看到那段字。沒有現場快照就只能猜,所以這裡補上
-        # 輸入框區域與畫面尾巴(都先 squash/截短,只夠辨識狀態)。
-        _log_event("cc_input_not_accepted", session=name, stage="verify",
-                   reason=verdict["reason"], attempts=verdict["attempts"],
-                   text_chars=len(text), busy=_cc_pane_busy(pane),
-                   probe=" | ".join(_cc_squash(p)[:48] for p in probes),
-                   composer=_cc_squash(_cc_composer_region(pane) or "")[:120],
-                   pane_tail=" | ".join(
-                       l.strip() for l in pane.splitlines()[-4:] if l.strip())[:220])
-        raise http_err(409, "CC_INPUT_NOT_ACCEPTED",
-                       f"message not accepted by the TUI ({verdict['reason']})",
-                       _CC_NOT_ACCEPTED_HINT.get(verdict["reason"],
-                                                 _CC_NOT_ACCEPTED_HINT["composer_stuck"]))
-    confirmed = verdict["state"] == "accepted"
-    busy = _cc_pane_busy(pane)
-    if not confirmed and not busy:
-        # 2026-07-29 訊息被吃掉:待命中的 CLI 一收到輸入就會**立刻**開跑,所以
-        # 「驗證不到 + pane 也不忙」代表這段字根本沒進 TUI ——「排隊」在 idle
-        # session 上根本不成立。舊行為把它一律標成 queued,app 顯示「已排入
-        # 佇列,等待接手…」,120 秒寬限過完就安靜消失:使用者看到一則永遠不會
-        # 被處理的訊息。實測 07:51 那則「壓縮」在 CC transcript 裡完全不存在,
-        # 當下 session 已閒置 4 分鐘。只有真 busy 才准叫排隊,idle 一律 fail-closed。
-        await asyncio.sleep(_CC_IDLE_REGRASP_SECS)
-        late_pane = await _cc_capture_pane_fresh(name)
-        if _CC_TURN_GEN.get(name, 0) != gen0 or _cc_pane_busy(late_pane):
-            busy = True                       # 只是 spinner 慢一拍,確實收下了
-        else:
-            await _tmux_run("send-keys", "-t", name, "C-u")
-            # ⚠️ 理由**不可以寫死成 never_rendered_idle**。這條路只判了
-            # 「驗不到 + pane 不忙」,沒問畫面上寫了什麼 —— 而 context 滿的
-            # session 正好長這樣:CLI 不收新輸入、也沒有 spinner。
-            # 於是使用者收到的提示是「當時是待命中,收到就會立刻開跑」,
-            # 跟事實完全相反(真相是 100% context used,要先 /compact)。
-            # 2026-10-29 實查 rakutai:`context_full` 5 次、
-            # `never_rendered_idle` 20 次,**同一個原因被標成兩種**,
-            # 而多數那種給的是會把人帶往錯誤方向的話。
-            # 先問畫面,問不出所以然才退回 never_rendered_idle。
-            reason = _cc_not_accepted_reason(late_pane)
-            if reason == "composer_stuck":
-                # composer_stuck 是「字卡在框裡」,但這條路的前提就是驗不到字
-                # → 那個理由在這裡不成立,退回原本的判定。
-                reason = "never_rendered_idle"
-            _log_event("cc_input_not_accepted", session=name,
-                       stage="idle_recheck", reason=reason,
-                       attempts=verdict["attempts"], text_chars=len(text),
-                       busy=False)
-            raise http_err(409, "CC_INPUT_NOT_ACCEPTED",
-                           f"message never reached the TUI ({reason})",
-                           _CC_NOT_ACCEPTED_HINT[reason])
-    # busy 取捨:CLI 自己就有輸入佇列(忙碌中送出會排到本回合結束才處理),
-    # bridge 端再疊一層持久佇列會出現兩個排序來源 → 重複送/亂序。所以這裡
-    # 不排隊,只把「已被 CLI 收下、但還沒開始跑」誠實標成 queued 讓 app 顯示
-    # 排隊態;真正「沒被收下」才回 409 由 app 重試。
-    delivery = "queued" if (busy or not confirmed) else "accepted"
-    if not confirmed:
-        _log_event("cc_input_unconfirmed", session=name,
-                   reason=verdict["reason"], text_chars=len(text))
-    return {"delivery": delivery, "confirmed": confirmed,
-            "attempts": verdict["attempts"], "reason": verdict["reason"]}
-
-
-async def _cc_capture_pane_fresh(name: str) -> str:
-    """Capture the tmux pane RIGHT NOW (no cache) — used where staleness would
-    lie, e.g. verifying an interrupt actually landed."""
-    _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-    return pane
-
-
-def _cc_pane_busy(pane: str, title: str | None = None) -> bool:
-    """CC pane 忙碌判讀的**唯一入口**(2026-08-16 起走 cc_detect manifest 引擎)。
-    舊版有 5 處 inline 的 `_CC_BUSY_RE.search(pane) or "esc to interrupt"`,
-    規則一漂移要改五個地方;現在規則是資料(cc_detect.DEFAULT_MANIFEST,
-    env `CC_DETECT_MANIFEST` 可覆寫熱更新),且預設 manifest 把舊的兩個訊號
-    (spinner 計時行 / esc to interrupt)都收為 working —— 行為是舊判讀的
-    嚴格超集。title(OSC 終端標題,braille spinner 比 pane 內容穩)有現成的
-    就傳;**不要**為了它在熱路徑多打一次 tmux round-trip。"""
-    return cc_detect.classify(pane, title)["state"] == "working"
-
-
-def _cc_pane_blocked(pane: str, title: str | None = None) -> bool:
-    """CC pane 卡審批判讀(權限/確認選單 → blocked)—— herdr 語意的新能力。
-
-    選單的**結構化解析**仍走 `_cc_prompt`(那邊要選項、不是 bool)。這支只回
-    「它在等人」這個事實,用在 `_cc_prompt` **解不出**選項的時候 —— 見
-    `_cc_status_core` 裡 `st["blocked"]` 的註解(2026-08-18 隱形卡住事故)。
-    2026-10-13 之前這支沒有任何生產呼叫點,所以那個事故的洞一直沒被補上。"""
-    return cc_detect.classify(pane, title)["state"] == "blocked"
-
-
-# ── 第二刀:hook 漏發終止事件時的 pane 兜底(2026-12-06 機主實機 build 257)──
-# `_cc_status_core` 原本只要 hook state 還在 `_CC_HOOK_TTL`(600s)內就**完全
-# 不看 pane**。Claude Code 的 Stop hook 會漏發 —— 同一份 bridge.out.log 當天
-# 470 次 UserPromptSubmit 只對上 413 次 Stop,漏發是常態不是意外 —— 漏掉那輪
-# app 的「回覆中」就一路亮到 TTL 到期才翻面(實測 604 秒)。
+# ⚠️ P6(2026-12-22):這裡整層刪了 —— `_cc_capture_pane_fresh`、
+# `_cc_pane_busy|blocked|clearly_idle`、`_cc_pane_captured_at`、
+# `_cc_pane_idle_streak`、`_cc_log_busy_fixup`、`_cc_busy_verdict`,以及
+# `_CC_PANE_IDLE_GRACE` / `_CC_BUSY_MIN_IDLE_SAMPLES` / `_CC_SOFT_IDLE_SOURCES`
+# 那組常數。
 #
-# 解法刻意**不是**把 TTL 調小:那只是把假忙碌縮短,沒解決「hook 遮蔽事實」這個
-# 結構問題(而且 TTL 另有用途,長回合要靠它撐住「它還活著」的訊號)。
-# 改成:**hook 說 busy、但 pane 連續 K 秒掃不到 spinner → 信 pane**。
+# 它們在做的事是**從畫面猜「現在到底忙不忙」**:hook 說忙、pane 連續 K 秒沒動
+# 就信 pane;hook 推論出來的 busy=False 又不能蓋過還在轉的 spinner……
+# 整個仲裁機制存在的唯一理由是「Claude Code 的 hook 會漏發」。
+# cc2 的回合邊界由 SDK 直接給(`turn_end`),沒有可漏的通道,也沒有畫面可看。
 #
-# K 怎麼定:
-#   ‧ 下限綁 `_PANE_CACHE_TTL`(pane 擷取有 5 秒快取)的兩倍 —— 不然「連續 K
-#     秒」可能從頭到尾都在看**同一張**快取 pane,一次擷取抖動就足以翻面。
-#     2×TTL 保證這段時間內至少換過一張新 pane。
-#   ‧ 工具長時間執行期間 spinner 仍在(cc_detect 判 working),所以跑半小時的
-#     Bash 不會被誤判;真正會停在 idle 的只有「回合已經結束」。
-#   ‧ 上限只要遠小於 600 秒就達到目的 —— 10 秒 vs 604 秒是兩個量級。
-_CC_PANE_IDLE_GRACE = max(8.0, _PANE_CACHE_TTL * 2)
-
-# 「連續 K 秒」在稀疏輪詢下**不等於**看了很多張畫面:沒有訂閱者時 follower 走
-# 低頻巡(見 `_cc_card_follower` 的 bg_watch 節奏),兩次取樣可能相隔十幾秒 ——
-# 於是「連續 10 秒閒置」實際只有兩個樣本,而 TUI 重繪中途、tmux 回半截畫面都是
-# 單張就夠騙人的東西。所以秒數之外再加一條硬條件:這段連續閒置必須是**N 張
-# 不同的 pane 擷取**都說閒置。N=2 是下限(一張都能翻面才是真的危險),搭配
-# 秒數門檻等於「至少兩次獨立取樣、且橫跨 ≥K 秒」。
-_CC_BUSY_MIN_IDLE_SAMPLES = 2
-
-_CC_PANE_IDLE_SINCE: dict[str, float] = {}      # name -> 連續閒置的起算 epoch
-_CC_PANE_IDLE_SAMPLES: dict[str, tuple] = {}    # name -> (張數, 最後計入的擷取戳)
-_CC_BUSY_FIXUP_LOGGED: dict[str, tuple] = {}    # name -> 已記過的 (事件, hook 戳)
-
-# 由 bridge **自己推論**出來的 busy=False(不是 CLI 發的 Stop hook)。
-# 推論不是事實,所以凡是來源落在這裡的 idle 都要留逃生門:
-#   ‧ `_cc_busy_verdict`:pane 還在轉就以 pane 為準(反向逃生門);
-#   ‧ `_cc_interrupt_core`:**不准**靠它走 already_idle 捷徑(否則停止鈕謊報);
-#   ‧ `busy_since` 不准在這種翻面時被清掉(撤銷後要還得回來)。
-_CC_SOFT_IDLE_SOURCES = ("api_error",)
+# ⚠️ `_CC_HOOK_STATE` / `_CC_TURN_GEN` / `_CC_TURN_STARTED_AT` **沒有**跟著刪:
+# `/ccsessions/_hook` 仍在線上(cc2 也會送 hook),`_cc_fresh_hook_state` 還有
+# 消費者。刪的只有「用 pane 覆寫 hook」那一層。
 
 
-def _cc_pane_clearly_idle(pane: str, title: str | None = None) -> bool:
-    """這張畫面**明確**閒置嗎? —— 注意「明確閒置」≠「不忙」,差別是兩種會騙人
-    的畫面,兩個呼叫端(兜底計時、停止鍵捷徑)都必須一樣保守:
-      ‧ `blocked`(卡權限/確認框)不算閒置 —— 那種回合還活著、還在等人;
-      ‧ 空畫面不算閒置 —— tmux 逾時 / capture 失敗都回 ""(見 `_tmux_run` 的
-        rc=124 路徑),而 cc_detect 把空字串判成 idle。
-    """
-    return (bool(str(pane or "").strip())
-            and cc_detect.classify(pane, title)["state"] == "idle")
-
-
-def _cc_pane_captured_at(name: str) -> float:
-    """這張快取 pane 是什麼時候擷取的(monotonic);沒有快取紀錄回 0.0。
-    用來分辨「兩次判讀看的是不同畫面」還是「同一張快取被看了兩次」。"""
-    hit = _PANE_CACHE.get(name)
-    try:
-        return float(hit[0]) if hit else 0.0
-    except (TypeError, ValueError, IndexError):
-        return 0.0
-
-
-def _cc_pane_idle_streak(name: str, pane: str, hook_state: dict | None,
-                         title: str | None = None, now: float | None = None,
-                         captured_at: float = 0.0, commit: bool = True) -> tuple:
-    """pane 連續「明確閒置」的 (秒數, 獨立取樣張數)。pane 一忙就整段歸零。
-
-    三個刻意的保守條款(每一條都是為了「寧可晚翻面,也不要誤翻」):
-      ‧ 「明確閒置」的定義見 `_cc_pane_clearly_idle` —— blocked 與空畫面都不算
-        (前者回合還活著、翻掉會把一個 turn 拆成兩段,而「它在等人」另有
-        `st["blocked"]` 在報;後者 tmux 打個嗝就能把真忙碌的回合翻成閒置)。
-      ‧ 計時起點不得早於 hook 說「開始忙」的那一刻。UserPromptSubmit 回來後
-        spinner 要 ~0.5-2.5s 才畫出來(見 `_cc_hook_deferred_disambiguate`),
-        沒這個下限的話,上一輪殘留的閒置計時會讓新回合一開跑就被翻掉。
-      ‧ 張數只在**擷取戳變了**才加一 —— 同一張快取 pane 被看兩次只算一個樣本
-        (呼叫端兩條路徑共用這份狀態,不然首頁列表與 status 互相幫對方湊數)。
-        擷取戳問不到(0.0,例如測試替身繞過 `_PANE_CACHE`)時退回「一次呼叫算
-        一個樣本」—— 秒數門檻仍在,不會因此變寬。
-
-    `commit=False` = 「不推進計時、只看一眼」,給「這次值不值得花一次 tmux 去抓
-    OSC 標題」那個決定用(見 `_cc_busy_verdict`)。同一份算式兩種用法,不另寫
-    一份偷看邏輯 —— 兩份一定會漂移。
-    """
-    now = time.time() if now is None else now
-    if not _cc_pane_clearly_idle(pane, title):
-        if commit:
-            _CC_PANE_IDLE_SINCE.pop(name, None)
-            _CC_PANE_IDLE_SAMPLES.pop(name, None)
-        return 0.0, 0
-    since = (_CC_PANE_IDLE_SINCE.setdefault(name, now) if commit
-             else _CC_PANE_IDLE_SINCE.get(name, now))
-    seen, last_at = _CC_PANE_IDLE_SAMPLES.get(name, (0, -1.0))
-    cap = float(captured_at or 0.0)
-    if cap <= 0.0 or cap != last_at:
-        seen += 1
-        if commit:
-            _CC_PANE_IDLE_SAMPLES[name] = (seen, cap)
-    floor = 0.0
-    if hook_state:
-        try:
-            floor = float(hook_state.get("updated_at") or 0.0)
-        except (TypeError, ValueError):
-            floor = 0.0
-    return max(0.0, now - max(since, floor)), seen
-
-
-def _cc_log_busy_fixup(name: str, event: str, hook_state: dict, **fields) -> None:
-    """同一個「被兜底修掉的 hook 狀態」只記一次 log。
-
-    卡片開著時 status 每 1.2~2.5 秒打一次,而被翻掉的 hook state 會一直留著
-    (兜底刻意不回寫),不節流就是每秒一行把 log 洗掉。"""
-    key = (event, str(hook_state.get("updated_at") or ""))
-    if _CC_BUSY_FIXUP_LOGGED.get(name) == key:
-        return
-    _CC_BUSY_FIXUP_LOGGED[name] = key
-    _log_event(event, session=name,
-               hook_source=str(hook_state.get("source") or ""), **fields)
-
-
-async def _cc_busy_verdict(name: str, pane: str, hook_state: dict | None,
-                           title: str | None = None,
-                           captured_at: float = 0.0,
-                           get_title=None) -> dict:
-    """**「hook 遮蔽 vs pane 兜底」的唯一判斷點。**
-
-    2026-12-06 的驗收抓到:這段邏輯原本在 `_cc_status_core` 與 `_cc_row_build`
-    各有一份一模一樣的拷貝,第一輪只修了 status —— app 首頁列表那行的 running
-    動畫因此照樣假忙碌到 TTL 到期。複製貼上第二份的代價就是「下次又只修一邊」,
-    所以兩條路一律走這支;要驗的話驗這支(見 tests/test_cc_busy_truth.py 的
-    `SharedVerdictTest`:同一份假 busy 的 hook state,兩條路徑必須同結論)。
-
-    OSC 標題(cc_detect 最高優先、最穩的忙碌訊號)**只在它能改變結論的那一刻才
-    抓**:`get_title` 是個 lazy 取得器,只有在我們正要拿推論蓋掉對方時才被
-    await —— 翻面的門檻都滿足了(秒數 + 張數)、或推論說 idle 而 pane 看起來
-    不忙。理由是成本:它要一次 tmux display-message,而 `_cc_status_core` 是
-    熱路徑(卡片 follower 每秒一圈、模式切換迴圈最多連按 6 次、審批決策也會打),
-    平常那些「hook 說 busy、pane 也在轉」的輪詢根本用不到它。沒有 hook state 時
-    維持 pane-only(= 修前行為,沒有推論要防);兩條路徑共用同一條規則,所以
-    結論一致。
-
-    回 dict:
-      busy       對外該報的忙碌狀態
-      reason     hook / pane / pane_override / soft_idle_revoked
-      soft_idle  這個 busy=False 是**推論**出來的(呼叫端不准拿它當事實,
-                 尤其不准因此清掉 `busy_since` —— 推論可能下一圈就被撤銷)
-      idle_s / idle_samples  連續閒置的秒數與獨立取樣張數(log/測試用)
-    """
-    if title is None and get_title is not None and hook_state:
-        # 兩個「意見相左」的方向,各給標題一次說話的機會,而且都挑在最後一刻:
-        #   ‧ 翻面的門檻(秒數 + 張數)都滿足了 → 抓一次標題當最後一道否決權
-        #     (標題還在轉就代表回合其實活著,`_cc_pane_idle_streak` 下面那次
-        #     正式計算會因此歸零,這一圈維持 busy);
-        #   ‧ 推論說 idle、pane 看起來不忙 → 標題還在轉就翻案。
-        if bool(hook_state.get("busy")):
-            peek_s, peek_n = _cc_pane_idle_streak(
-                name, pane, hook_state, captured_at=captured_at, commit=False)
-            want = (peek_s >= _CC_PANE_IDLE_GRACE
-                    and peek_n >= _CC_BUSY_MIN_IDLE_SAMPLES)
-        else:
-            want = (hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
-                    and not _cc_pane_busy(pane))
-        if want:
-            title = await get_title()
-    idle_s, samples = _cc_pane_idle_streak(
-        name, pane, hook_state, title=title, captured_at=captured_at)
-    if not hook_state:
-        return {"busy": _cc_pane_busy(pane, title), "reason": "pane",
-                "soft_idle": False, "idle_s": idle_s, "idle_samples": samples}
-    busy = bool(hook_state.get("busy"))
-    soft_source = hook_state.get("source") in _CC_SOFT_IDLE_SOURCES
-    reason = "hook"
-    if busy and idle_s >= _CC_PANE_IDLE_GRACE and samples >= _CC_BUSY_MIN_IDLE_SAMPLES:
-        # 第二刀:hook 說 busy,但 pane 已經連續 _CC_PANE_IDLE_GRACE 秒、至少
-        # _CC_BUSY_MIN_IDLE_SAMPLES 張畫面明確閒置 → hook 漏發終止事件,信 pane。
-        # 刻意**不**回寫 _CC_HOOK_STATE:這是推論不是事實,寫進去會讓下一輪真的
-        # 忙起來時被自己的推論遮住(方向相反的同一個病)。不回寫也代表下一圈
-        # pane 一轉起來 busy 就自動回 True,不需要任何解除機制。
-        busy, reason = False, "pane_override"
-        _cc_log_busy_fixup(name, "cc_hook_busy_overridden", hook_state,
-                           pane_idle_s=round(idle_s, 1), samples=samples)
-    elif not busy and soft_source and _cc_pane_busy(pane, title):
-        # 反向逃生門:這個 busy=False 是 bridge 從 transcript 推論出來的
-        # (api_error),不是 CLI 發的 Stop。pane 還在轉就以 pane 為準 —— 否則
-        # 萬一 CC 自己重試成功、回合其實還活著,我們的推論會把它遮到 TTL 到期。
-        busy, reason = True, "soft_idle_revoked"
-        _cc_log_busy_fixup(name, "cc_soft_idle_revoked", hook_state)
-    return {"busy": busy, "reason": reason,
-            "soft_idle": (not busy) and (reason == "pane_override" or soft_source),
-            "idle_s": idle_s, "idle_samples": samples}
-
-
-# CC interrupt + busy status (parity with Codex's stop/active). The app uses
-# these to offer a stop button and to detect a running turn reliably instead of
-# guessing from stream silence (which mis-fires on long, quiet commands).
 @app.post("/ccsessions/{name}/interrupt")
 async def cc_session_interrupt(name: str, request: Request):
-    """Send Escape to the live TUI — same as pressing Esc to interrupt — then
-    VERIFY via the pane's busy spinner that the turn actually stopped, retrying
-    up to 3 Escapes. Previously this blind-fired one Escape and returned ok,
-    so the app's stop button could 200 six times while the turn kept running."""
+    """停止這條 session 正在跑的回合。
+
+    P6(2026-12-22)之前:往 TUI 送 Escape,再**用 pane 的 spinner 驗證**它真的
+    停了,最多重送 3 次 —— 因為更早的版本是盲射一次就回 ok,使用者連按六下停止
+    都 200、回合照跑(2026-07-10 root cause #3)。
+
+    SDK 後端是結構化中斷(`sess.interrupt()`),不再需要「送鍵 + 看畫面猜」。
+    沒有活躍回合一律 409 `NO_ACTIVE_TURN` —— 與 v2 契約同款。**不要**改成回
+    `{ok: true, interrupted: false}`:那正是當年「按了以為停了」的形狀。
+    """
     _check_auth(request)
-    if not any(r[0] == name for r in _cc_conf_rows()):
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    return await _cc_interrupt_core(name)
+    if not await cc_sdk.registry().get(name).interrupt():
+        raise http_err(409, "NO_ACTIVE_TURN", "no active cc2 turn")
+    return {"ok": True, "session": name, "interrupted": True}
 
 
-async def _cc_interrupt_core(name: str) -> dict:
-    """cc 中斷核心(Esc + 驗證重試 3 次)— v1 與 v2 統一路由共用。
-
-    P0 修復(2026-07-10,root cause #3 —「Escape 打錯 turn」):
-    之前這裡完全沒有機制確保 Escape 打中「當下正在跑的那個 turn」。3 次重試
-    迴圈横跨最多約 2.1 秒(3 × (送鍵 + 0.7s 觀察)),如果在這段時間裡原本的
-    turn 已經自然結束、且緊接著一個新 turn 開始了(UserPromptSubmit),後續的
-    Escape 就可能打進新 turn 的 Bash 工具執行期間,讓 CLI 誤判成「使用者中途
-    拒絕這次工具呼叫」,新 turn 因而進入無限期等待使用者回覆的假死狀態(過去
-    實測卡過 5.4 小時、13.5 小時)。
-
-    修法:兩層防護,擇一命中就不再盲送 Escape。
-      1) 送出第一個 Escape 前,若 hook 回報的 busy 狀態新鮮且為 False(代表
-         目前根本沒有活躍 turn),直接視為「沒有需要中斷的對象」並跳過整個
-         tmux 操作 —— 這同時涵蓋「使用者快速連按兩次停止鍵」:第一次已經真的
-         中斷成功並同步了 busy=False(見前次 P0 修復),第二次點擊此時應該
-         被判定為無事可做,而不是再送一個 Escape 去賭運氣。
-         **2026-12-06 補:這條捷徑只信 CLI 說的 busy=False**,bridge 自己推論
-         出來的(`_CC_SOFT_IDLE_SOURCES`)要先看一張現在的 pane —— 理由見下面
-         的行內註解(謊報「已停止」比假忙碌嚴重)。
-      2) 重試迴圈中,每次送出 Escape 之前、以及送出後等待驗證之前,都比對
-         _CC_TURN_GEN 的世代編號是否還等於呼叫開始時記下的 gen0。世代編號由
-         UserPromptSubmit hook 遞增,代表「一個新 turn 開始了」。只要世代變了
-         就代表原本要中斷的 turn 已經結束、新 turn 已經開始 —— 立刻停止重試,
-         不再送下一個 Escape,並在回應中標記 stale_turn=True 讓呼叫端知道這次
-         interrupt 沒有(也不應該)打中任何東西。
-    """
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    fresh = _cc_fresh_hook_state(name)
-    if fresh is not None and fresh.get("busy") is False:
-        # hook 有新鮮資料且明確說「不忙碌」→ 沒有活躍 turn 可中斷,不送 Escape。
-        #
-        # 但「不忙碌」有兩種成色,2026-12-06 驗收抓到的 blocker 就在這裡:
-        # `_cc_api_error_stop` 會把 bridge **自己推論**出來的
-        # `{busy: False, source: "api_error"}` 寫進 `_CC_HOOK_STATE`,而這條捷徑
-        # 原本照單全收 → 回合其實還活著時使用者按停止,我們回報
-        # `{interrupted: true}` 卻連一個 Escape 都沒送 =「使用者以為停了,其實
-        # 還在跑」。那是比假忙碌更嚴重的靜默失敗(假忙碌只是顯示錯,這個是
-        # 控制權失效)。頻率低不是理由:停止鈕是遠端遙控最後的安全閥。
-        #
-        # 所以推論來源(`_CC_SOFT_IDLE_SOURCES`)不足以放掉停止鍵 —— 回去看
-        # 一張**現在**的 pane(+ 原始 OSC 標題,兩者都不吃快取:5 秒前的畫面在
-        # 這裡會騙人)。門檻用 `_cc_pane_clearly_idle` 而不是「不忙」:卡在權限
-        # 框(blocked)的回合還活著、還在等人,空畫面則代表 capture 失敗 ——
-        # 這兩種都不足以放掉停止鍵,落下去照送 Escape(打不中有重試迴圈與
-        # `_CC_TURN_GEN` 世代比對擋著,比謊報成功安全得多)。
-        if fresh.get("source") not in _CC_SOFT_IDLE_SOURCES:
-            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
-                       reason="already_idle_per_hook")
-            return {"ok": True, "interrupted": True, "attempts": 0,
-                    "reason": "already_idle"}
-        pane_now = await _cc_capture_pane_fresh(name)
-        if _cc_pane_clearly_idle(pane_now, await _cc_pane_title_fresh(name)):
-            _log_event("cc_interrupt", session=name, interrupted=True, attempts=0,
-                       reason="already_idle_soft_confirmed",
-                       hook_source=str(fresh.get("source") or ""))
-            return {"ok": True, "interrupted": True, "attempts": 0,
-                    "reason": "already_idle"}
-        _log_event("cc_interrupt_soft_idle_distrusted", session=name,
-                   hook_source=str(fresh.get("source") or ""))
-    gen0 = _CC_TURN_GEN.get(name, 0)
-    attempts = 0
-    interrupted = False
-    stale = False
-    for _ in range(3):
-        if _CC_TURN_GEN.get(name, 0) != gen0:
-            # 世代已變:原本要中斷的 turn 已結束、新 turn 已開始,不該再送 Escape。
-            stale = True
-            break
-        attempts += 1
-        rc, _, err = await _tmux_run("send-keys", "-t", name, "Escape")
-        if rc:
-            raise http_err(502, "TMUX_FAILED", "tmux send-keys failed",
-                           err[:200] or "interrupt failed")
-        _PANE_CACHE.pop(name, None)              # the cached pane is now stale
-        await asyncio.sleep(0.7)                 # let the TUI react before checking
-        if _CC_TURN_GEN.get(name, 0) != gen0:
-            # 送出後才變:接下來的 pane 忙碌判斷可能量到的是新 turn 的狀態,
-            # 不可信,不當作「打中原 turn」的證據,也不再送下一次 Escape。
-            stale = True
-            break
-        pane = await _cc_capture_pane_fresh(name)
-        if not _cc_pane_busy(pane):
-            interrupted = True
-            break
-    if interrupted:
-        # P0 修復(2026-07-10):interrupt 成功時 pane 已確認不忙,但 busy 的
-        # 權威真相來源是 _CC_HOOK_STATE(hook 沒發 Stop 事件就不會更新),
-        # 若這裡不主動同步,對外 busy 會維持 true 直到 600s TTL 到期才 fallback
-        # 去看 pane —— 這正是「interrupt 回真成功但 busy 卡好幾分鐘」的根因之一。
-        # 一併清掉可能殘留的 queued 提示文字,避免下次 status 誤讀成忙碌。
-        _CC_HOOK_STATE[name] = {
-            "busy": False,
-            "updated_at": time.time(),
-            "source": "interrupt",
-        }
-    _log_event("cc_interrupt", session=name, interrupted=interrupted,
-               attempts=attempts, stale_turn=stale)
-    return {"ok": True, "interrupted": interrupted, "attempts": attempts,
-            "stale_turn": stale}
-
-
-# Claude Code's TUI shows a working spinner like "· Fermenting… (1m 51s · ↓ 6.5k
-# tokens)" while a turn runs — capture the pane and look for it. Covers long,
-# silent commands (the spinner stays up), which a stream-silence heuristic misses.
-_CC_BUSY_RE = re.compile(r"\((?:\d+m\s*)?\d+(?:\.\d+)?s\s*·.*tokens", re.IGNORECASE)
-_CC_OPT_NUM_RE = re.compile(r"^(\d+)[.)]\s+(.{1,120})$")
-_CC_OPT_LABEL_RE = re.compile(r"^(allow once|always allow|don.t allow|allow|deny|yes,|yes\b|no,|no\b)", re.IGNORECASE)
-_CC_MARKER_CHARS = "❯>•· "
-
-
-def _cc_is_border(s: str) -> bool:
-    """整行只有框線字元(TUI 會在選單上下、甚至選項之間畫線)。"""
-    return bool(s) and set(s) <= {"─", "-", "═", "—", "_", "━", "╌"}
-
-
-def _cc_opt_match(raw: str):
-    return _CC_OPT_NUM_RE.match(raw.strip().lstrip(_CC_MARKER_CHARS).strip())
-
-
-_CC_CHECKBOX_RE = re.compile(r"^\[[ xX✔✓]?\]\s*")
-_CC_CHECKED_RE = re.compile(r"^\[[xX✔✓]\]")        # 已勾選(未勾選是 "[ ]")
-
-# ── AskUserQuestion 多選版面(multiSelect)的版面常數 ───────────────────────────
-# 全部經 Claude Code 2.1.207 實機驗證(2026-08-11,獨立 tmux session)並與該版
-# binary 內的 TUI 原始碼對照過:
+# ⚠️ P6(2026-12-22):`_cc_interrupt_core`(送 Escape + 重試迴圈 + 世代比對)
+# 與整個 **TUI 版面解析層** 都刪了:`_CC_BUSY_RE` / `_CC_OPT_*` /
+# `_cc_is_border` / `_cc_opt_match` / `_cc_indent` / `_cc_submit_row` /
+# `_cc_strip_sgr` / `_cc_tab_bar` / `_cc_menu_from_footer` 與 multiSelect
+# 版面常數。
 #
-#   ←  ☐ Fruits  ☐ Drinks  ☐ Desserts  ✔ Submit  →   ← 多題頁籤列(單題也有)
-#   問題本文
-#   ❯ 1. [ ] 選項一        數字鍵 = 切換勾選(不移動游標、不送出)
-#     2. [✔] 選項二
-#     4. [ ] Type something  自由輸入列(永遠是最後一列)
-#   ❯    Submit            內嵌送出鈕;聚焦時 "❯"+4 空格、未聚焦時 5 空格
-#   ────
-#     5. Chat about this   在送出鈕之外,不屬於多選清單
-#
-# 送出鈕文字:停在最後一題是 "Submit",還有後續題目時是 "Next"。
-_CC_SUBMIT_ROW_RE = re.compile(r"^(❯)?[ ]{4,6}(Submit|Next)[ ]*$")
-_CC_CHIP_ON = "☒☑"          # 該題已有作答(figures.checkboxOn 在此機器上是 ☒)
-_CC_CHIP_OFF = "☐"
-_CC_CHIP_ANY = _CC_CHIP_ON + _CC_CHIP_OFF
-_CC_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
-_CC_TAB_BAR_SCAN = 30       # 頁籤列離選單很近,不必掃整個 pane
-
-
-def _cc_indent(raw: str) -> int:
-    return len(raw) - len(raw.lstrip(" "))
-
-
-def _cc_submit_row(lines: list[str], footer_i: int):
-    """多選版面的內嵌送出鈕 → {"line","label","focused"};沒有回 None。
-
-    這一列是 bridge 對外唯一的送出途徑:它不帶編號(`_cc_opt_match` 不認),
-    舊版還會被當成「上一個選項的說明」黏進 description。
-    """
-    for i in range(max(0, footer_i - 20), footer_i):
-        m = _CC_SUBMIT_ROW_RE.match(lines[i].rstrip())
-        if m:
-            return {"line": i, "label": m.group(2), "focused": bool(m.group(1))}
-    return None
-
-
-def _cc_strip_sgr(s: str) -> str:
-    return _CC_SGR_RE.sub("", s)
-
-
-def _cc_tab_bar(raw: str) -> dict | None:
-    """頁籤列(形如 `←  ☒ Fruits  ☐ Drinks  ✔ Submit  →`)→ 題數/題號。
-
-    - `q_total` = 題目 chip 數,永遠可靠。
-    - `q_headers` = 每題的短標籤(同一個 ask 的各題之間穩定 → 拿來當 ask 簽名)。
-    - `q_index` **只在能確定時才給**:純文字擷取分不出「停在第 1 題但已作答」與
-      「停在第 2 題尚未作答」——兩者的 plain text 完全相同(2026-08-11 實機
-      對照確認)。真正的游標是 ANSI 背景色,只有 `capture-pane -pe` 才看得到;
-      呼叫端若餵帶跳脫碼的行,這裡就解得出精確題號,否則回 None(不猜)。
-    """
-    plain = _cc_strip_sgr(raw).strip()
-    if not plain:
-        return None
-    head = plain.lstrip("←").lstrip()
-    if not head or head[0] not in _CC_CHIP_ANY:
-        return None                      # 不是頁籤列
-    headers: list[str] = []
-    answered: list[bool] = []
-    for m in re.finditer(f"[{_CC_CHIP_ANY}] ", plain):
-        rest = plain[m.end():]
-        cut = re.search(f"\\s\\s+[{_CC_CHIP_ANY}✔]|\\s+→\\s*$", rest)
-        headers.append((rest[:cut.start()] if cut else rest).strip())
-        answered.append(plain[m.start()] in _CC_CHIP_ON)
-    if not headers:
-        return None
-    out = {"q_total": len(headers), "q_headers": headers,
-           "q_answered": answered, "q_index": None}
-    # ANSI 路徑:目前這一格有背景色(48;…)→ 就是所在題。
-    if "\x1b[" in raw:
-        bg = False
-        pos = 0
-        state = {"idx": None, "chip": -1}
-
-        def _eat(seg: str, on: bool) -> None:
-            for ch in seg:
-                if ch in _CC_CHIP_ANY:
-                    state["chip"] += 1
-                    if on and state["idx"] is None:
-                        state["idx"] = state["chip"]
-
-        for m in _CC_SGR_RE.finditer(raw):
-            _eat(raw[pos:m.start()], bg)
-            for p in (m.group(1) or "0").split(";"):
-                if p in ("", "0", "49"):
-                    bg = False                     # reset / 預設背景
-                elif p == "48" or (len(p) == 2 and p[0] == "4") or p[:3] in (
-                        "100", "101", "102", "103", "104", "105", "106", "107"):
-                    bg = True                      # 40-47 / 48;5;N / 100-107
-            pos = m.end()
-        _eat(raw[pos:], bg)
-        idx = state["idx"]
-        if idx is not None and idx < len(headers):
-            out["q_index"] = idx
-    if out["q_index"] is None and len(headers) == 1:
-        out["q_index"] = 0
-    return out
-
-
-def _cc_menu_from_footer(lines: list[str], footer_i: int):
-    """從 "Enter to select" footer 往上收選單區塊 → (title, options, multiselect)。
-
-    為什麼要這樣收:舊版固定往上掃 `lines[-28:]`,會掃進**對話正文**。2026-07-29
-    實際炸開 —— 我方訊息裡有「1. …2. …3. …4. 草稿存附件 …」的編號段落,整段被
-    當成選單選項,假選項還卡在真選項前面,害標題搜尋跑到更上面找不到東西,
-    退回通用字串「cc-65bc73e9 等待核准」→ App 上問題整句消失、選項多出垃圾。
-
-    真實 TUI 結構(實機擷取):
-        ────────────────
-         ☐ 優先序                ← header chip
-        (空行)
-        問題本文                  ← 非縮排普通文字
-        (空行)
-        ❯ 1. 選項一
-             說明第一行           ← 縮排 = 上一個選項的說明
-             說明第二行
-          2. 選項二
-        ────────────────         ← 框線也會出現在選項「之間」,不能當停止點
-          5. Chat about this
-        Enter to select · …
-
-    所以界線是「第一個非縮排、非編號、非框線的普通文字」= 問題本身,停在那。
-
-    縮排門檻是 **≥2 格**,不是舊版的 ≥4 格:AskUserQuestion 的多選版面
-    (multiSelect,選項帶 [ ] checkbox)說明行只縮 2 格,舊門檻把說明行誤判成
-    問題本文 → 往上掃提早停,標題變成某選項的說明、之上的選項全部丟失
-    (2026-08-11 實機炸開:六個選項只剩「[ ] Type something」+「Chat about
-    this」)。單選版面說明縮 5 格,兩種門檻都吃;問題本文與其折行永遠貼 0 格,
-    所以 2 格是安全界線。
-    """
-    i = footer_i - 1
-    block_start = footer_i
-    while i >= 0:
-        raw = lines[i]
-        s = raw.strip()
-        if (not s or _cc_is_border(s) or _cc_opt_match(raw)
-                or _cc_indent(raw) >= 2 or _CC_SUBMIT_ROW_RE.match(raw.rstrip())):
-            # 空行 / 框線 / 編號選項 / 縮排的說明行 / 內嵌送出鈕 —— 都還在選單
-            # 區塊裡。送出鈕被游標選到時長成「❯    Submit」= 0 格縮排,不列進來
-            # 的話往上掃會提早停,整個選單連同問題一起消失(游標一走到送出鈕,
-            # App 的卡片就整張不見)。
-            block_start = i
-            i -= 1
-            continue
-        break                                  # 撞到問題本文 → 區塊到此為止
-
-    # 問題可能折成多行:繼續往上收連續的普通文字,停在空行/框線/header chip
-    # (多題時 chip 長成「←  ☐ 標籤  ✔ Submit  →」的頁籤列,以 ← 或 ☐ 開頭)。
-    title_lines: list[str] = []
-    while i >= 0:
-        s = lines[i].strip()
-        if (not s or _cc_is_border(s) or s[0] in "☐☑←" or _cc_opt_match(lines[i])):
-            break
-        title_lines.insert(0, s)
-        i -= 1
-
-    # 區塊內正向掃一次:編號行 = 選項,其後縮排行 = 該選項的說明。
-    options: list[dict] = []
-    seen_keys: set[str] = set()
-    multiselect = False
-    for raw in lines[block_start:footer_i]:
-        m = _cc_opt_match(raw)
-        if m:
-            key = m.group(1)
-            if key in seen_keys:               # 同號重複 → 只留第一個
-                continue                       # (假選項與真選項撞號會顯示兩次)
-            seen_keys.add(key)
-            label = m.group(2).strip()
-            checked = None
-            if _CC_CHECKBOX_RE.match(label):   # 多選版面:label 帶 [ ]/[x] 勾選框
-                multiselect = True             # → 剝掉殘渣,App 端才不會把
-                checked = bool(_CC_CHECKED_RE.match(label))     # 目前的勾選狀態
-                label = _CC_CHECKBOX_RE.sub("", label).strip()  # 「[ ] …」當標籤渲染
-            opt = {"key": key, "label": label, "description": ""}
-            if checked is not None:
-                opt["checked"] = checked
-            options.append(opt)
-            continue
-        s = raw.strip()
-        if _CC_SUBMIT_ROW_RE.match(raw.rstrip()):
-            continue                           # 內嵌送出鈕不是誰的說明(舊版會把
-            # 「     Submit」黏成上一個選項的 description)
-        if s and not _cc_is_border(s) and _cc_indent(raw) >= 2 and options:
-            prev = options[-1]                 # 縮排續行 → 併進上一個選項的說明
-            prev["description"] = (prev["description"] + " " + s).strip()
-    return " ".join(title_lines)[:280], options, multiselect
+# 那一層是在**逆向工程 Ink 畫的畫面**:框線、縮排幾格、SGR 色碼、☒/☐ 勾選框、
+# 「Enter to select」footer 的位置。Claude Code 每次改版面它就可能失準
+# (08-11 多選版面 2 格縮排炸解析就是那樣來的)。cc2 拿到的是**結構化事件**,
+# 選項、工具名、參數都是欄位,不用從像素反推。
 
 
 def _cc_jsonl_sid(path: str | None) -> str:
@@ -22904,64 +20748,30 @@ def _cc_unique_names(names: list[str]) -> list[str]:
     return out
 
 
-async def _cc_busy_hook_candidates(names: list[str], *, attempts: int = 6,
-                                   delay: float = 0.35) -> list[str]:
-    """For same-cwd hooks, sample live panes briefly and return busy names.
-
-    UserPromptSubmit can reach the bridge just before the TUI paints its spinner,
-    so a short bounded poll is a better discriminator than a single cached pane.
-    """
-    for i in range(max(1, attempts)):
-        busy = []
-        for name in names:
-            try:
-                if _cc_pane_busy(await _cc_capture_pane_fresh(name)):
-                    busy.append(name)
-            except Exception as _exc:  # noqa: BLE001
-                _log_exc("_cc_busy_hook_candidates", _exc, expected=True)
-                continue
-        busy = _cc_unique_names(busy)
-        if busy or i == attempts - 1:
-            return busy
-        await asyncio.sleep(delay)
-    return []
-
-
 async def _cc_disambiguate_hook_name(body: dict, names: list[str],
-                                     hook_sid: str) -> tuple[str | None, str]:
-    names = _cc_unique_names(names)
+                                     hook_sid: str) -> tuple:
+    """同 cwd 多個 session 時,這則 hook 到底屬於誰。
+
+    唯一可靠的判據是 **transcript 路徑裡的 sid**:它綁的是那一條對話本身。
+    對得上就落定;對不上就是「不知道」—— 寧可丟掉一則 hook,也不要把 busy
+    與 sid 寫到錯的 session(2026-07-31 的 Main/cc-* 撞名案就是這樣來的)。
+
+    ⚠️ P6(2026-12-22):原本在 sid 對不上時還有兩條 pane 兜底 ——
+    「唯一一個 pane 在轉圈的就是事主」(`_cc_busy_hook_candidates`),以及
+    hook 回應後才開始輪詢的延後版(`_cc_hook_deferred_disambiguate`,連同
+    `_CC_HOOK_BUSY_POLL_*` 常數)。兩條都要擷取 pane,隨 tmux 後端退役。
+    結果是:**同 cwd 撞名且 sid 對不上時,hook 會被丟掉**(回
+    `ambiguous_no_sid`)—— 這是原本就有的保守分支,只是現在少了兩條救援。
+    真正的解法是別讓兩條 cc2 session 共用同一個 workdir(`ccsess` 的
+    same-workdir 守門與 12-01 的 4090 事故講的是同一件事)。
+    """
     if not names:
-        return None, "no_cwd_candidate"
+        return (None, "no_candidates")
     if len(names) == 1:
-        return names[0], "cwd_unique"
-    if hook_sid:
-        matched = []
-        for name in names:
-            cached_sid = (_CC_SID_CACHE.get(name) or (0, None))[1]
-            if (cached_sid == hook_sid or _CC_SID_PINS.get(name) == hook_sid
-                    or hook_sid in (_CC_SID_HISTORY.get(name) or [])):
-                matched.append(name)
-        matched = _cc_unique_names(matched)
-        if len(matched) == 1:
-            return matched[0], "sid_history"
-        if len(matched) > 1:
-            return None, "sid_history_ambiguous"
-    event = body.get("hook_event_name")
-    if event in _CC_TERMINAL_HOOK_EVENTS:
-        active = [n for n in names if (_cc_fresh_hook_state(n) or {}).get("busy")]
-        active = _cc_unique_names(active)
-        if len(active) == 1:
-            return active[0], "fresh_busy_state"
-        if len(active) > 1:
-            return None, "fresh_busy_state_ambiguous"
-    if event == "UserPromptSubmit":
-        # UserPromptSubmit 送達時 claude 行程還卡在等這個 hook 的 HTTP 回應
-        # (hook 是 turn 開跑前同步執行的),TUI spinner 根本還沒畫出來——在
-        # handler 裡同步輪詢 busy 永遠等不到(2026-07-15 實測:全數落
-        # ambiguous_same_cwd)。改成 hook 回應後的延後輪詢,見
-        # _cc_hook_deferred_disambiguate。
-        return None, "needs_busy_poll"
-    return None, "ambiguous_same_cwd"
+        return (names[0], "single_candidate")
+    # 走到這裡代表 `_cc_name_for_sid(hook_sid)` 已經試過而且沒中(呼叫端先做
+    # 的),所以 sid 這條路已經用完了 —— 不要在這裡再比一次 pin 假裝還有辦法。
+    return (None, "ambiguous_no_sid")
 
 
 def _cc_hook_commit(name: str, event: str, body: dict, hook_sid: str,
@@ -23004,189 +20814,15 @@ def _cc_hook_commit(name: str, event: str, body: dict, hook_sid: str,
     return state
 
 
-# 延後 busy 輪詢的參數:hook 回 200 後 claude 才會開跑,spinner 通常在
-# ~0.5-2.5s 內出現;拉 8s 窗口涵蓋慢機器。測試會把這兩個值 patch 小。
-_CC_HOOK_BUSY_POLL_ATTEMPTS = 20
-_CC_HOOK_BUSY_POLL_DELAY = 0.4
-_CC_HOOK_BG_TASKS: set = set()   # 防 GC;done_callback 自清
+# ⚠️ P6:延後 busy 輪詢的那組(`_CC_HOOK_BUSY_POLL_ATTEMPTS` /
+# `_CC_HOOK_BUSY_POLL_DELAY` / `_CC_HOOK_BG_TASKS`)退役 —— 它們等的是
+# 「hook 回 200 之後 pane 上的 spinner 什麼時候出現」,而 pane 沒了。
 
 
-async def _cc_hook_deferred_disambiguate(body: dict, names: list[str],
-                                         hook_sid: str) -> None:
-    """UserPromptSubmit 的同 cwd 消歧延後版:等 hook 已回應、TUI 真正開跑
-    畫出 busy 後再輪詢候選 pane;唯一 busy 者即為事主。"""
-    try:
-        busy = _cc_unique_names(await _cc_busy_hook_candidates(
-            names, attempts=_CC_HOOK_BUSY_POLL_ATTEMPTS,
-            delay=_CC_HOOK_BUSY_POLL_DELAY))
-        if len(busy) == 1:
-            _cc_hook_commit(busy[0], "UserPromptSubmit", body, hook_sid,
-                            "pane_busy_deferred")
-            return
-        _log_event("cc_hook_ambiguous",
-                   hook_event_name="UserPromptSubmit",
-                   candidate_count=len(names),
-                   reason=("pane_busy_deferred_ambiguous" if busy
-                           else "pane_busy_deferred_none"),
-                   hook_sid_hash=_short_hash(hook_sid),
-                   cwd_hash=_short_hash(str(body.get("cwd") or "")))
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_hook_deferred_error", error=type(e).__name__,
-                   error_message=str(e)[:160])
-
-
-def _cc_live_permission_prompt(pane: str):
-    """A bottom-anchored permission modal outranks stale progress above it."""
-    lines = pane.rstrip().splitlines()
-    # The ccs wrapper may append its branded rule after Claude's live footer.
-    # Never strip arbitrary trailing output: it can prove the modal is stale.
-    if lines and re.fullmatch(r"[─━═]{8,}\s+ccs\s+[─━═]+", lines[-1].strip()):
-        lines.pop()
-        while lines and not lines[-1].strip():
-            lines.pop()
-    if not lines or not re.fullmatch(
-            r"esc to cancel(?:\s*[·•].*)?", lines[-1].strip(), re.IGNORECASE):
-        return None
-    footer = len(lines) - 1
-    questions = [i for i, line in enumerate(lines[:footer])
-                 if re.match(r"\s*(?:do you want\b.*|allow this read outside the working directories)\?\s*$",
-                             line, re.IGNORECASE)]
-    if not questions:
-        return None
-    question = questions[-1]
-    options = []
-    for line in lines[question + 1:footer]:
-        match = _cc_opt_match(line)
-        if match:
-            key, label = match.groups()
-            if key != str(len(options) + 1):
-                return None
-            options.append({"key": key, "label": label.strip(), "description": ""})
-        elif line.strip():
-            if not options or _cc_indent(line) < 4:
-                return None
-            options[-1]["description"] = (
-                options[-1]["description"] + " " + line.strip()).strip()
-    if not 2 <= len(options) <= 8:
-        return None
-    if not (any(re.match(r"(?i)^(yes|allow)\b", o["label"]) for o in options)
-            and any(re.match(r"(?i)^(no|deny|don't allow)\b", o["label"]) for o in options)):
-        return None
-    # Include the operation/path, not just an indistinguishable "proceed?".
-    start = next((i + 1 for i in range(question - 1, -1, -1)
-                  if lines[i].strip() and set(lines[i].strip()) <= {"─", "━", "═"}), question)
-    subject = "\n".join(line.strip() for line in lines[start:question]
-                        if line.strip() and not _cc_is_border(line.strip()))
-    outside_read = lines[question].strip().lower() == "allow this read outside the working directories?"
-    heading = subject.split("\nAuto mode and the sandbox", 1)[0] if outside_read else subject
-    title = (heading.replace("\n", " ") + " · " if heading else "") + lines[question].strip()
-    result = {"kind": "menu", "semantic": "permission", "title": title,
-              "detail": subject, "options": options}
-    if outside_read:
-        result["requires_explicit_choice"] = True
-    return result
-
-
-def _cc_live_onboarding_prompt(pane: str):
-    """Recognize the live auto-mode setup form, exposing cancellation only."""
-    lines = pane.rstrip().splitlines()[-40:]
-    if not lines or not re.fullmatch(
-            r"↑/?↓ to navigate\s*[·•]\s*space to toggle\s*[·•]\s*esc to cancel",
-            lines[-1].strip(), re.IGNORECASE):
-        return None
-    start = next((i + 1 for i in range(len(lines) - 2, -1, -1)
-                  if re.fullmatch(r"[▔─━═]{8,}", lines[i].strip())), None)
-    if start is None:
-        return None
-    body = [line.strip() for line in lines[start:-1] if line.strip()]
-    if not body or body[0] != "Teach auto mode about your environment?":
-        return None
-    if not any(re.match(r"❯\s+(?:How you use Claude here|Also scan|Continue)\b", line)
-               for line in body):
-        return None
-    rows = [line.removeprefix("❯").strip() for line in body]
-    if not all(any(re.fullmatch(label + r"\s+(?:on|off)", line) for line in rows)
-               for label in ("Also scan shell history", "Also scan your other repos")):
-        return None
-    return {"kind": "menu", "semantic": "notice",
-            "title": "Claude Code 環境設定：等待操作",
-            "detail": "\n".join(rows) + "\n可取消此導覽；如需設定，請回桌面操作。",
-            "options": [{"key": "cancel_onboarding", "label": "取消導覽",
-                         "description": "只關閉導覽，不同意掃描或變更權限。"}]}
-
-
-def _cc_prompt(pane: str):
-    """Detect a Claude Code interactive choice prompt so the app can render real
-    buttons. Returns {kind,title,options:[{key,label}]} or None.
-    Two shapes: (1) AskUserQuestion / generic numbered menu — anchored on the
-    "Enter to select" footer, labels can be ANY language (a keyword filter here
-    made every Chinese question invisible to the app); (2) permission prompts —
-    the original STRICT keyword path, kept as fallback for older layouts.
-    Live permission modals take precedence over historical busy text."""
-    onboarding = _cc_live_onboarding_prompt(pane)
-    if onboarding:
-        return onboarding
-    permission = _cc_live_permission_prompt(pane)
-    if permission:
-        return permission
-    # A fresh composer below a historical permission must not resurrect it.
-    lines = pane.rstrip().splitlines()
-    if any(re.match(r"\s*❯(?:\s|$)", lines[i]) and not _cc_opt_match(lines[i])
-           and any("esc to cancel" in line.lower() for line in lines[:i])
-           for i in range(max(0, len(lines) - 4), len(lines))):
-        return None
-    low = pane.lower()
-    if "esc to interrupt" in low or _CC_BUSY_RE.search(pane):
-        return None
-    tail = lines[-16:]                  # the prompt always sits at the bottom
-    tail_low = "\n".join(tail).lower()
-    # (1) generic choice menu: the selection footer only exists while a menu is
-    # live, so numbered lines above it ARE the options — no keyword gate needed.
-    if "enter to select" in tail_low:
-        footer_i = max(i for i, ln in enumerate(lines)
-                       if "enter to select" in ln.lower())
-        title, opts, multiselect = _cc_menu_from_footer(lines, footer_i)
-        if len(opts) >= 2:
-            # A1 semantic:泛選單(AskUserQuestion 等)= Approval Hub 的 question,
-            # 不是 permission — app 端永不再用 label 猜語意。kind 欄位維持
-            # "menu"(app 現行相容),語意走新增的 semantic 欄位。
-            out = {"kind": "menu", "semantic": "question", "title": title,
-                   "options": opts[:8], "multiselect": multiselect}
-            # 送出鈕(多選版面才有)+ 頁籤列題號 —— jsonl 路徑在現行 CC 永遠不會
-            # 命中(CC 是答完才 flush transcript,掃過全部 jsonl:288 次
-            # AskUserQuestion 問答、0 筆懸空 tool_use),所以 q_index/q_total
-            # 只能從 pane 解,否則 runtime 永遠是空的。
-            sub = _cc_submit_row(lines, footer_i)
-            if sub:
-                out["submit_label"] = sub["label"]
-                out["submit_focused"] = sub["focused"]
-            for raw in reversed(lines[max(0, footer_i - _CC_TAB_BAR_SCAN):footer_i]):
-                bar = _cc_tab_bar(raw)
-                if bar:
-                    out["q_total"] = bar["q_total"]
-                    out["q_index"] = bar["q_index"]
-                    out["q_headers"] = bar["q_headers"]
-                    break
-            return out
-    has_context = any(k in tail_low for k in ("wants to", "do you want", "proceed?", "would you like"))
-    if has_context:
-        opts = []
-        for ln in tail:
-            s = ln.strip().lstrip("❯>•· ").strip()
-            m = _CC_OPT_NUM_RE.match(s)
-            if m and re.search(r"allow|deny|yes|no|proceed|don.t|reject|approve", s, re.IGNORECASE):
-                opts.append({"key": m.group(1), "label": m.group(2).strip()})
-            elif _CC_OPT_LABEL_RE.match(s):
-                opts.append({"key": str(len(opts) + 1), "label": s[:50]})
-        if opts:
-            title = next((ln.strip()[:140] for ln in tail
-                          if "wants to" in ln.lower() or "do you want" in ln.lower()), "")
-            return {"kind": "menu", "semantic": "permission", "title": title,
-                    "options": opts[:5]}
-    if re.search(r"\(y/n\)|press y\b|y to (confirm|continue|proceed)", tail_low):
-        return {"kind": "yesno", "semantic": "permission", "title": "",
-                "options": [{"key": "y", "label": "是"}, {"key": "n", "label": "否"}]}
-    return None
+# ⚠️ P6(2026-12-22):`_cc_live_permission_prompt` / `_cc_live_onboarding_prompt`
+# / `_cc_prompt` 刪了 —— 它們是**從 pane 文字認出「現在畫面上有一個確認框」**
+# 的那三支,整個刮取版審批的入口。cc2 的審批從 SDK 的 `can_use_tool` 回呼進來,
+# 帶著工具名與參數,不需要認畫面。
 
 
 def _log_hook_dropped(reason: str, event, body: dict) -> None:
@@ -23254,14 +20890,10 @@ async def cc_session_hook(request: Request):
         return {"ok": True, "ignored": True, "reason": "transcript_cwd_mismatch"}
     all_names = _cc_names_for_cwd(body.get("cwd"))
     name, resolution = await _cc_disambiguate_hook_name(body, all_names, hook_sid)
-    if not name and resolution == "needs_busy_poll":
-        # 同 cwd 多候選、快速判據都對不上 → 回應 hook 放行 claude 開跑,
-        # 背景任務等 spinner 出現後用「唯一 busy pane」認人。
-        task = asyncio.create_task(
-            _cc_hook_deferred_disambiguate(body, list(all_names), hook_sid))
-        _CC_HOOK_BG_TASKS.add(task)
-        task.add_done_callback(_CC_HOOK_BG_TASKS.discard)
-        return {"ok": True, "deferred": True, "reason": "busy_poll_deferred"}
+    # ⚠️ P6(2026-12-22):原本這裡還有一條「needs_busy_poll」分支 —— 先回
+    # 200 放行 claude 開跑,背景再輪詢候選 pane、用「唯一在轉圈的那個」認人。
+    # 沒有 pane 就沒有那條救援(見 `_cc_disambiguate_hook_name` 的註解),
+    # 對不上就老實丟掉這一則,不猜。
     if not name:
         _log_event("cc_hook_ambiguous",
                    hook_event_name=event,
@@ -23349,918 +20981,85 @@ async def tg_mirror_event(request: Request):
     return {"ok": ok, "session": session, "id": mid, "stored": ok}
 
 
-async def _cc_refine_q_index(name: str, prompt) -> None:
-    """多題 ask 的題號補件 —— 只在純文字解不出來時才多花一次 capture。
-
-    純文字的頁籤列在「停在 Q1 且已作答」與「停在 Q2 尚未作答」兩種狀態下
-    完全一樣(2026-08-11 實機對照:兩次都是 `←  ☒ Fruits  ☐ Drinks  ☐ Desserts
-    ✔ Submit  →`)。真正的游標是 ANSI 背景色,得用 `capture-pane -pe` 才看得到。
-    單題 / 最後一題的常見情形 `_cc_tab_bar` 已經解得出來,不會走到這裡。
-    """
-    if not isinstance(prompt, dict):
-        return
-    if (prompt.get("q_total") or 0) < 2 or prompt.get("q_index") is not None:
-        return
-    try:
-        rc, pane_e, _ = await _tmux_run("capture-pane", "-pe", "-t", name)
-        if rc:
-            return
-        for raw in reversed(pane_e.splitlines()):
-            bar = _cc_tab_bar(raw)
-            if bar and bar.get("q_index") is not None:
-                prompt["q_index"] = bar["q_index"]
-                return
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_qindex_refine_error", session=name, error=str(e)[:160])
-
-
-async def _cc_status_core(name: str) -> dict:
-    """CC session 的 busy/mode/prompt 判讀 — /ccsessions status 端點與
-    Phase 0 卡片 follower 共用同一份真相。"""
-    if not await _tmux_alive(name):
-        _CC_TURN_STARTED_AT.pop(name, None)
-        return {"busy": False, "running": False, "mode": None, "prompt": None}
-    pane = await _tmux_capture_cached(name)
-    hook_state = _cc_fresh_hook_state(name)
-    # OSC 標題的 spinner 是 cc_detect 最高優先、也最穩的忙碌訊號(優先序 1100),
-    # 兜底判斷直接受益 —— 但它要一次 tmux round-trip,所以傳 lazy 取得器:只有
-    # hook 與 pane 意見相左的那一刻才真的去抓(見 `_cc_busy_verdict`),抓到的
-    # 也有 `_CC_TITLE_CACHE`(與 pane 同 TTL)墊著。
-    verdict = await _cc_busy_verdict(
-        name, pane, hook_state, captured_at=_cc_pane_captured_at(name),
-        get_title=lambda: _tmux_pane_title_cached(name))
-    busy = verdict["busy"]
-    low = pane.lower()
-    # S3 (wave 2): this box's Claude Code cycles FOUR states on shift+tab —
-    # normal → accept edits → plan → auto mode → normal. "accept edits" and
-    # "auto mode" used to both report as "auto", which made the app's mode
-    # picker snap back; they are distinct now (contract: normal|acceptEdits|
-    # plan|auto).
-    if "plan mode on" in low:
-        mode = "plan"
-    elif "accept edits on" in low:
-        mode = "acceptEdits"
-    elif "auto mode on" in low or "bypass" in low:
-        mode = "auto"
-    elif busy:
-        # A running turn replaces the bottom bar with "esc to interrupt" — the
-        # mode marker is hidden, not absent. Claiming "normal" here made the app
-        # snap the user's pick back to 一般 on the next 1.2s reconcile.
-        mode = None
-    else:
-        mode = "normal"
-    prompt = _cc_prompt(pane)
-    if prompt and prompt.get("semantic") == "notice":
-        # This live form hides the mode bar and is waiting for the user, not
-        # executing the turn described by an earlier busy hook.
-        busy, mode = False, None
-    # wave 2: usage meter + full plan text from the transcript jsonl.
-    row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-    jsonl = await _cc_session_jsonl(name, row[1]) if row else None
-    # AskUserQuestion 完整內容(問題全文 + 選項 description)從 jsonl 讀,取代終端
-    # 截斷的螢幕擷取。pane-scrape 偵測到 question 選單 → 換成 jsonl 全文(修「太簡略」);
-    # pane 漏抓且沒在忙 → 也用 jsonl 補上(修「沒跳出來」);忙碌時不補,避免被跳脫的
-    # 殘留 ask 誤觸。權限 y/n(非 tool_use)仍走 pane-scrape。
-    if jsonl:
-        ask = _cc_pending_ask(jsonl, current=prompt if isinstance(prompt, dict) else None)
-        if ask and (
-            (isinstance(prompt, dict) and prompt.get("semantic") == "question")
-            or (prompt is None and not busy)
-        ):
-            prompt = ask
-    await _cc_refine_q_index(name, prompt)
-    st = {"busy": busy, "running": True, "mode": mode, "prompt": prompt}
-    # `model`:現用模型(新增欄,舊 app 不讀不受影響)。app 的設定面板模型
-    # picker 原本只在「切換成功回讀後」才有值 → 首次開面板三個選項全不亮、
-    # 看起來像點了沒反應(2026-11-02 機主回報)。model pin 是 session spawn 時
-    # 實際帶上 `--model` 的那個值(見 _cc_native_claude_cmd),就是權威來源;
-    # 沒 pin(跟隨 CLI 預設)時省略欄位,app 自己退回「未知」不亂標。
-    model = _cc_read_pin(_CC_MODEL_PIN_DIR, name)
-    if model:
-        st["model"] = model
-    # ── 兩個新增欄,舊 app 不讀不受影響 ────────────────────────────────
-    # `busy_since`:回合起算時間(epoch 秒)。app 的 WorkingBar 原本只有一顆
-    # 脈動點,在 2 秒與 20 分鐘看起來一模一樣 —— 遠端遙控最怕的就是這個:
-    # 使用者分不出「在跑」和「死了」。跳動的秒數是「還活著」最直接的訊號。
-    # 不知道就不報(省略欄位),不拿「我第一次看到它在忙」充當起算點 —— 那個
-    # 數字會對一個跑了半小時的回合說「已 2 秒」。
-    if busy:
-        started = _CC_TURN_STARTED_AT.get(name)
-        if started:
-            st["busy_since"] = started
-    elif not verdict["soft_idle"]:
-        # 防 Stop hook 漏掉:看到不忙就把起算點清掉,殘留最多活到下一次輪詢。
-        # 但**推論**出來的 idle 不算看到不忙(`soft_idle`)—— pop 掉就再也回不來,
-        # 下一圈 pane 一轉回來(兜底自動撤銷、或反向逃生門撤銷 api_error 推論)
-        # busy 變回 True 卻沒有 busy_since,app 的 WorkingBar 就退化成只有一顆
-        # 脈動點:使用者又分不出「在跑」與「死了」。推論期間留著它完全無害 ——
-        # `busy_since` 只在 busy 為真時才外送,而真正的回合結束有 hook
-        # (`_cc_hook_commit` 的終止事件)與「hook state 過期後走 pane」兩條路
-        # 都會把它清掉。
-        _CC_TURN_STARTED_AT.pop(name, None)
-    # `blocked`:**它在等人,但我解不出選項**。
-    # 2026-08-18 的「session 叫不起來」事故就是這個狀態:pane 停在一個 Pocket
-    # 的結構化解析接不住的確認框 → hook 沒在忙、`_cc_prompt` 回 None → 回給
-    # app 的狀態與「真的閒置」逐欄相同,畫面上完全看不出差別。當時得靠
-    # scripts/cc-stuck-scan.sh 掃出來、再請人走到電腦前按鍵。
-    # 這裡只回報「在等人」這個事實,**不猜選項** —— 猜了就是替使用者按鈕。
-    # 保守性來自 cc_detect.classify 的預設 fallback 是 idle:沒有規則明確命中
-    # blocked 就不會亮,所以不會對正常閒置的 session 誤報。
-    st["blocked"] = bool(prompt is None and not busy and _cc_pane_blocked(pane))
-    if jsonl:
-        usage, plan = _cc_scan_jsonl(jsonl)
-        if usage:
-            # P2-F5:併累計 token/估算花費(新增欄;used/size 以即時掃描為準)。
-            # v2 session.status 直接帶這顆 dict(見 cc card follower),
-            # 舊 app 只讀 used/size,不受影響。
-            cum = _cc_cum_usage_cached(jsonl)
-            st["usage"] = {**cum, **usage} if cum else usage
-        if prompt and plan and "plan" in low:
-            # The live prompt is a plan approval — hand the app the COMPLETE
-            # plan markdown (the pane preview is truncated by the TUI).
-            prompt["plan"] = plan
-    return st
+# ⚠️ P6(2026-12-22):`_cc_status_core`(v1 status 與卡片流 follower 共用的
+# 那份「真相」)與 `_cc_refine_q_index` 刪了。前者要擷取 pane、判 spinner、
+# 認確認框、對 transcript 的 pending ask;後者是在多題 ask 的情況下回頭去
+# 數「現在停在第幾題」。cc2 的狀態就是 registry 裡的欄位
+# (`_cc2_status_compat` / `CC2Digest._status()`)。
 
 
 @app.get("/ccsessions/{name}/status")
 async def cc_session_status(name: str, request: Request):
+    """這條 session 現在的執行狀態 + 當前 mode/model。
+
+    app 的 CC 卡片 `loadRuntimeState` 走這條讀現況(選單顯示的選中格就是它)。
+    P6 之前還有一條 tmux 路:`_cc_status_core` 擷取 pane、判 spinner、認確認框、
+    再疊一份 `_cc_read_spawn_config` 落盤設定。SDK 後端的狀態來自 registry,
+    不用看畫面猜。
+    """
     _check_auth(request)
-    if _cc_backend(name) == "cc2":
-        # app 的 CC 卡片 loadRuntimeState 走這條讀當前 mode/model;cc2 名字
-        # 以前直接 404 → 選單永遠不知道現況(顯示的選中格對不上實際)。
-        return _cc2_status_compat(name)
-    if not any(r[0] == name for r in _cc_conf_rows()):
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    st = await _cc_status_core(name)
-    # 讀回這條 session 的 launch config(model/effort/permission_mode/…);
-    # 舊 app 不看這欄不受影響,缺欄 = nil。api_key 只回 has_api_key 布林。
-    cfg = _cc_read_spawn_config(name)
-    if cfg:
-        st["spawn_config"] = cfg
-        if cfg.get("model") and not st.get("model"):
-            st["model"] = cfg["model"]
-    if not st["running"]:
-        base = {"busy": False, "running": False}
-        if cfg:
-            base["spawn_config"] = cfg
-        return base
-    return st
-
-
-# Send a single control key into the live TUI (arrows / Enter / Esc / Tab /
-# Shift-Tab / y / n / digits) so interactive prompts, menus and plan-mode toggle
-# can be driven from the phone — closing the gap vs the desktop Claude Code app.
-_CC_KEYS = {
-    "up": "Up", "down": "Down", "left": "Left", "right": "Right",
-    "enter": "Enter", "escape": "Escape", "esc": "Escape",
-    "tab": "Tab", "btab": "BTab", "shift-tab": "BTab", "space": "Space",
-}
+    return _cc2_status_compat(name)
 
 
 @app.post("/ccsessions/{name}/key")
 async def cc_session_key(name: str, request: Request):
+    """送單一控制鍵(方向鍵 / Enter / Esc / Tab / y / n / 數字)進 TUI。
+
+    P6 之後恆 409:這支的全部意義就是「替使用者按 tmux pane 裡的鍵」,SDK 後端
+    沒有 pane 可按。**刻意保留路由**(同 `/login`):舊版 app 的鍵盤面板按下去
+    要看到「這條 session 沒有可按的 TUI」,而不是誤導的 404「session 不存在」。
+
+    真的要回答模型的提問,走結構化審批:
+    `POST /app/v1/approvals/{id}/decision`。
+    """
     _check_auth(request)
-    if not any(r[0] == name for r in _cc_conf_rows()):
-        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    body = await request.json()
-    raw = str(body.get("key") or "").strip()
-    if not raw:
-        raise HTTPException(status_code=400, detail="key required")
-    return await _cc_key_core(name, raw)
+    raise http_err(409, "CC2_KEYS_UNSUPPORTED",
+                   "SDK 後端沒有可以按鍵的 TUI;要回答提問請改用 "
+                   "POST /app/v1/approvals/{id}/decision")
 
 
-# ── 同一個 tmux pane 的「多鍵送出序列」互斥 ─────────────────────────────
-# `/answer` 的送出序列最壞要按十幾個鍵、花二十幾秒(toggle → 導覽 → Enter →
-# 確認頁),中間完全沒有互斥。兩台裝置、卡片 vs 輸入列、`/answer` 撞 `/key`
-# —— 都會把按鍵交錯打進**同一個 pane**:數字是 toggle,交錯的結果是勾錯
-# 選項,最糟的情況是在確認頁按到 Cancel、或多按一次 Down 把提問整個取消。
-# 搶不到就 **409**,不排隊:排隊只會讓第二個請求撐到 app 端 timeout 之後
-# 再重送一次,問題更大。
-_CC_SEQ_LOCKS: dict = {}
-
-
-def _cc_seq_lock(name: str) -> asyncio.Lock:
-    lock = _CC_SEQ_LOCKS.get(name)
-    if lock is None:
-        lock = asyncio.Lock()
-        _CC_SEQ_LOCKS[name] = lock
-    return lock
-
-
-@contextlib.asynccontextmanager
-async def _cc_seq_guard(name: str, what: str = "keys"):
-    """取得該 session 的按鍵序列鎖;已被佔用就 409。
-
-    `lock.locked()` 檢查與 `acquire()` 之間沒有讓權點(未競爭的
-    `Lock.acquire()` 不會 yield),所以在單執行緒事件圈上這是原子的。
-    """
-    lock = _cc_seq_lock(name)
-    if lock.locked():
-        raise http_err(409, "SESSION_BUSY_TYPING",
-                       "這個 session 正在送出另一組按鍵，請稍候再試",
-                       f"another key sequence is in flight (wanted: {what})")
-    await lock.acquire()
-    try:
-        yield
-    finally:
-        lock.release()
-
-
-def _cc_pane_tab_bar(pane: str) -> dict | None:
-    """掃 pane 找 AskUserQuestion 頁籤列(`←  ☒ Fruit  ☐ Drink  … ✔ Submit  →`)
-    → _cc_tab_bar 結果(q_total / q_answered / …);非多題/找不到回 None。
-
-    用**送鍵前**就已在手的 pane 判斷版面,不依賴送鍵後的即時重繪 —— 那在 production
-    負載下會延遲、快取還可能回舊畫面,正是條件式-Enter 第一版在真機失敗的根因
-    (送鍵後抓到尚未前進的舊畫面 → 誤判沒前進 → 補了那個會多吃一題的 Enter)。
-    沿用已驗證的 _cc_tab_bar 解析(q_total / q_answered 純文字就可靠)。"""
-    for raw in pane.splitlines()[:80]:
-        bar = _cc_tab_bar(raw)
-        if bar:
-            return bar
-    return None
-
-
-async def _cc_key_core(name: str, raw: str, *, expected_prompt_sig: str | None = None) -> dict:
-    """cc 控制鍵核心 — v1 與 v2 統一路由(key/approve)共用。"""
-    async with _cc_seq_guard(name, f"key:{raw}"):
-        return await _cc_key_core_locked(name, raw, expected_prompt_sig=expected_prompt_sig)
-
-
-async def _cc_key_core_locked(name: str, raw: str, *, expected_prompt_sig: str | None = None) -> dict:
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    args = ["send-keys", "-t", name]
-    mapped = _CC_KEYS.get(raw.lower())
-    submit_after_key = False
-    need_enter = False                       # 只有問答路徑會設 True(見下)
-    if raw == "cancel_onboarding":
-        # A semantic key keeps a stale card from sending Escape to a new turn.
-        # Validate inside the same session lock as the actual keystroke.
-        _PANE_CACHE.pop(name, None)
-        pane_now = await _tmux_capture_cached(name)
-        if not _cc_live_onboarding_prompt(pane_now):
-            raise http_err(409, "PROMPT_STALE", "onboarding is no longer open")
-        args.append("Escape")
-    elif mapped:
-        args.append(mapped)                  # named control key
-    elif len(raw) == 1 and raw.isprintable():
-        # 選單/是否題的單字元答案(y/n/1-9)—— 送出前先拿「現在」的畫面重驗一次
-        # 是不是真的還有相符的選項在等。App 端的選單清單可能是稍早抓的:如果
-        # CLI 這段時間自己把提示解掉了(auto-accept、逾時、或已經被別的方式
-        # 回掉),畫面上其實已經沒有選單、focus 落在自由輸入框 —— 這時候盲送
-        # 字元只會變成打進聊天框的垃圾字(而且送不出去,因為沒送 Enter),使用
-        # 者會看到同一顆「核准」不斷冒出來、字元越疊越多卻永遠沒有真的解掉。
-        # 沒有相符選項就直接拒絕,好過默默打錯地方。
-        _PANE_CACHE.pop(name, None)           # 強制拿最新畫面,不吃快取
-        pane_now = await _tmux_capture_cached(name)
-        prompt_now = _cc_prompt(pane_now)
-        if expected_prompt_sig is not None and (
-                not prompt_now or _cc_prompt_sig(prompt_now) != expected_prompt_sig):
-            raise http_err(409, "PROMPT_STALE", "the permission request has changed")
-        # Keep key validation in sync with /status: AskUserQuestion details may
-        # only be visible in the transcript jsonl, while the pane has a trimmed
-        # or transient rendering. Still avoid resurrecting stale asks mid-turn.
-        busy_now = _cc_pane_busy(pane_now)
-        row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-        if row and (
-            (isinstance(prompt_now, dict) and prompt_now.get("semantic") == "question")
-            or (prompt_now is None and not busy_now)
-        ):
-            jsonl = await _cc_session_jsonl(name, row[1])
-            ask = _cc_pending_ask(
-                jsonl, current=prompt_now if isinstance(prompt_now, dict) else None
-            ) if jsonl else None
-            if ask:
-                prompt_now = ask
-        valid_keys = {str(o.get("key") or "").lower()
-                      for o in (prompt_now or {}).get("options", [])}
-        if not prompt_now or raw.lower() not in valid_keys:
-            raise http_err(409, "PROMPT_STALE", "no matching live prompt right now",
-                           "the on-screen menu may already be resolved — refresh and retry")
-        # AskUserQuestion / generic question menus need a real submit. Sending
-        # only "1"/"2"/"3" leaves the digit in the TUI selection field on some
-        # Claude Code layouts; permission prompts keep the old single-key path.
-        submit_after_key = (prompt_now or {}).get("semantic") == "question"
-        # 2026-08-19 多題 ask 修復:送鍵**前**就用已在手的 pane 判斷版面。
-        #   ‧ 多題「題目」版面(頁籤還有 ☐ 未答題):現行 CC 數字鍵本身就「選定+前進
-        #     到下一題」,**絕不能補 Enter** —— 補了會多前進一題、把下一題用預設值默默
-        #     答掉(「只點第一題卻連下一題被吃掉→app 題號失步→卡住」的真兇)。
-        #   ‧ 多題「review/送出」版面(頁籤全 ☒、Ready to submit):是一般確認選單,
-        #     數字只選不成交,**要補 Enter** 才送得出去。
-        #   ‧ 單題:沿用數字+Enter(某些版面數字停在選取欄需 Enter;無下一題可污染)。
-        _tab = _cc_pane_tab_bar(pane_now) if submit_after_key else None
-        _multi_q = bool(_tab) and (_tab.get("q_total") or 0) >= 2
-        if _multi_q:
-            # 還有幾題沒答(含當前這題)。>=2 題未答 → 數字鍵自己前進到下一題,
-            # **不補 Enter**(補了會多吃一題)。只剩最後一題(或已在全 ☒ 的 review
-            # 頁)→ 補 Enter:數字答掉最後一題後 TUI 會進 review 頁,Enter 直接送出。
-            # 好處:手機端答完最後一題就完成,不必再顯示/點一次「送出」頁(那頁
-            # /status 根本回 prompt=None、app 看不到 → 是「答完卻卡在最後」的真兇)。
-            _answered = sum(1 for a in (_tab.get("q_answered") or []) if a)
-            _unanswered = (_tab.get("q_total") or 0) - _answered
-            need_enter = _unanswered <= 1
-        else:
-            need_enter = submit_after_key   # 單題:沿用數字+Enter
-        args += ["-l", raw]                  # literal single char (y / n / 1-3)
-    else:
-        raise HTTPException(status_code=400, detail="unsupported key")
-    rc, _, err = await _tmux_run(*args)
-    if rc:
-        raise http_err(502, "TMUX_FAILED", "tmux send-keys failed",
-                       err[:200] or "send-keys failed")
-    # 只有「單題」或「多題的 review/送出頁」才補 Enter;多題的題目版面數字自己前進,
-    # 補 Enter 會多吃一題(見上方 need_enter 計算)。
-    if need_enter:
-        await asyncio.sleep(0.08)
-        rc_enter, _, err_enter = await _tmux_run("send-keys", "-t", name, "Enter")
-        if rc_enter:
-            raise http_err(502, "TMUX_FAILED", "tmux send-keys enter failed",
-                           err_enter[:200] or "send-keys Enter failed")
-    # The key just changed the TUI (mode toggle, menu pick) — a cached pane
-    # would feed the app a pre-keystroke mode/prompt for up to TTL seconds.
-    _PANE_CACHE.pop(name, None)
-    return {"ok": True}
-
-
-# ─────────── AskUserQuestion 多選作答(POST /ccsessions/{name}/answer)──────────
-# 為什麼不能沿用 /key:`_cc_key_core` 對 semantic=="question" 一律「送數字 +
-# 0.08s 後送 Enter」。那在**單選**版面是對的(數字本身就成交,Enter 是保險),
-# 但多選版面的語意完全不同 —— 數字只是「切換游標所在清單的第 N 格勾選」,
-# Enter 是「切換游標那一列」。數字+Enter 的結果會是「勾了 A 又順手切掉 B」
-# 或送出空選集,而且永遠不會真的送出(送出鈕在清單之外)。
+# ⚠️ P6(2026-12-22):`_CC_SEQ_LOCKS` / `_cc_seq_lock` / `_cc_seq_guard` /
+# `_cc_pane_tab_bar` / `_CC_KEYS` / `_cc_key_core(_locked)` 全刪。
 #
-# 以下每一條都是 2026-08-11 在獨立 tmux session(自己開的 claude 2.1.207,
-# 沒碰任何人正在用的 session)實機打過、逐格 capture-pane 對照確認的:
-#   1. 數字 1-9 = 切換第 N 列的勾選;游標不動、不送出。實測送 "1"、"3" 後
-#      畫面變 `[✔] Chips` / `[✔] Fruit`,游標仍在第 1 列。
-#   2. 游標停在「Type something」自由輸入列時,數字**會被打進輸入框**
-#      (實測畫面變成 `❯ 4. [✔] 1` —— 那個 "1" 是文字內容,不是勾選)。
-#      這正是任務書說的「盲送 = 打進聊天框的垃圾字」,所以送數字前先驗游標。
-#   3. Down 逐列往下走,走過最後一列(自由輸入列)再一次 Down 就聚焦到送出鈕,
-#      畫面從 `     Submit`(5 空格)變成 `❯    Submit`。**再往下就會連「Chat
-#      about this」一起聚焦,那時候按 Enter 會變成「找 Claude 聊聊」把整個提問
-#      取消掉** —— 2026-08-11 用本端點實跑時真的踩到了(重繪還沒完成就回讀,
-#      讀到上一格畫面 → 多按一次 Down → Enter 直接把 ask 取消)。所以每一次
-#      按鍵之後都**等畫面真的變了**再判斷,而不是睡固定秒數就當它好了。
-#   4. 送出鈕上按 Enter **不是最終送出**,是進「Review your answers /
-#      Ready to submit your answers?」確認頁;在該頁按 "1"(Submit answers)
-#      才真的成交(實測 CC 回 `User answered Claude's questions: · … → Chips, Fruit`)。
-#   5. 多題時送出鈕文字是 "Next"(推進到下一題),只有最後一題才是 "Submit"。
-#      Tab 在這個版面被外層頁籤列吃掉(會跳到下一題/Submit 頁籤),所以走 Down。
-_CC_ANSWER_KEY_GAP = 0.12      # 每個切換鍵之間的間隔(實測 0.5s 綽綽有餘)
-_CC_ANSWER_SETTLE = 0.06       # 回讀輪詢的間隔
-_CC_ANSWER_SETTLE_TRIES = 12   # 等重繪最多輪幾次(≈0.7s;逾時就用最後一張)
-_CC_ANSWER_CONFIRM_TRIES = 40  # 等確認頁收掉最多輪幾次(≈2.4s;CC 結案要一下)
-_CC_ANSWER_MAX_NAV = 14        # 走到送出鈕的最多 Down 次數(選項上限 8 + 緩衝)
-_CC_REVIEW_MARKERS = ("ready to submit your answers", "review your answers")
-
-# 整條序列的**時間預算**(app 端 client timeout 必須大於它,否則 app 先放棄、
-# 使用者重試 → 同一組答案被送兩次)。實測最壞情形:
-#   toggle 8 次 × (0.7 等重繪 + 0.12 間隔) ≈ 6.6s
-#   導覽 14 次 × 0.7                        ≈ 9.8s
-#   Enter 等換頁  40 × 0.06                 ≈ 2.4s
-#   確認頁「1」等收掉 40 × 0.06             ≈ 2.4s
-#   tmux capture/送鍵 的固定開銷            ≈ 幾百 ms
-# 合計 ≈ 21–22s;抓 28s 當硬預算,超過就中止並明確回報(不會半途留下亂鍵,
-# 因為每一步都閉環驗證過)。
-#   → **app 端 `StudioBridge.swift` 的 timeout 必須 ≥ 35s**(28 + 網路餘裕)。
-_CC_ANSWER_BUDGET_SECS = 28.0
-
-# 冪等:端點本身不冪等的話,「app 逾時 → 使用者重試」= 同一組答案被送兩次
-# (第二次會答到下一題去)。兩條互補的認人方式:
-#
-# 1. **同一個 prompt + 同一組 keys**(`_CC_ANSWER_DONE`):擋雙擊、擋卡片與
-#    輸入列同時送。只在「畫面上還是同一個 prompt」時有效 —— 一旦該 session
-#    的 live prompt 換了簽名就整批清掉,免得下一題剛好長得一樣被誤判成重播。
-# 2. **client_id**(`_CC_ANSWER_CLIENT`):擋 app 逾時後的重送 / OfflineOutbox
-#    補送 —— 那時 prompt 早就換頁了,只有呼叫端自帶的冪等鍵認得出來。
-#    與 `_APP_TURN_INFLIGHT` / `_CX_INPUT_INFLIGHT` 同一套慣例。
-_CC_ANSWER_DONE: dict = {}          # (name, sig, keys, submit) -> {"ts","res"}
-_CC_ANSWER_LAST_SIG: dict = {}      # name -> 上一次看到的 live prompt sig
-_CC_ANSWER_CLIENT: dict = {}        # (name, client_id) -> {"ts","res"}
-_CC_ANSWER_DONE_TTL = 120.0
-_CC_ANSWER_CLIENT_TTL = 600.0
-_CC_ANSWER_DONE_MAX = 256
-
-
-def _cc_answer_prune(store: dict, ttl: float) -> None:
-    now = time.time()
-    for k in [k for k, v in store.items() if now - v["ts"] > ttl]:
-        store.pop(k, None)
-    while len(store) > _CC_ANSWER_DONE_MAX:
-        store.pop(next(iter(store)), None)
-
-
-def _cc_answer_client_get(name: str, client_id: str):
-    if not client_id:
-        return None
-    _cc_answer_prune(_CC_ANSWER_CLIENT, _CC_ANSWER_CLIENT_TTL)
-    hit = _CC_ANSWER_CLIENT.get((name, client_id))
-    return dict(hit["res"], replayed=True) if hit else None
-
-
-def _cc_answer_idem_key(name: str, prompt: dict, keys: list, submit: bool) -> tuple:
-    """live prompt 換了就把這個 session 的舊快取全丟掉。
-
-    簽名比 `_cc_prompt_sig`(只吃 title+options)再多帶送出鈕文字與題號 ——
-    多題 ask 的兩題有可能長得一模一樣，只差在鈕上寫 Next 還是 Submit。
-    """
-    sig = "|".join([_cc_prompt_sig(prompt),
-                    str(prompt.get("submit_label") or ""),
-                    str(prompt.get("q_index") or ""),
-                    str(prompt.get("q_total") or "")])
-    if _CC_ANSWER_LAST_SIG.get(name) != sig:
-        for k in [k for k in _CC_ANSWER_DONE if k[0] == name]:
-            _CC_ANSWER_DONE.pop(k, None)
-        _CC_ANSWER_LAST_SIG[name] = sig
-    return (name, sig, ",".join(keys), bool(submit))
-
-
-def _cc_answer_idem_get(k: tuple):
-    _cc_answer_prune(_CC_ANSWER_DONE, _CC_ANSWER_DONE_TTL)
-    hit = _CC_ANSWER_DONE.get(k)
-    return dict(hit["res"], replayed=True) if hit else None
-
-
-def _cc_answer_idem_put(k: tuple, res: dict, name: str = "",
-                        client_id: str = "") -> None:
-    _CC_ANSWER_DONE[k] = {"ts": time.time(), "res": dict(res)}
-    _cc_answer_prune(_CC_ANSWER_DONE, _CC_ANSWER_DONE_TTL)
-    if client_id:
-        _CC_ANSWER_CLIENT[(name, client_id)] = {"ts": time.time(),
-                                                "res": dict(res)}
-        _cc_answer_prune(_CC_ANSWER_CLIENT, _CC_ANSWER_CLIENT_TTL)
-
-
-async def _cc_fresh_prompt(name: str):
-    """強制拿最新畫面(不吃 5s 快取)→ (pane, prompt)。"""
-    _PANE_CACHE.pop(name, None)
-    pane = await _tmux_capture_cached(name)
-    return pane, _cc_prompt(pane)
-
-
-async def _cc_send(name: str, *args) -> None:
-    rc, _, err = await _tmux_run("send-keys", "-t", name, *args)
-    _PANE_CACHE.pop(name, None)
-    if rc:
-        raise http_err(502, "TMUX_FAILED", "tmux send-keys failed",
-                       err[:200] or "send-keys failed")
-
-
-async def _cc_send_and_redraw(name: str, *args, before: str = "", until=None,
-                              tries: int = 0):
-    """送一個鍵,然後**等畫面真的反映了那個鍵**再回讀 → (pane, prompt)。
-
-    兩層教訓,都是實跑踩出來的:
-    1. 固定 sleep 不夠 —— 重繪比 sleep 慢就會讀到按鍵前的畫面,導覽迴圈誤判
-       「還沒到」而多按一次;在送出鈕上多按一次 Down,游標就落到「Chat about
-       this」,再按 Enter 等於把整個提問取消掉。
-    2. 「整張 pane 變了」也不夠 —— 底部狀態列(`Claude | 5h 80% | 7d 23%`、
-       spinner)自己就會變,於是「畫面變了」在游標還沒動的時候就成立了,
-       第 1 點照樣重演。所以導覽時等的是**游標真的移動了**(`until`),
-       不是「有什麼東西變了」。
-    """
-    await _cc_send(name, *args)
-    pane = before
-    for _ in range(tries or _CC_ANSWER_SETTLE_TRIES):
-        await asyncio.sleep(_CC_ANSWER_SETTLE)
-        _PANE_CACHE.pop(name, None)
-        pane = await _tmux_capture_cached(name)
-        if until(pane) if until else (pane != before):
-            break
-    return pane, _cc_prompt(pane)
-
-
-def _cc_ms_focus_row(lines: list[str]):
-    """游標(❯)停在哪一列 → ("option"|"input"|"submit"|"other", key)。
-
-    多選清單的最後一列永遠是自由輸入列(TUI 原始碼 `[...options, inputOption]`),
-    停在那裡送數字會變成打字,所以要先認出來。
-
-    **「Chat about this」優先於送出鈕**:走過送出鈕之後,實機畫面上兩列都會
-    帶 ❯,但真正吃 Enter 的是 chat(按下去 = 取消整個提問)。誰先回報錯了,
-    後面就會在該退一格的時候直接按 Enter。
-    """
-    sub_i = None
-    sub_focused = False
-    for i, raw in enumerate(lines):
-        if _CC_SUBMIT_ROW_RE.match(raw.rstrip()):
-            sub_i = i
-            sub_focused = raw.lstrip().startswith("❯")
-    if sub_i is not None:
-        for raw in lines[sub_i + 1:]:
-            if raw.lstrip().startswith("❯") and _cc_opt_match(raw):
-                return "other", _cc_opt_match(raw).group(1)
-    if sub_focused:
-        return "submit", ""
-    last_opt_key = ""
-    for i, raw in enumerate(lines):
-        if sub_i is not None and i > sub_i:
-            break                       # 送出鈕以下(Chat about this)不屬於清單
-        m = _cc_opt_match(raw)
-        if m and _CC_CHECKBOX_RE.match(m.group(2).strip()):
-            last_opt_key = m.group(1)
-    for raw in lines:
-        if not raw.lstrip().startswith("❯"):
-            continue
-        m = _cc_opt_match(raw)
-        if not m:
-            continue
-        key = m.group(1)
-        if not _CC_CHECKBOX_RE.match(m.group(2).strip()):
-            return "other", key         # 例:游標在「Chat about this」
-        return ("input" if key == last_opt_key else "option"), key
-    return "other", ""
-
-
-def _cc_ms_checked(prompt: dict) -> set:
-    return {str(o.get("key")) for o in (prompt.get("options") or [])
-            if o.get("checked")}
-
-
-def _cc_answer_stale(prompt, keys: list[str]):
-    """提示還在嗎?這些 key 現在真的存在嗎?—— 不在就別盲送。"""
-    if not isinstance(prompt, dict) or prompt.get("semantic") != "question":
-        return "no live question prompt right now"
-    valid = {str(o.get("key") or "") for o in (prompt.get("options") or [])}
-    missing = [k for k in keys if k not in valid]
-    if missing:
-        return f"keys not on screen: {','.join(missing)}"
-    return ""
+# 那組在解的是「同一個 pane 上兩條送鍵序列互相插隊」—— `/answer` 的多選送出
+# 最壞要按十幾個鍵、花二十幾秒,中間兩台裝置各按一次就會把鍵送進錯的畫面。
+# 沒有 pane 就沒有這個競態:cc2 的回答是一次 API 呼叫,不是一串按鍵。
 
 
 @app.post("/ccsessions/{name}/answer")
 async def cc_session_answer(name: str, request: Request):
-    """AskUserQuestion 多選作答。body {"keys": ["1","3"], "submit": true}
+    """AskUserQuestion 多選作答 —— P6 之後恆 409(見 `_cc2_answer_unsupported`)。
 
-    - `keys` = 作答後**應該被勾選的完整集合**(不是「要按哪幾個鍵」)。因為
-      TUI 的數字是 toggle,若使用者已在終端機上先勾了東西,盲送 keys 會把它
-      切掉;所以這裡先讀畫面上的現況,只送「現況 ⊕ 目標」的差集。
-    - `submit=false` → 只勾選、不送出(版面留在原地,使用者可在終端機接手)。
-    - `submit=true` → 走到內嵌送出鈕按下去;最後一題會再過一次確認頁才成交,
-      非最後一題(鈕上寫 Next)則只推進到下一題,回 `submitted:false` +
-      `advanced:true`,由 app 接著答下一題。
+    退役掉的是整套 TUI 操作:讀畫面現況 → 算「現況 ⊕ 目標」差集(TUI 的數字是
+    toggle,盲送會把使用者先勾的切掉)→ 導覽到內嵌送出鈕 → 最後一題再過一次
+    確認頁。SDK 後端沒有畫面可讀、沒有鍵可按,這套機制在它身上不存在。
+
+    回 **409 + 指路**而不是 404 或假成功:404 會讓 app 以為 session 不存在
+    (它明明在列表上),假成功則是「使用者按了以為送出、模型什麼都沒收到」。
     """
     _check_auth(request)
-    # cc2 後端:TUI 式多選作答不適用(見 _cc2_answer_unsupported)
-    if _cc_backend(name) == "cc2":
-        return await _cc2_answer_unsupported(name)
-    if not any(r[0] == name for r in _cc_conf_rows()):
-        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    body = await request.json()
-    raw_keys = body.get("keys")
-    if isinstance(raw_keys, str):
-        raw_keys = [raw_keys]
-    if not isinstance(raw_keys, list) or not raw_keys:
-        raise http_err(400, "KEYS_REQUIRED", "keys required (list of option keys)")
-    keys, seen = [], set()
-    for k in raw_keys:
-        k = str(k).strip()
-        if not k:
-            continue
-        if len(k) != 1 or not k.isdigit():
-            raise http_err(400, "BAD_KEY", "only single-digit option keys are supported",
-                           f"got {k!r}")
-        if k not in seen:
-            seen.add(k)
-            keys.append(k)
-    if not keys:
-        raise http_err(400, "KEYS_REQUIRED", "keys required (list of option keys)")
-    submit = body.get("submit")
-    submit = True if submit is None else bool(submit)
-    client_id = str(body.get("client_id") or "").strip()[:64]
-    # client_id 冪等要在拿鎖**之前**判 —— 逾時重送時第一次可能還在跑,
-    # 這時直接回原結果比 409「正在打字」對 app 更有用。
-    replay = _cc_answer_client_get(name, client_id)
-    if replay is not None:
-        _log_event("cc_answer_replayed", session=name, client_id=client_id)
-        return replay
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    async with _cc_seq_guard(name, "answer"):
-        replay = _cc_answer_client_get(name, client_id)
-        if replay is not None:
-            return replay
-        return await _cc_answer_locked(name, keys, submit, client_id)
+    return await _cc2_answer_unsupported(name)
 
 
-async def _cc_answer_locked(name: str, keys: list, submit: bool,
-                            client_id: str = "") -> dict:
-    started = time.monotonic()
-
-    def _budget_left() -> float:
-        return _CC_ANSWER_BUDGET_SECS - (time.monotonic() - started)
-
-    def _check_budget(stage: str) -> None:
-        if _budget_left() <= 0:
-            _log_event("cc_answer_budget_exceeded", session=name, stage=stage,
-                       budget=_CC_ANSWER_BUDGET_SECS)
-            raise http_err(504, "ANSWER_TIMEOUT",
-                           "作答序列超過時間預算，已中止（畫面上的勾選維持現狀）",
-                           f"stage={stage} budget={_CC_ANSWER_BUDGET_SECS}s")
-
-    pane, prompt = await _cc_fresh_prompt(name)
-    why = _cc_answer_stale(prompt, keys)
-    if why:
-        raise http_err(409, "PROMPT_STALE", "no matching live prompt right now", why)
-    idem = _cc_answer_idem_key(name, prompt, keys, submit)
-    hit = _cc_answer_idem_get(idem)
-    if hit is not None:
-        # 同一個 prompt 還在畫面上、同一組 keys 又送一次 = 雙擊/兩個入口
-        # 同時送。回原本那次的結果，不要再跑一輪 toggle 把勾選切掉。
-        _log_event("cc_answer_replayed", session=name, keys=",".join(keys))
-        return hit
-    if not prompt.get("multiselect"):
-        # 單選版面:沒有勾選框、沒有送出鈕,語意與 /key 完全相同(數字即成交)。
-        # 讓 app 只維護一條作答路徑,但行為一字不改地沿用既有 /key。
-        # 用 `_locked` 版:序列鎖已經在外層拿著了,再拿一次會自己撞自己。
-        if len(keys) > 1:
-            raise http_err(400, "NOT_MULTISELECT",
-                           "this prompt only accepts one option", "send a single key")
-        res = await _cc_key_core_locked(name, keys[0])
-        out = {"ok": True, "sent": keys, "submitted": True,
-               "multiselect": False, **{k: v for k, v in res.items() if k != "ok"}}
-        _cc_answer_idem_put(idem, out, name, client_id)
-        return out
-
-    lines = pane.splitlines()
-    kind, _focus_key = _cc_ms_focus_row(lines)
-    if kind in ("input", "other"):
-        # 游標在自由輸入列 / Chat about this 上 —— 數字會被當成打字。Up 可以
-        # 把游標移開(TUI 原始碼:輸入列聚焦時 up 仍會傳給清單、chat 聚焦時
-        # up 先取消 chat 焦點)。移不開就不送,寧可回錯也不要打出垃圾字。
-        pane, prompt = await _cc_send_and_redraw(name, "Up", before=pane)
-        if _cc_answer_stale(prompt, keys):
-            raise http_err(409, "PROMPT_STALE", "prompt vanished while re-focusing")
-        kind, _focus_key = _cc_ms_focus_row(pane.splitlines())
-        if kind in ("input", "other"):
-            raise http_err(409, "FOCUS_UNSAFE",
-                           "cursor is on the free-text row — digits would be typed, not toggled",
-                           "move the cursor in the terminal and retry")
-
-    want = set(keys)
-    sent: list[str] = []
-    for _attempt in range(2):
-        have = _cc_ms_checked(prompt)
-        todo = sorted(want ^ have, key=int)
-        if not todo:
-            break
-        for k in todo:                      # 數字是 toggle → 只送「現況 ⊕ 目標」
-            _check_budget("toggle")
-            expect = _cc_ms_checked(prompt) ^ {k}
-            pane, prompt = await _cc_send_and_redraw(
-                name, "-l", k, before=pane,
-                # 等的是「那一格真的翻了」。底部狀態列自己會變,拿整張 pane
-                # 比對會在勾選還沒重繪時就放行,下一輪算差集就算錯 → 又送一次
-                # → 把剛勾好的又切掉。
-                until=lambda p, _e=expect: _cc_ms_checked(_cc_prompt(p) or {}) == _e)
-            sent.append(k)
-            await asyncio.sleep(_CC_ANSWER_KEY_GAP)
-        if _cc_answer_stale(prompt, keys):
-            raise http_err(409, "PROMPT_STALE", "prompt vanished while toggling",
-                           f"sent={','.join(sent)}")
-    final = _cc_ms_checked(prompt)
-    if final != want:
-        # 回讀對不上就**不要**繼續送出 —— 送出一個錯的選集比不送出更糟。
-        _log_event("cc_answer_toggle_mismatch", session=name,
-                   want=sorted(want), got=sorted(final), sent=sent)
-        raise http_err(409, "TOGGLE_MISMATCH",
-                       "on-screen selection does not match the requested keys",
-                       f"want={','.join(sorted(want))} got={','.join(sorted(final))}")
-    out = {"ok": True, "sent": sent, "selected": sorted(final, key=int),
-           "multiselect": True, "submitted": False,
-           "budget_secs": _CC_ANSWER_BUDGET_SECS}
-    if prompt.get("q_total"):
-        out["q_total"] = prompt["q_total"]
-    if not submit:
-        _cc_answer_idem_put(idem, out, name, client_id)
-        return out
-    _check_budget("submit")
-    res = await _cc_multiselect_submit(name, pane, prompt, _check_budget)
-    out.update(res)
-    if out.get("submitted") is False and not out.get("advanced"):
-        # 「確認頁沒收掉」= 這次**沒有成交**。舊碼回 HTTP 200 + submitted:false,
-        # 呼叫端一律把 200 當成功、對使用者說「已送出」—— 那是最壞的一種錯:
-        # 使用者以為答完了,CC 其實還停在確認頁等人按。改成 409,app 不可能誤判。
-        _log_event("cc_answer_not_submitted", session=name,
-                   selected=sorted(final, key=int), detail=str(res)[:160])
-        raise http_err(409, "ANSWER_NOT_SUBMITTED",
-                       "選項已勾好，但確認頁沒有收掉 —— 這次沒有送出，請在終端機確認",
-                       json.dumps({k: v for k, v in out.items() if k != "ok"},
-                                  ensure_ascii=False)[:400])
-    _cc_answer_idem_put(idem, out, name, client_id)
-    return out
-
-
-async def _cc_multiselect_submit(name: str, pane: str, prompt: dict,
-                                 check_budget=None) -> dict:
-    """走到內嵌送出鈕 → Enter → (最後一題)確認頁 → 成交。閉環驗證,不盲送。"""
-    label = prompt.get("submit_label") or ""
-    if not label:
-        raise http_err(409, "NO_SUBMIT_ROW",
-                       "this layout has no inline submit button",
-                       "selection kept; submit from the terminal")
-    # 導覽以「游標現在停在哪一列」為準,不看 `submit_focused` —— 走過頭時
-    # 送出鈕的 ❯ **不會消失**,「Chat about this」也跟著亮,兩列都帶 ❯;只看
-    # submit_focused 會在那個狀態下判定「到了」然後按 Enter,結果是把整個提問
-    # 取消掉(2026-08-11 實跑兩次都栽在這裡)。`_cc_ms_focus_row` 讓 chat 優先。
-    focus = _cc_ms_focus_row(pane.splitlines())
-    presses = 0
-    while focus[0] != "submit" and presses < _CC_ANSWER_MAX_NAV:
-        if check_budget:
-            check_budget("navigate")
-        step = "Up" if focus[0] == "other" else "Down"     # 走過頭就退回來
-        pane, prompt2 = await _cc_send_and_redraw(
-            name, step, before=pane,
-            until=lambda p, _was=focus: _cc_ms_focus_row(p.splitlines()) != _was)
-        presses += 1
-        if not isinstance(prompt2, dict) or not prompt2.get("submit_label"):
-            raise http_err(409, "PROMPT_STALE",
-                           "the menu disappeared while walking to the submit button")
-        label = prompt2.get("submit_label") or label
-        focus = _cc_ms_focus_row(pane.splitlines())
-    if focus[0] != "submit":
-        raise http_err(409, "SUBMIT_UNREACHABLE",
-                       "could not focus the submit button",
-                       f"{presses} presses, cursor is on {focus[0]!r}")
-    # 按下送出鈕之後畫面會整頁換掉(確認頁 / 下一題),但 CC 要一點時間才畫完。
-    # 這裡等的是「真的換頁了」而不是「有東西變了」—— 否則會讀到按 Enter 前的
-    # 選單,把一次成功的送出誤報成「推進到下一題」(實跑踩過)。
-    title_before = str(prompt.get("title") or "")
-
-    def _moved_on(p: str) -> bool:
-        if any(m in p.lower() for m in _CC_REVIEW_MARKERS):
-            return True
-        q = _cc_prompt(p)
-        if not isinstance(q, dict) or q.get("semantic") != "question":
-            return True                       # 選單整個收掉了
-        return str(q.get("title") or "") != title_before
-
-    pane, after = await _cc_send_and_redraw(name, "Enter", before=pane,
-                                            until=_moved_on,
-                                            tries=_CC_ANSWER_CONFIRM_TRIES)
-    low = pane.lower()
-    if any(m in low for m in _CC_REVIEW_MARKERS):
-        # 確認頁:`❯ 1. Submit answers` / `  2. Cancel`(這一頁沒有 "Enter to
-        # select" footer,所以 _cc_prompt 看不到它,只能用文字認)。
-        confirm = next((ln for ln in pane.splitlines()
-                        if re.match(r"^\s*❯?\s*1\.\s+Submit answers\s*$", ln)), None)
-        if not confirm:
-            raise http_err(409, "REVIEW_UNEXPECTED",
-                           "review screen did not offer 'Submit answers'",
-                           "selection kept; confirm from the terminal")
-        # 「畫面變了」不等於「確認頁收掉了」:CC 要花約 1 秒才把提問結掉,期間
-        # 狀態列/spinner 已經在動,確認頁的字還在。實跑時就是這樣把一次**成功**
-        # 的送出回報成 submitted:false —— 所以這裡等的是「確認頁不見了」。
-        await _cc_send(name, "-l", "1")
-        still = True
-        for _ in range(_CC_ANSWER_CONFIRM_TRIES):
-            await asyncio.sleep(_CC_ANSWER_SETTLE)
-            _PANE_CACHE.pop(name, None)
-            pane2 = await _tmux_capture_cached(name)
-            still = any(m in pane2.lower() for m in _CC_REVIEW_MARKERS)
-            if not still:
-                break
-        _log_event("cc_answer_submitted", session=name, nav_presses=presses,
-                   confirmed=not still)
-        return {"submitted": not still, "submit_label": label,
-                "confirmed_review": True}
-    if isinstance(after, dict) and after.get("semantic") == "question":
-        # 還在選單裡 = 剛才那顆是 "Next",已推進到下一題(多題 ask)。
-        await _cc_refine_q_index(name, after)
-        return {"submitted": False, "advanced": True, "submit_label": label,
-                "q_total": after.get("q_total"), "q_index": after.get("q_index")}
-    # 既不是確認頁也不是選單 —— 版面已收掉,當成已送出但標注未確認。
-    _log_event("cc_answer_submitted", session=name, nav_presses=presses,
-               confirmed=False, note="menu_gone_without_review")
-    return {"submitted": True, "submit_label": label, "confirmed_review": False}
-
-
-# ─────────── 批次 3 斷點③:CC waiting_approval → approval feed + 推播 ────────
-# persona(Approval Center)/CX(app-server request)本來就有 approval 記錄;CC 的
-# 「審核」是 TUI prompt,這裡補一個常駐 watcher:prompt 出現 → 建記錄+推播,
-# prompt 消失 → 過期。decide 回流在 _approval_decide_core 的 claude_code 分支
-# (送 TUI 鍵),三線同一條 approval 管線(批次 3 完成判準)。
-
-_CC_APPROVAL_ACTIVE: dict = {}      # name -> {"aid": str, "sig": str}
-_CC_APPROVAL_POLL_SECS = 1.5   # 4.0→1.5:審核偵測延遲主項;只巡 app-owned,可負擔
-_CC_APPROVAL_TTL = 900.0
-
-_CC_ALLOW_RE = re.compile(r"^(always allow|allow|yes)", re.IGNORECASE)
-_CC_DENY_RE = re.compile(r"^(don.t allow|deny|no)", re.IGNORECASE)
-
-
-def _cc_prompt_sig(prompt: dict) -> str:
-    """同一個 prompt 的穩定簽名 — watcher 每 tick 都看到它,不能重複建。"""
-    raw = json.dumps([prompt.get("title"),
-                      [(o.get("key"), o.get("label"))
-                       for o in prompt.get("options") or []]],
-                     ensure_ascii=False, sort_keys=True)
-    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
-
-
-def _cc_ask_sig(prompt: dict) -> str:
-    """「同一個 AskUserQuestion」的簽名 —— 跨題目穩定,答完 Q1 換 Q2 也不變。
-
-    用頁籤列的題目短標籤(`←  ☒ Fruits  ☐ Drinks  ✔ Submit  →`)+ 題數:
-    這兩者在整個 ask 的生命週期裡固定,只有勾選記號會變(已排除)。單題 ask
-    回空字串 —— 單題沒有「推進到下一題」的情境,走原本的建卡路徑就好。
-    """
-    total = prompt.get("q_total") or 0
-    headers = prompt.get("q_headers") or []
-    if total < 2 or not headers:
-        return ""
-    raw = json.dumps([total, headers], ensure_ascii=False)
-    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()[:16]
-
-
-def _cc_find_pending_aid(name: str, sig: str) -> str | None:
-    """重啟/記憶體遺失後,認領 DB 裡同一 live prompt 的既有 pending 審核。
-    背景:`_CC_APPROVAL_ACTIVE` 是行程內狀態,重啟即清空,但 DB 的 pending 列
-    還在;watcher 若 active=None 就盲建新 aid,App 手上的舊 aid 立刻變孤兒——
-    按了 `active.aid != aid` 吃 409、鍵送不進 TUI(2026-07-16 使用者回報「在
-    Pocket 按 CC 審核沒反應,得回 CC 裡按」的根因)。這裡以重建的 prompt sig
-    對映既有 pending 列;找到就認領該 aid(不另建),找不到回 None。"""
-    import sqlite3
-    try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            rows = con.execute(
-                "SELECT id,title,options FROM approvals "
-                "WHERE source=? AND status='pending' ORDER BY created_at DESC",
-                (f"claude_code:{name}",)).fetchall()
-            con.close()
-        finally:
-            con.close()
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_approval_adopt_query_error", session=name, error=str(e)[:160])
-        return None
-    for rid, title, options in rows:
-        try:
-            opts = json.loads(options) if options else []
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_find_pending_aid", _exc, expected=True)
-            opts = []
-        if _cc_prompt_sig({"title": title, "options": opts}) == sig:
-            return rid
-    return None
-
-
-def _cc_reseed_approvals_from_db() -> int:
-    """啟動時把 DB 的 pending CC 審核重新灌回 `_CC_APPROVAL_ACTIVE`,補上重啟
-    清空記憶體與 watcher 首巡(≤1.5s)之間的空窗。同一 session 多筆 pending 時
-    留最新一筆、其餘標 expired(收孤兒重複列)。回重灌筆數。"""
-    import sqlite3
-    try:
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            rows = con.execute(
-                "SELECT id,source,title,options FROM approvals "
-                "WHERE source LIKE 'claude_code:%' AND status='pending' "
-                "ORDER BY created_at DESC").fetchall()
-            con.close()
-        finally:
-            con.close()
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_approval_reseed_error", error=str(e)[:160])
-        return 0
-    seen: set = set()
-    n = 0
-    for rid, source, title, options in rows:
-        name = source.split(":", 1)[1] if ":" in source else source
-        if name in seen:
-            _cc_approval_set_status(rid, "expired")   # 同 session 舊的重複列 → 收掉
-            continue
-        seen.add(name)
-        try:
-            opts = json.loads(options) if options else []
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_reseed_approvals_from_db", _exc, expected=True)
-            opts = []
-        sig = _cc_prompt_sig({"title": title, "options": opts})
-        _CC_APPROVAL_ACTIVE[name] = {"aid": rid, "sig": sig}
-        n += 1
-    if n:
-        _log_event("cc_approval_reseeded", count=n)
-    return n
-
-
-def _cc_choice_key(prompt: dict, approve: bool) -> str:
-    """approve 布林 → prompt option key。認得 allow/deny 字樣就精準選;
-    認不得時 approve=第一個選項、deny=Esc(TUI 的通用取消)。"""
-    if prompt.get("requires_explicit_choice"):
-        raise http_err(400, "EXPLICIT_CHOICE_REQUIRED",
-                       "請選擇明確選項；這個確認包含永久權限設定，不能只傳允許或拒絕")
-    options = prompt.get("options") or []
-    pat = _CC_ALLOW_RE if approve else _CC_DENY_RE
-    for o in options:
-        if pat.match(str(o.get("label") or "").strip()):
-            return str(o.get("key") or "")
-    if approve and options:
-        return str(options[0].get("key") or "")
-    return "esc"
-
+# ─────────── CC 審批:P6(2026-12-22)之後只剩 cc2 那條 ────────────────────
+# 這裡原本是**刮 TUI 畫面**的審批管線:常駐 watcher 每 1.5 秒擷取 pane,認出
+# 權限確認框 → 建 approval 記錄 + 推播,框消失 → 標過期;決議回流靠對 pane
+# 送按鍵。整組(`_CC_APPROVAL_ACTIVE` / `_cc_prompt_sig` / `_cc_ask_sig` /
+# `_cc_find_pending_aid` / `_cc_reseed_approvals_from_db` / `_cc_choice_key` /
+# `_cc_approval_kind|payload|create|update` / `_cc_approval_watcher` /
+# `_start_cc_approval_watcher`)隨 tmux 後端退役。
+#
+# cc2 走的是**結構化**審批:SDK 的 `can_use_tool` 回呼帶著工具名與參數進來
+# (`cc_sdk` 的 `_approval_request`),bridge 這邊只負責鏡進 DB
+# (`_cc2_approval_db_upsert` / `_cc2_approval_db_mark`,見 `cc_sdk.configure()`)。
+# 不用猜畫面、不會把「always allow」的 label 看成按鈕,也沒有 pane 快取造成的
+# 「框已經消失但我們還以為在」那類鬼影。
+#
+# ⚠️ 留下來的 `_cc_approval_set_status` 名字裡有 cc,但它**與 provider 無關**
+# (一句 UPDATE approvals SET status)。grok(`_gk_approval_set_status` 就是它
+# 的別名)、opencode、`_approval_decide_serial` 都在用 —— 不要跟著刪。
 
 def _cc_approval_set_status(aid: str, status: str) -> bool:
     import sqlite3
@@ -24275,119 +21074,6 @@ def _cc_approval_set_status(aid: str, status: str) -> bool:
             if cur.rowcount:
                 _approval_resolved_broadcast(aid, status)   # B2:終局即廣播
             return bool(cur.rowcount)
-        finally:
-            con.close()
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_approval_db_error", approval_id=aid, error=str(e)[:160])
-        return False
-
-
-def _cc_approval_kind(prompt: dict) -> str:
-    # A1:語意在誕生點標好 — _cc_prompt 的分支即分類(泛選單=question、
-    # 權限/yesno=permission);permission 的鍵由 bridge 標 style,app 只渲染,
-    # 不再用 label 猜「哪顆是拒絕」。question 無 danger 語意(spec §2)。
-    semantic = prompt.get("semantic")
-    return semantic if semantic in ("question", "notice") else "permission"
-
-
-def _cc_approval_payload(name: str, prompt: dict) -> dict:
-    """prompt → 審核記錄的可變欄位(title/detail/options/meta)。
-
-    2026-08-11:options 以前只寫 {key,label,style},把 `description` 整段丟掉,
-    而 CC 卡片流預設開,使用者在 Pocket 看到的就是這張卡 —— 等於「選項說明」
-    在最常走的那條路上永遠是空的。多選還多了 multiselect/q_index/q_total
-    三個決定 app 該畫單選還是複選、要不要顯示「第 2/3 題」的欄位。
-    """
-    title = (prompt.get("title") or "").strip() or f"{name} 等待核准"
-    opts_txt = " / ".join(str(o.get("label") or "")[:30]
-                          for o in (prompt.get("options") or [])[:4])
-    detail = f"session: {name}\n{title}" + (f"\n選項: {opts_txt}" if opts_txt else "")
-    if prompt.get("detail") and prompt["detail"] not in title:
-        detail += "\n" + str(prompt["detail"])[:4000]
-    kind = _cc_approval_kind(prompt)
-    options = []
-    for o in (prompt.get("options") or [])[:8]:
-        okey = str(o.get("key") or "").strip()
-        if not okey:
-            continue
-        ent = {"key": okey, "label": str(o.get("label") or "")[:80]}
-        desc = str(o.get("description") or "").strip()
-        if desc:
-            ent["description"] = desc[:400]
-        if o.get("checked") is not None:
-            ent["checked"] = bool(o.get("checked"))
-        if kind == "permission":
-            lab = ent["label"].strip()
-            if _CC_DENY_RE.match(lab):
-                ent["style"] = "danger"
-            elif _CC_ALLOW_RE.match(lab):
-                ent["style"] = "primary"
-            else:
-                ent["style"] = "secondary"
-        options.append(ent)
-    meta = {}
-    if prompt.get("requires_explicit_choice"):
-        meta["requires_explicit_choice"] = True
-    if kind == "question":
-        meta["multiselect"] = bool(prompt.get("multiselect"))
-    for k in ("q_index", "q_total"):
-        if prompt.get(k) is not None:
-            meta[k] = prompt[k]
-    if prompt.get("q_headers"):
-        meta["q_headers"] = prompt["q_headers"]
-    return {"title": title, "detail": detail, "kind": kind, "options": options,
-            "meta": meta}
-
-
-def _cc_approval_create(name: str, prompt: dict) -> str:
-    import sqlite3
-    aid = "cc-" + uuid.uuid4().hex[:24]
-    p = _cc_approval_payload(name, prompt)
-    now = time.time()
-    con = sqlite3.connect(CANON_DB, timeout=30)
-    try:
-        con.execute("INSERT OR REPLACE INTO approvals"
-                    "(id,title,source,risk,detail,created_at,expires_at,status,decided_at,result,callback,"
-                    "session_id,provider,kind,options,meta) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (aid, p["title"], f"claude_code:{name}",
-                     "high" if p["kind"] == "permission" else "low", p["detail"],
-                     now, now + _CC_APPROVAL_TTL, "pending", None, None, None,
-                     f"claude_code:{name}", "claude_code", p["kind"],
-                     json.dumps(p["options"], ensure_ascii=False) if p["options"] else None,
-                     json.dumps(p["meta"], ensure_ascii=False) if p["meta"] else None))
-        con.commit()
-        con.close()
-        return aid
-    finally:
-        con.close()
-
-
-def _cc_approval_update(aid: str, name: str, prompt: dict) -> bool:
-    """就地換掉 pending 審核的內容(同一個 ask 推進到下一題時用)。
-
-    為什麼不重建:`_cc_prompt_sig` 只吃 title+options,多題 ask 每答完一題,
-    畫面上的題目與選項就整組換掉 → sig 變 → 舊卡標 expired、新開一張卡、
-    再推播一次。三題 = 三次推播 + 兩張過期灰卡,而使用者從頭到尾只是在回答
-    同一個提問。同一個 ask 沿用同一個 approval id,App 手上的卡也不會變孤兒。
-    """
-    import sqlite3
-    p = _cc_approval_payload(name, prompt)
-    try:
-        # 只 close 一次(finally),而且 `cur.rowcount` 在 close **之前**讀 ——
-        # 舊碼 try 內 close 完再讀 rowcount,是在已關閉的 cursor 上取值。
-        con = sqlite3.connect(CANON_DB, timeout=30)
-        try:
-            cur = con.execute(
-                "UPDATE approvals SET title=?,detail=?,kind=?,options=?,meta=? "
-                "WHERE id=? AND status='pending'",
-                (p["title"], p["detail"], p["kind"],
-                 json.dumps(p["options"], ensure_ascii=False) if p["options"] else None,
-                 json.dumps(p["meta"], ensure_ascii=False) if p["meta"] else None,
-                 aid))
-            changed = bool(cur.rowcount)
-            con.commit()
-            return changed
         finally:
             con.close()
     except Exception as e:  # noqa: BLE001
@@ -24573,412 +21259,47 @@ async def _hp_choices_watcher():
             _log_event("hp_choices_watcher_error", error=str(e)[:160])
 
 
-async def _cc_approval_watcher():
-    """常駐:每 1.5s 巡一輪 owned CC sessions,強制拿新 pane(不吃 5s 快取)。
-    舊配置(4s 間隔 + 5s 舊 pane)讓「prompt 出現→建 approval」最壞 ~9 秒;
-    現在 ≤1.5s。只巡 app-owned(通常 1-7 條),capture-pane 一次 ~10-20ms,
-    可負擔;順帶把新鮮 pane 回填快取給首頁清單用。"""
-    while True:
-        await asyncio.sleep(_CC_APPROVAL_POLL_SECS)
-        # 作用域 v2:enabled ccsess 一律掃(訂閱制),排除靠 approvals-exclude.txt。
-        # 舊制只掃 app-owned,那批 session 死光後名單空,watcher 靜默斷炊六天
-        # (2026-07-10~16 零 approval)——聊天窗選項卡/審核中心/推播整條跟著死。
-        scope = _cc_approval_scope_names()
-        for name, _workdir, enabled in _cc_conf_rows():
-            if enabled != "1":
-                continue
-            if name not in scope:
-                continue
-            try:
-                _PANE_CACHE.pop(name, None)   # 審核偵測不能吃舊畫面
-                st = await _cc_status_core(name)
-                prompt = st.get("prompt")
-                active = _CC_APPROVAL_ACTIVE.get(name)
-                if prompt:
-                    sig = _cc_prompt_sig(prompt)
-                    if active and active["sig"] == sig:
-                        continue                     # 同一個 prompt,已建過
-                    ask_sig = _cc_ask_sig(prompt)
-                    if (active and ask_sig and active.get("ask_sig") == ask_sig
-                            and (await asyncio.to_thread(
-                                _cc_approval_update, active["aid"], name,
-                                prompt))):
-                        # 同一個 ask 的下一題 → 就地換內容,不過期、不重建、不重推
-                        active["sig"] = sig
-                        try:
-                            _cc_cards_feed_approval(
-                                name, (await asyncio.to_thread(
-                                    _approval_get_row, active["aid"])) or {})
-                        except Exception as e:  # noqa: BLE001
-                            _log_event("cc_cards_feed_error", error=str(e)[:160])
-                        _log_event("cc_approval_question_advanced", session=name,
-                                   approval_id=active["aid"],
-                                   q_index=prompt.get("q_index"),
-                                   q_total=prompt.get("q_total"))
-                        continue
-                    if active:
-                        await asyncio.to_thread(
-                            _cc_approval_set_status, active["aid"], "expired")
-                        try:
-                            _cc_cards_feed_approval(
-                                name, (await asyncio.to_thread(
-                                    _approval_get_row, active["aid"])) or {},
-                                resolved="expired")
-                        except Exception as e:  # noqa: BLE001
-                            _log_event("cc_cards_feed_error", error=str(e)[:160])
-                    # 記憶體沒有(常見於重啟後)→ 先認領 DB 既有的同一 prompt
-                    # pending 列,別另建新 aid 讓 App 手上的舊 aid 變孤兒(按了
-                    # 吃 409、TUI 收不到鍵)。認領到就沿用該 aid,不重推。
-                    adopted = await asyncio.to_thread(
-                        _cc_find_pending_aid, name, sig)
-                    if adopted:
-                        _CC_APPROVAL_ACTIVE[name] = {"aid": adopted, "sig": sig,
-                                                     "ask_sig": ask_sig}
-                        _log_event("cc_approval_adopted", session=name,
-                                   approval_id=adopted)
-                        continue
-                    aid = await asyncio.to_thread(
-                        _cc_approval_create, name, prompt)
-                    _CC_APPROVAL_ACTIVE[name] = {"aid": aid, "sig": sig,
-                                                 "ask_sig": ask_sig}
-                    opts = " / ".join(str(o.get("label") or "")[:20]
-                                      for o in (prompt.get("options") or [])[:3])
-                    _approval_push(aid, prompt.get("title") or f"{name} 等待核准",
-                                   f"{name}" + (f" · {opts}" if opts else ""),
-                                   f"claude_code:{name}")
-                    try:
-                        # A3:CC 卡片流補齊 — pending → approval 卡(三 provider
-                        # 同一組 wire shape,見 carddigest.ApprovalCardMixin)。
-                        _cc_cards_feed_approval(name, (await asyncio.to_thread(
-                            _approval_get_row, aid)) or {})
-                    except Exception as e:  # noqa: BLE001
-                        _log_event("cc_cards_feed_error", error=str(e)[:160])
-                    _log_event("cc_approval_created", session=name,
-                               approval_id=aid)
-                elif active:
-                    # prompt 消失(TUI 上被回掉/回合結束)→ 記錄過期,feed 不留殭屍
-                    rec = (await asyncio.to_thread(
-                        _approval_get_row, active["aid"])) or {}
-                    await asyncio.to_thread(
-                        _cc_approval_set_status, active["aid"], "expired")
-                    try:
-                        _cc_cards_feed_approval(name, rec, resolved="expired")
-                    except Exception as e:  # noqa: BLE001
-                        _log_event("cc_cards_feed_error", error=str(e)[:160])
-                    _CC_APPROVAL_ACTIVE.pop(name, None)
-            except Exception as e:  # noqa: BLE001
-                _log_event("cc_approval_watch_error", session=name,
-                           error=str(e)[:160])
-
-
-# S3 (wave 2): one-tap CC permission-mode / model switching. shift+tab cycles
-# FOUR states on this box (normal → accept edits → plan → auto mode → normal),
-# so instead of blind-counting presses we close the loop: press → fresh pane →
-# check, up to 6 presses. Immune to cycle-order drift across CC versions.
-_CC_MODES = ("normal", "acceptEdits", "plan", "auto")
-_CC_MODE_ALIASES = {"default": "normal"}   # older app builds say "default"
-_CC_MODE_MAX_PRESSES = 6
-
-
-async def _cc_mode_fresh(name: str) -> str | None:
-    _PANE_CACHE.pop(name, None)
-    st = await _cc_status_core(name)
-    return st.get("mode")
-
-
 @app.post("/ccsessions/{name}/mode")
 async def cc_session_mode(name: str, request: Request):
-    """Switch the CC permission mode. body {"mode": "normal"|"acceptEdits"|
-    "plan"|"auto"}. Sends shift+tab (BTab) and VERIFIES via the pane's bottom
-    bar after each press; replies with the mode actually reached."""
+    """切換 CC 的權限模式。body {"mode": "normal"|"acceptEdits"|"plan"|"auto"}。
+
+    P6 之前是「送 shift+tab(BTab),每按一次就回讀底部狀態列驗證真的切到了」
+    —— 盲按驗不了,回合在跑時底部列還會被蓋掉,所以那條路會 409 要人等閒置。
+    SDK 後端直接設 `permission_mode`,沒有畫面可以蓋掉。
+
+    ⚠️ 不能直轉 `v2_cc2_settings`:app 這條路送的是 `{"mode": …}`,settings 只讀
+    `permission_mode` → 200 空轉(畫面切了、實際沒改)。走專用轉接。
+    """
     _check_auth(request)
-    if _cc_backend(name) == "cc2":
-        # 不能直轉 v2_cc2_settings:app 這條路送的是 {"mode": …},settings 只讀
-        # `permission_mode` → 200 空轉(畫面切了、實際沒改)。走專用轉接。
-        return await _v2_cc2_mode_compat(name, request)
-    if not any(r[0] == name for r in _cc_conf_rows()):
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    body = await request.json()
-    raw = str(body.get("mode") or "").strip()
-    target = _CC_MODE_ALIASES.get(raw, raw)
-    if target not in _CC_MODES:
-        raise HTTPException(status_code=400,
-                            detail=f"mode must be one of {'|'.join(_CC_MODES)}")
-    mode = await _cc_mode_fresh(name)
-    if mode is None:
-        # A running turn hides the bottom-bar mode marker — a blind toggle
-        # could not be verified, so refuse instead of guessing.
-        raise http_err(409, "CC_BUSY", "turn running; mode bar hidden — retry when idle")
-    presses = 0
-    while mode != target and presses < _CC_MODE_MAX_PRESSES:
-        rc, _, err = await _tmux_run("send-keys", "-t", name, "BTab")
-        if rc:
-            raise http_err(502, "TMUX_FAILED", "tmux send-keys failed",
-                           err[:200] or "send-keys failed")
-        presses += 1
-        await asyncio.sleep(0.35)          # let the TUI repaint the bottom bar
-        mode = await _cc_mode_fresh(name)
-    _log_event("cc_mode_switch", session=name, target=target,
-               reached=mode, presses=presses)
-    if mode != target:
-        raise http_err(502, "MODE_UNREACHED",
-                       f"sent {presses} shift+tab, pane reports {mode or 'unknown'}")
-    return {"ok": True, "mode": mode, "presses": presses}
+    return await _v2_cc2_mode_compat(name, request)
 
 
-_CC_MODEL_RE = re.compile(r"^[A-Za-z0-9 ._/-]{1,60}$")
-
-# CC 的 `/model <name>` 在近版會先跳一個「Switch model?」確認框(數字選單,第一顆
-# 是切換、第二顆是保留);舊版則直接切、不跳框。handler **必須把這個確認框按掉**
-# 才算真的換了模型。
-# 建立原因:2026-10-07 查到的真 bug —— 舊程式打完 /model 只 sleep 0.8s、看畫面
-# 尾巴有沒有 model 名字就回,而確認框文字(「switch to <name>?」)裡本來就有那個
-# 名字 → 永遠回 confirmed=true 的假陽性,卻**從來沒按 Yes**。結果:模型沒換、
-# app 以為成功、而且留下一個卡住的確認框(就是 Pocket-Main「換了模型卻叫不起來、
-# 卡 2.5 小時」那個框 —— 選模型這動作本身在製造它)。
-_CC_MODEL_CONFIRM_POLL_SECS = 3.0
-
-# ── /model 的全域持久化外溢防護(2026-11-21,機主回報)────────────────────
-# 近版 Claude Code 的 `/model` 不只切當前 session,還會把選擇**寫進全域設定**
-# (~/.claude.json 頂層 "model" 與 ~/.claude/settings.json 的 "model")。
-# Pocket 的語意是「切這條 session 的模型」,結果卻改掉機主整台機器的預設 ——
-# 回官方 CLI/桌面發現模型被換成 opus 系(機主 2026-11-21 回報,實錄:
-# 11-13 FLiPER 切 opus → 全域變 claude-opus-5-5)。
-# 對策:送 /model 前快照兩個檔的 model 欄位,確認成交後還原 —— 活著的
-# session 模型在行程記憶體裡,檔案還原不影響它;全域預設則保持機主自己的。
-_CC_GLOBAL_MODEL_FILES = (
-    os.path.expanduser("~/.claude.json"),
-    os.path.expanduser("~/.claude/settings.json"),
-)
-
-
-def _cc_snapshot_global_model() -> dict:
-    """記下兩個設定檔頂層 "model" 的現值(檔案不存在/無欄位記 None)。"""
-    snap = {}
-    for path in _CC_GLOBAL_MODEL_FILES:
-        try:
-            with open(path, encoding="utf-8") as f:
-                snap[path] = json.load(f).get("model")
-        except FileNotFoundError:
-            snap[path] = None
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("cc_model_snapshot", _exc, expected=True)
-            snap[path] = Ellipsis   # 讀不懂 → 還原時跳過,別把壞檔越改越壞
-    return snap
-
-
-def _cc_restore_global_model(snap: dict) -> None:
-    """把被 /model 外溢改掉的全域 "model" 還原成快照值。
-
-    只在「現值 ≠ 快照值」時動檔案;快照時就沒有欄位的(None)→ 刪掉外溢寫入
-    的欄位。整段 best-effort:還原失敗留痕不炸(切換本身已成功)。"""
-    for path, want in snap.items():
-        if want is Ellipsis:
-            continue
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except FileNotFoundError:
-            continue
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("cc_model_restore_read", _exc, expected=True)
-            continue
-        cur = data.get("model")
-        if cur == want:
-            continue
-        if want is None:
-            data.pop("model", None)
-        else:
-            data["model"] = want
-        try:
-            tmp = path + ".tmp-modelpin"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-            _log_event("cc_model_global_restored", file=os.path.basename(path),
-                       spilled=str(cur), restored=str(want))
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("cc_model_restore_write", _exc, expected=True)
-_CC_MODEL_YES_RE = re.compile(r"\b(yes|switch|confirm)\b|\buse\b", re.IGNORECASE)
-_CC_MODEL_NO_RE = re.compile(r"\b(no|keep|cancel|stay)\b|don.?t", re.IGNORECASE)
-_CC_MODEL_ERR_RE = re.compile(
-    r"unknown model|not a valid|invalid model|no such model|couldn.?t find|no model",
-    re.IGNORECASE)
-
-
-def _cc_model_confirm_key(prompt) -> str | None:
-    """若 prompt 是 /model 的「Switch model?」確認框,回該按的「切換(Yes)」鍵;
-    認不出就回 None,呼叫端**不盲按**(避免把一個誤跳的 picker 按成別的模型)。
-    主訊號 = 某顆選項 label 像 yes/switch/confirm/use 且不含 no/keep;抓不到但
-    標題確實在講 switch model → 退回第一個數字選項(CC 切換框第一顆固定是 Yes)。"""
-    if not isinstance(prompt, dict):
-        return None
-    opts = prompt.get("options") or []
-    for o in opts:
-        label = str(o.get("label") or "")
-        if _CC_MODEL_YES_RE.search(label) and not _CC_MODEL_NO_RE.search(label):
-            k = str(o.get("key") or "").strip()
-            if len(k) == 1 and k.isdigit():
-                return k
-    title = str(prompt.get("title") or "").lower()
-    if "switch model" in title or ("model" in title and "?" in title):
-        for o in opts:
-            k = str(o.get("key") or "").strip()
-            if len(k) == 1 and k.isdigit():
-                return k
-    return None
-
-
-def _cc_model_switch_key(pane: str) -> str | None:
-    """直接從畫面認 CC 的「Switch model?」確認框,回「Yes, switch…」那顆的數字鍵。
-
-    為什麼不走 `_cc_prompt`:這個框**沒有** "Enter to select" footer、標題也不含
-    權限關鍵字(wants to / do you want / proceed?),所以 `_cc_prompt` 一律回 None
-    —— 2026-10-25 實測:模型選了沒反應的真因就在這裡,偵測器根本看不到這個框,
-    於是沒人去按它、還謊報切換成功。這支專認它,認不出回 None(不盲按)。"""
-    tail = pane.splitlines()[-14:]
-    if "switch model?" not in "\n".join(tail).lower():
-        return None
-    for ln in tail:
-        s = ln.strip().lstrip("❯>•· ").strip()
-        m = _CC_OPT_NUM_RE.match(s)
-        if m and re.search(r"yes|switch", s, re.IGNORECASE) \
-                and not re.search(r"\bno\b|go back|cancel|keep", s, re.IGNORECASE):
-            k = m.group(1)
-            if len(k) == 1 and k.isdigit():
-                return k
-    return None
+# ⚠️ P6(2026-12-22):`_cc_model_switch_key` 刪了 —— 它專門從畫面尾端認
+# 「Switch model?」那個確認框、找出「Yes, switch…」是第幾顆。那個框連
+# `_cc_prompt` 都看不到(沒有 footer、標題不含權限關鍵字),所以得另外寫一支
+# 專認它。SDK 後端換模型是 `apply_runtime_settings` 的一次呼叫,沒有框要按。
 
 
 @app.post("/ccsessions/{name}/model")
 async def cc_session_model(name: str, request: Request):
-    """Switch the CC model by typing the /model slash command into the live TUI
-    and then COMPLETING the "Switch model?" confirmation dialog recent Claude
-    Code shows. body {"model": "opus"|"sonnet"|full model name}.
+    """切換這條 session 的模型。body {"model": "opus"|"sonnet"|完整模型名}。
 
-    Honest result: `confirmed` is only true when the dialog was resolved (or no
-    dialog appeared on older CC) AND no "unknown model" error is on screen. A
-    rejected name → 422; a prompt still stuck on screen → 502. The old handler
-    never pressed Yes and reported a false-positive `confirmed` off the dialog
-    text — see the note on _CC_MODEL_CONFIRM_POLL_SECS."""
+    P6 之前是把 `/model <name>` 打進 live TUI,再**完成近版 CC 跳出來的
+    「Switch model?」確認框**。那條路上每一格都是坑:確認框會吃掉輸入框的字
+    (通用貼字驗證誤判成沒送進去)、舊版不跳框直接切、`confirmed` 曾經是看
+    對話框文字猜出來的假陽性,還要防「切到全域設定外溢」。
+
+    SDK 後端是 per-session 設定,一次呼叫就定了。
+
+    ⚠️ 不能直轉 `v2_cc2_settings`:app 期待 `{model, confirmed}`,settings 的回應
+    缺這兩欄 → app 端 decode 失敗,會把成功當失敗回滾。走專用轉接補形狀。
+    """
     _check_auth(request)
-    if _cc_backend(name) == "cc2":
-        # app 期待 {model, confirmed};settings 的回應缺這兩欄 → app 端
-        # decode 失敗把成功當失敗回滾。走專用轉接補形狀。
-        return await _v2_cc2_model_compat(name, request)
-    if not any(r[0] == name for r in _cc_conf_rows()):
+    if _cc_backend(name) != "cc2":
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    body = await request.json()
-    model = str(body.get("model") or "").strip()
-    if not _CC_MODEL_RE.match(model):
-        raise HTTPException(status_code=400, detail="invalid model name")
-    pane_before = await _cc_capture_pane_fresh(name)
-    if _cc_pane_busy(pane_before):
-        raise http_err(409, "CC_BUSY", "turn running; model switch needs an idle prompt")
-    # 序列化:同一個 session 的 /model 不要跟 answer/key 交錯送鍵。
-    async with _cc_seq_guard(name, "model"):
-        # 全域外溢防護:見 _cc_snapshot_global_model。
-        global_snap = _cc_snapshot_global_model()
-        # 1) 打 /model <name> 送出。expect_dialog=True:/model 一送出就跳確認框、
-        #    吃掉輸入框的字,通用貼字驗證會誤判成「沒送進去」—— 旗標讓它看到確認框
-        #    就當成功,交棒給下面的輪詢去按(2026-10-25 修「模型選了沒反應」)。
-        await _cc_paste_text(name, f"/model {model}", expect_dialog=True)
-        # 2) 輪詢等「Switch model?」確認框出現(近版 CC 會跳;舊版不跳直接切)。
-        deadline = time.monotonic() + _CC_MODEL_CONFIRM_POLL_SECS
-        yes_key = None
-        pane = pane_before
-        while time.monotonic() < deadline:
-            await asyncio.sleep(0.3)
-            _PANE_CACHE.pop(name, None)
-            pane = await _cc_capture_pane_fresh(name)
-            # 主偵測:直接認「Switch model?」框(`_cc_prompt` 看不到它)。
-            # 退路:舊的 prompt-dict 路徑,留著相容其他版面。
-            yes_key = _cc_model_switch_key(pane) or _cc_model_confirm_key(_cc_prompt(pane))
-            if yes_key:
-                break
-        # 3) 有確認框 → 按「切換」把它按掉(部分版面數字即成交,部分要補 Enter)。
-        answered = False
-        if yes_key:
-            await _tmux_run("send-keys", "-t", name, "-l", yes_key)
-            await asyncio.sleep(0.4)
-            _PANE_CACHE.pop(name, None)
-            pane = await _cc_capture_pane_fresh(name)
-            # 還停在框上(兩種偵測任一仍看到)→ 補 Enter 成交。
-            if _cc_prompt(pane) is not None or _cc_model_switch_key(pane) is not None:
-                await _tmux_run("send-keys", "-t", name, "Enter")
-                await asyncio.sleep(0.4)
-                _PANE_CACHE.pop(name, None)
-                pane = await _cc_capture_pane_fresh(name)
-            answered = True
-        # 4) 誠實判定。兩種框任一還在 = 沒成交(`_cc_prompt` 對 Switch model 框
-        #    永遠回 None,只靠它會把「框還開著」誤判成成功 —— 2026-10-25 的假成功)。
-        still = _cc_prompt(pane) is not None or _cc_model_switch_key(pane) is not None
-        tail = "\n".join(pane.strip().splitlines()[-14:])
-        had_error = bool(_CC_MODEL_ERR_RE.search(tail))
-        _log_event("cc_model_switch", session=name, model=model,
-                   answered_dialog=answered, had_error=had_error,
-                   confirmed=(not still and not had_error))
-        if had_error:
-            raise http_err(422, "MODEL_REJECTED",
-                           f"CC 不接受模型名稱「{model}」(未知/無效)",
-                           tail[-200:])
-        if still:
-            # 確認框還在/又冒出別的選單 → 沒成交,別謊報成功。
-            raise http_err(502, "MODEL_CONFIRM_UNRESOLVED",
-                           "sent /model but a prompt is still on screen — not switched",
-                           tail[-200:])
-        # 切成功 → 把 /model 外溢寫進全域設定的 "model" 還原(活 session 不受
-        # 影響 —— 它的模型在行程裡;機主的全域預設不該被一條 session 的選擇改走)。
-        _cc_restore_global_model(global_snap)
-        # 落 pin。status 下次回讀即反映現用模型(picker 會亮),
-        # 且 session 重啟沿用。
-        _cc_write_model_pin(name, model)
-        return {"ok": True, "model": model, "confirmed": True,
-                "answered_dialog": answered}
-
-
-# ───────────────────────── /app/v2 control-plane facade ─────────────────────
-# Additive: aggregates claude_code / codex / hermes into one Session shape
-# (docs/CONTROL_PLANE_V2.md). CC sessions awaiting a permission prompt surface as
-# status=waiting_approval so the app can list them. v1/ccsessions/codexsessions
-# stay untouched.
-
-async def _v2_cc_state(name: str):
-    if not await _tmux_alive(name):
-        return ("failed", None)
-    _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-    prompt = _cc_prompt(pane)
-    if prompt:
-        return ("waiting_approval", prompt)
-    busy = _cc_pane_busy(pane)
-    return ("running" if busy else "idle", None)
-
-
-@app.get("/app/v2/cc/{name}/detect_explain")
-async def v2_cc_detect_explain(name: str, request: Request):
-    """herdr `agent explain` 的等價端點:吐出 cc_detect 每條規則的命中結果與
-    證據行。偵測跑歪(busy 卡住/blocked 沒抓到)時打這支,不用上主機重演 regex。
-    注意 title 抓的是 tmux pane_title 的**原始值** —— _cc_pane_title 會剝掉
-    braille spinner 等狀態前綴,那正是 osc_title_working 規則要看的訊號。"""
-    _check_auth(request)
-    if not any(r[0] == name for r in _cc_conf_rows()):
-        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
-    if not await _tmux_alive(name):
-        raise http_err(409, "SESSION_NOT_RUNNING", "session not running")
-    pane = await _cc_capture_pane_fresh(name)
-    title = None
-    try:
-        rc, out, _ = await _tmux_run("display-message", "-t", name, "-p", "#{pane_title}")
-        if rc == 0:
-            title = (out or "").strip() or None
-    except Exception as _exc:  # noqa: BLE001 — title 只是加分訊號,拿不到照樣解釋
-        _log_exc("v2_cc_detect_explain", _exc, expected=True)
-    return {"session": name, "pane_title": title,
-            **cc_detect.explain(pane, title)}
+    return await _v2_cc2_model_compat(name, request)
 
 
 @app.get("/app/v2/agents")
@@ -25036,28 +21357,11 @@ async def v2_sessions(request: Request, provider: str = "", status: str = "",
     out = []
     degraded = []   # 取清單失敗的 provider(目前只有 codex 分支會標)
     out.extend(await _delegation_v2_sessions())
-    for name, workdir, enabled in _cc_conf_rows():
-        if enabled != "1":
-            continue
-        st, prompt = await _v2_cc_state(name)
-        caps = ["input", "interrupt", "keys", "attachments", "replay", "follow"]
-        if prompt:
-            caps.append("approve")
-        meta = {}
-        if prompt:
-            meta["prompt"] = prompt   # 相容期保留(A4 刪),app 舊版仍讀這裡
-            # A1:meta.approval 統一物件 — 由 watcher 建的 DB 列對回。watcher
-            # 巡週期 1.5s,prompt 剛出現的窄縫可能還沒有列 → 只給 prompt。
-            active = _CC_APPROVAL_ACTIVE.get(name)
-            d = (await asyncio.to_thread(
-                _approval_get_row, str(active.get("aid")))) if active else None
-            if d and d.get("status") == "pending":
-                meta["approval"] = d
-        out.append({"id": f"claude_code:{name}", "provider": "claude_code", "title": name,
-                    "subtitle": workdir, "status": st,
-                    # A confirmed turn/interrupt, not the most recently touched file in a shared cwd.
-                    "last_event_at": _v2_iso_utc((_CC_HOOK_STATE.get(name) or {}).get("updated_at")),
-                    "capabilities": caps, "meta": meta})
+    # ⚠️ P6(2026-12-22):這裡原本有一段「ccsess 設定檔的每一列 → 一筆
+    # `claude_code:{name}`」,狀態靠 `_v2_cc_state()` 擷取 pane 現算。tmux 後端
+    # 退役後 CC 的列統一由下面 `cc_sdk.registry().v2_rows()` 出(id 是
+    # `cc2:{name}`);app 點進卡片時仍送 `claude_code:{name}`,由 `_v2_card_source`
+    # 解回 cc2 —— 那條相容路徑**不要動**,它是 app 零改動的支點。
     # A1(spec §7-5):hermes persona 有 pending 待審 → waiting_approval +
     # meta.approval 統一物件(之前恆 idle 是 spec 點名的缺口)。
     hp_pending = await asyncio.to_thread(_hermes_pending_by_session)
@@ -25730,13 +22034,6 @@ async def v2_session_approve(session_id: str, request: Request):
         result = await _approval_decide_core(uni_aid, body)
         return {"ok": True, "session_id": session_id, **result}
     src = _v2_card_source(session_id)
-    if src[0] == "cc":
-        key = str(body.get("key") or "").strip()
-        if not key:
-            raise http_err(400, "KEY_REQUIRED",
-                           "cc approve 需要 key(approval 卡/prompt 的 option key)")
-        res = await _cc_key_core(src[1], key)
-        return {"ok": True, "session_id": session_id, **res}
     if src[0] == "hp":
         aid = str(body.get("approval_id") or "").strip()
         if not aid:
@@ -25809,10 +22106,21 @@ async def v2_session_input(session_id: str, request: Request):
     _check_auth(request)
     body = await _json_body(request)
     src = _v2_card_source(session_id)
-    if getattr(getattr(request, "state", None), "line_remote", False) is True and src[0] == "cc":
+    # ── 借用電腦 / LINE 這兩條「不是機主本人裝置」的入口:只准送**一般訊息** ──
+    #
+    # 為什麼這條守門不能跟著 tmux 一起刪:`!cmd` 在 Claude Code 裡是**直接執行
+    # shell**、`/cmd` 是斜線指令,兩者都繞過「模型決定做什麼 → 走審批」那條路。
+    # 借來的瀏覽器與 LINE 對話框不該有那個權限。
+    #
+    # P6(2026-12-22)之前這裡還多一道 `_cc_composer_region(pane) is None` ——
+    # 「游標不在對話輸入區就拒絕」,防的是把字打進某個確認框。SDK 後端沒有
+    # pane、也沒有「打錯地方」這回事(submit 一定進對話),所以只留前綴這條。
+    if src[0] == "cc2" and (
+            getattr(getattr(request, "state", None), "line_remote", False) is True):
         message = str(body.get("text") or body.get("content") or "").lstrip()
-        if message.startswith(("!", "/")) or _cc_composer_region(await _cc_capture_pane_fresh(src[1])) is None:
-            raise http_err(403, "SCOPE_FORBIDDEN", "LINE 只能在 Claude 對話輸入區傳訊息")
+        if message.startswith(("!", "/")):
+            raise http_err(403, "SCOPE_FORBIDDEN",
+                           "LINE 只能傳一般訊息,不能下 ! 或斜線指令")
     if getattr(getattr(request, "state", None), "console_remote", False) is True:
         atts = body.get("attachments") or []
         if (set(body) - {"content", "text", "client_id", "attachments"} or
@@ -25820,23 +22128,15 @@ async def v2_session_input(session_id: str, request: Request):
                           any(not isinstance(a, dict) or set(a) - {"kind", "filename", "mime", "data"}
                               or not isinstance(a.get("data"), str) or not a["data"].startswith("data:") for a in atts))):
             raise http_err(403, "SCOPE_FORBIDDEN", "只能送出訊息與此瀏覽器上傳的附件")
-        if src[0] == "cc":
+        if src[0] == "cc2":
             message = str(body.get("text") or body.get("content") or "").lstrip()
-            if message.startswith(("!", "/")) or _cc_composer_region(await _cc_capture_pane_fresh(src[1])) is None:
-                raise http_err(403, "SCOPE_FORBIDDEN", "借用電腦只能在 Claude 對話輸入區傳訊息")
+            if message.startswith(("!", "/")):
+                raise http_err(403, "SCOPE_FORBIDDEN",
+                               "借用電腦只能傳一般訊息,不能下 ! 或斜線指令")
     # 戶政:任何 turn 輸入 = 活著的證據(active⇄idle 的 idle 判定基準)。
     _registry_call_safe("touch", session_id)
     if src[0] == "cx" and not session_id.startswith("codex:"):
         _registry_call_safe("touch", f"codex:{src[1]}")
-    if src[0] == "cc":
-        marker = _CONSOLE_CC_INPUT.set(
-            getattr(getattr(request, "state", None), "console_remote", False) is True or
-            getattr(getattr(request, "state", None), "line_remote", False) is True)
-        try:
-            res = await _cc_input_core(src[1], body)
-        finally:
-            _CONSOLE_CC_INPUT.reset(marker)
-        return {"session_id": session_id, **res}
     if src[0] == "oc":
         return await _oc_input_core(src[1], session_id, body)
     if src[0] == "gm":
@@ -25848,65 +22148,7 @@ async def v2_session_input(session_id: str, request: Request):
     if src[0] == "mu":
         return await _mu_input_core(src[1], session_id, body)
     if src[0] == "cc2":
-        # CC2 seam:忙碌 → 排隊(turn end 後 drain,同 CX pending_inputs
-        # 語意);turn 本體/卡片流全在 cc_sdk.py,這裡只做驗證與轉發。
-        content = (body.get("content") or body.get("text") or "").strip()
-        attachments = body.get("attachments") or []
-        sess = cc_sdk.registry().get(src[1])
-        # 附件轉發 —— 與 tmux CC(`_cc_input_core_locked`)同一套:存到本機、
-        # 語音先轉寫成文字、其餘把 on-disk 路徑接進訊息(Claude Code 的 Read
-        # 讀得了檔案、也看得懂圖),並把帶 path 的 metadata 餵進 input.accepted
-        # 卡,app 才顯示得出縮圖而不是「來源已失效」。
-        # 原本 cc2 一律 400 拒收,而附件是 Pocket 的主要輸入方式之一。
-        att_meta: list = []
-        if attachments:
-            _att_guard(attachments)
-            stt_lang = str(body.get("stt_lang") or "").strip()
-            saved: list[str] = []
-            voice_lines: list[str] = []
-            for a in attachments:
-                path = _save_attachment(a, (a or {}).get("filename") or "file")
-                if not path:
-                    continue
-                if (a or {}).get("kind") == "audio":
-                    t = await asyncio.to_thread(_transcribe, path, "", stt_lang)
-                    if t:
-                        voice_lines.append(t)
-                else:
-                    saved.append(path)
-                    meta = {"path": path, "available": True}
-                    for k in ("kind", "filename", "mime"):
-                        if (a or {}).get(k) not in (None, ""):
-                            meta[k] = a.get(k)
-                    att_meta.append(meta)
-            if voice_lines:
-                content = (content + " " + " ".join(voice_lines)).strip()
-            if saved:
-                refs = " ".join(saved)
-                content = (content
-                           + f"  [附件已存到本機,請用 Read 讀取/檢視: {refs}]").strip()
-        if not content:
-            raise HTTPException(status_code=400, detail="empty")
-        # client_id 冪等閘門 —— 與 tmux CC(`_cc_input_core`)、CX、persona 同一套。
-        # cc2 原本收了 client_id 卻只拿去餵卡片:手機換網的瞬間新舊兩條連線各送
-        # 一次,就是**重複執行一次指令**(cc2 能跑 shell,比重複顯示嚴重得多)。
-        # tmux 那邊 2026-10-25 已修,cc2 漏了;而 cc2 現在還是 team worker 的
-        # 預設 provider(CC_DEFAULT_PROVIDER),風險是實際存在的。
-        cid = str(body.get("client_id") or "").strip()
-        entry, prior = await _cc_input_claim(f"cc2:{src[1]}", cid)
-        if prior is not None:
-            _log_event("cc2_input_deduped", session=src[1], client_id=cid[:16])
-            return await _cc_input_replay(prior)
-        try:
-            res = await sess.submit(content, attachments=att_meta, client_id=cid)
-        except BaseException:
-            _cc_input_release(entry)   # 失敗要放掉,否則重試被自己擋一個 TTL
-            raise
-        out = {"ok": True, "session_id": session_id, "accepted": True, **res}
-        if att_meta:
-            out["attachments"] = len(att_meta)
-        _cc_input_settle(entry, out)
-        return out
+        return await _cc2_input_core(src[1], session_id, body)
     if src[0] == "cx":
         client = _cx_client_for_thread(src[1])
         content = (body.get("content") or body.get("text") or "").strip()
@@ -26121,11 +22363,6 @@ async def v2_session_compact(session_id: str, request: Request):
             raise http_err(409, "COMPACT_BUSY", res.get("message") or "忙碌中")
         return {"ok": True, "session_id": session_id, "action": "compact",
                 "started": True, "message": res.get("message") or "已送出壓縮指令"}
-    if src[0] == "cc":
-        # tmux CC 走自建 ccsess 工具(接力包落盤 → 清 context → 重啟接回),
-        # 介面在 /ccsessions/{name}/compress,這裡不重複實作,明確指路。
-        raise http_err(409, "USE_CC_COMPRESS",
-                       "Claude Code 的壓縮走 /ccsessions/{name}/compress")
     raise http_err(400, "UNSUPPORTED_PROVIDER",
                    f"這個 provider 沒有壓縮:{src[0]}")
 
@@ -26136,9 +22373,6 @@ async def v2_session_interrupt(session_id: str, request: Request):
     hermes=ACP cancel 驗證重試。無活躍 turn 一律 409。"""
     _check_auth(request)
     src = _v2_card_source(session_id)
-    if src[0] == "cc":
-        res = await _cc_interrupt_core(src[1])
-        return {"session_id": session_id, **res}
     if src[0] == "hp":
         res = await _persona_interrupt_core(src[1])
         return {"session_id": session_id, **res}
@@ -26342,419 +22576,69 @@ async def v2_session_key(session_id: str, request: Request):
     """統一路由 key(契約 §4.4,capability keys):僅 claude_code。"""
     _check_auth(request)
     body = await request.json()
+    # 路由仍然走一次解析:不存在的 session 要回 404(不是 409),
+    # 別的 provider 要回 400 —— 三種錯因各有各的意思,不要壓成一個。
     src = _v2_card_source(session_id)
-    if src[0] != "cc":
+    if src[0] != "cc2":
         raise http_err(400, "UNSUPPORTED_PROVIDER",
                        "key 僅支援 claude_code(capability: keys)")
-    raw = str(body.get("key") or "").strip()
-    if not raw:
+    if not str(body.get("key") or "").strip():
         raise HTTPException(status_code=400, detail="key required")
-    res = await _cc_key_core(src[1], raw)
-    return {"session_id": session_id, **res}
+    # ⚠️ P6(2026-12-22):按鍵這件事只有 TUI 有。SDK 後端沒有 pane 可按,
+    # 所以恆 409 —— 路由**刻意留著**,讓舊版 app 收到一句能照做的話,
+    # 而不是一個會讓人以為「session 不見了」的 404。
+    raise http_err(409, "CC2_KEYS_UNSUPPORTED",
+                   "SDK 後端沒有可以按鍵的 TUI;選項請改走 "
+                   "POST /app/v1/approvals/{id}/decision")
 
 
-# ─────────── Phase 0 S1：CC 卡片事件流 / snapshot（契約 §1-§3, issue #15）───────────
-# digest 本體在 carddigest.py（單一模組,S2 codex / S3 persona / 衛星終端共用）;
-# 這裡只做 CC jsonl 的 tail-follow 接線與兩個 v2 端點。
-
-_CC_CARD_STORES: dict = {}      # name -> carddigest.SessionCardStore
-_CC_CARD_FOLLOWERS: dict = {}   # name -> asyncio.Task
-_CC_CARD_SEED_LINES = 200       # 冷載種子:最新 jsonl 的尾端行數
-_CC_QUEUED_GRACE_SECS = 120     # input 送達後,「已排入佇列」狀態最長維持秒數
-_CC_DISPATCH_LONG_WAIT_SECS = 120
-
-
-def _cc_card_store(name: str):
-    store = _CC_CARD_STORES.get(name)
-    if store is None:
-        store = _CC_CARD_STORES[name] = carddigest.SessionCardStore()
-        store.media_session_id = f"claude_code:{name}"
-    return store
+# ─────────── CC 審核卡(tmux 卡片管線已於 P6 退役)─────────────────────
+# ⚠️ P6(2026-12-22):這裡原本是整條 **tmux CC 卡片管線** —— `_CC_CARD_STORES`
+# 登記表、`_cc_card_store`、jsonl tail-follow(`_cc_card_follower` /
+# `_cc_card_seed` / `_cc_digest_lines`)、pane-diff 的 token 級串流
+# (`CCPaneStream` 與整組 `_cc_stream_*`,旗標 `CC_TOKEN_STREAM`)、
+# 派送狀態推斷(`_cc_dispatch_status`)、`_cc_api_error_stop`。
+#
+# cc2 不需要它們:digest **常駐在 session 物件上**(`sess.digest.store`),
+# 歷史由 `_seed_history` 從 transcript 撈,之後的卡片由 SDK 事件直接進庫 ——
+# 沒有「tail 一個會被 `--resume` 換掉的 jsonl」這件事,也沒有 pane 可以 diff。
+#
+# 留下來的只有兩個**跨後端共用**的東西:審核卡入口(下面這支)與 base64 圖的
+# 入庫回呼 `_cc_image_sink`(cc2 的 media_sink 就是它,見 configure())。
 
 
-def _cc_dispatch_progressed(store) -> bool:
-    """Return true once a post-accept card has arrived for this dispatch.
+def _cc2_card_store(name: str):
+    """那條 cc2 session **既有**的卡片庫;名字不認得就 None。
 
-    The input.accepted card itself is the baseline. A later transcript echo,
-    tool card, stdout card, or assistant reply advances ``card_seq`` and is
-    evidence that the accepted input is no longer waiting in the gap between
-    the TUI and the transcript.
+    ⚠️ 絕不為了發一張卡而新建 session —— 那會讓一個過期的 approval 記錄
+    無中生有地變出一條 session(舊制在 tmux 側也是這個原則,見下面)。
     """
-    if not getattr(store, "dispatch_pending", False):
-        return False
-    latest = max(getattr(store, "card_seq", {}).values(), default=0)
-    baseline = int(getattr(store, "dispatch_card_seq", 0) or 0)
-    if latest <= baseline:
-        return False
-    store.dispatch_pending = False
-    store.dispatch_started_at = 0.0
-    store.dispatch_card_seq = latest
-    return True
-
-
-def _cc_dispatch_status(store, st: dict, now: float | None = None) -> dict | None:
-    """Build a visible status for an accepted input with no progress card yet.
-
-    ``busy=false`` is intentional: a background shell can be running while
-    Claude Code is back at its prompt, so this state must not expose a
-    misleading stop button or block the next input. The UI still gets a
-    spinner through the ``dispatching`` phase.
-    """
-    if _cc_dispatch_progressed(store):
+    if not name or not cc_sdk.enabled():
         return None
-    if not getattr(store, "dispatch_pending", False):
-        return None
-    if st.get("prompt"):
-        return {"busy": False, "mode": st.get("mode"),
-                "prompt": st.get("prompt"), "phase": "blocked",
-                "label": carddigest.cc_status_label(False, st["prompt"])}
-    started = float(getattr(store, "dispatch_started_at", 0.0) or 0.0)
-    elapsed = max(0.0, (now if now is not None else time.time()) - started)
-    label = ("已送達，等待 Claude Code 開始…"
-             if elapsed < _CC_DISPATCH_LONG_WAIT_SECS
-             else "等待背景工作結果…")
-    return {"busy": False, "mode": st.get("mode"),
-            "prompt": st.get("prompt"), "phase": "dispatching",
-            "label": label}
+    sess = cc_sdk.registry().get(name)
+    digest = getattr(sess, "digest", None)
+    return getattr(digest, "store", None)
 
 
 def _cc_cards_feed_approval(name: str, record: dict, resolved: str = "") -> None:
     """A3(APPROVAL_HUB_SPEC §4/§6):approval 建立/決議 → 對應 CC session 的
-    approval 卡。同 `_cx_cards_feed_approval` 的形狀,只是 CC 沒有獨立
-    digest 物件 —— 直接對 `SessionCardStore`(掛了 `ApprovalCardMixin`)呼叫。
-    只餵「已有人訂閱過」的 store(`_CC_CARD_STORES` 有登記);沒人在看的
-    session 不必為了一張卡片就建 store。"""
-    store = _CC_CARD_STORES.get(name)
+    approval 卡。同 `_cx_cards_feed_approval` 的形狀,對
+    `SessionCardStore`(掛了 `ApprovalCardMixin`)呼叫。
+
+    ⚠️ P6(2026-12-22):store 來源從 tmux 的 `_CC_CARD_STORES` 登記表改成
+    cc2 的常駐 digest。語意差一點點、值得知道:舊制只餵「已經有人訂閱過」的
+    store(沒人在看就不為了一張卡建 store);cc2 的 digest 本來就跟著 session
+    活著,所以只要那個名字存在就餵得到 —— 這是**變好**(開 app 之前發生的
+    審核,之後冷載也看得到),不是漏掉守門。守的那條線改成「名字不存在就
+    不碰」。
+    """
+    store = _cc2_card_store(name)
     if not store:
         return
     if resolved:
         store.resolve_approval(record, resolved)
     else:
         store.handle_approval(record)
-
-
-def _cc_feed_input_accepted(name: str, client_id: str | None, text: str,
-                            attachments=None, typed_text: str | None = None) -> None:
-    store = _cc_card_store(name)
-    card = carddigest.make_input_accepted_card(
-        "claude_code", client_id, text,
-        # 附件已在 _cc_input_core 帶好 path/available(比照人格);不再走
-        # _input_attachment_summary 剝掉 path,否則 app 拿不到來源 →「來源已失效」。
-        attachments=attachments,
-        typed_text=typed_text)
-    # 反向合併:paste 驗證等待期間 follower 已把 jsonl 回顯 digest 成卡的話,
-    # 併進那張、不開第二張(附件送出幾乎必中的雙泡根因,見 carddigest)。
-    card = carddigest.absorb_echo_into_accepted(store, card)
-    store.upsert_card(card)
-
-
-def _cc_card_uid(d: dict, jsonl_path: str, lineno: int) -> str:
-    u = d.get("uuid")
-    if u:
-        return str(u)[:32]
-    fh = hashlib.md5((jsonl_path or "").encode()).hexdigest()[:6]
-    return f"{fh}-L{lineno}"
-
-
-# ─────────── CC token 級串流(pane-diff 草稿卡,旗標 CC_TOKEN_STREAM=1)───────
-# CC 是唯一沒有即時打字感的 provider:jsonl 只在訊息塊「完成」時落一行,
-# 助手回覆整段彈出、還晚 ~1-1.5s(1Hz tail)。Codex/persona 早就用
-# card.upsert rev++ final:false 在同一張卡上流 token,app 已會渲染。
-#
-# 做法(A 案,pane-diff):有訂閱者且 turn 忙碌時,把 pane 擷取頻率提到
-# ~250ms,前後兩張 capture 做「附加文字」diff,萃取新增的助手 prose,
-# 以 final:false 草稿卡漸進 upsert;jsonl 的正典訊息行到達時,正典卡
-# **接管草稿卡的 id**(同 id、rev++、final:true → app 原位換文,零重複)。
-#
-# 不走 B 案(--output-format stream-json):該旗標只在 `-p` print 模式下有效
-# (見 _claude_argv 的 headless 子代理),會整個取代互動式 TUI —— tmux 控制面
-# (send-keys 輸入、審批選單、Esc 中斷、shift+tab 模式切換、--remote-control)
-# 全部報廢。claude 也沒有「TUI 照跑、另開 token 流」的旗標;hooks 只有
-# UserPromptSubmit/Stop,沒有 delta。故 B 案否決。
-#
-# 保守鐵律:diff 對不上(重繪/rewrap/整屏捲動超出視窗)就跳過該 tick 重定
-# 基線,寧可少流一段也不出垃圾;萃取失敗只影響草稿,正典卡永遠會到。
-
-_CC_STREAM_INTERVAL = min(1.0, max(0.1, float(
-    os.environ.get("CC_TOKEN_STREAM_INTERVAL", "0.25"))))  # busy 時擷取節奏
-_CC_STREAM_TAIL_WINDOW = 240     # 舊內容尾端錨定窗(捲動後重新對齊用)
-_CC_STREAM_MAX_TICK = 4000       # 單 tick 附加上限;超過視同重繪,跳過
-_CC_STREAM_MAX_DRAFT = 12000     # 草稿文字上限;飽和後停止增長,等正典卡
-_CC_STREAM_FINAL_GRACE = 4.0     # turn 結束後等正典卡接管的寬限秒數
-
-# 尾端 UI 雜訊(輸入區上方):spinner/狀態行、快捷鍵列、分隔線、tmux 提示。
-# 2.1.x 實錄補充:spinner 有「· Gitifying…」「✻ Coalescing… (4s · ↓ 79 tokens)」
-# 「✻ Brewed for 21s」等變體,leading glyph 字元組已涵蓋;tmux 捲動提示行
-# (「tmux detected · scroll with PgUp/PgDn…」)是 2.1 新增,必須剝掉。
-_CC_STREAM_CHROME_RE = re.compile(
-    r"^\s*(?:[✻✽✶✢✳∗＊·✦✧].*|esc to interrupt.*|\? for shortcuts.*"
-    r"|tmux detected ·.*|⏵⏵.*|⏸.*|[─╌╍]{4,}\s*)$", re.IGNORECASE)
-_CC_STREAM_BOX_TOP_RE = re.compile(r"^\s*╭")
-# v2.1+ 輸入區:不再是 ╭─╮ 框,而是「── 分隔線 / ❯ 提示行 / ── 分隔線 /
-# 狀態行」。錨點改抓最後一條 ❯ 提示行(輸入區永遠在 transcript 之下,
-# 使用者回顯的 ❯ 在上方,取「最後一個」就是輸入區)。
-_CC_STREAM_PROMPT_RE = re.compile(r"^\s*❯")
-_CC_STREAM_RULE_RE = re.compile(r"^\s*[─╌╍]{4,}\s*$")
-# 「⏺ ToolName(args…)」的工具呼叫塊;誤把 prose 當工具只會少流(正典補),
-# 反向誤判才會把垃圾塞進草稿 —— 所以規則從寬。
-_CC_STREAM_TOOL_RE = re.compile(r"^[A-Za-z][\w.:-]{0,60}\(")
-_CC_STREAM_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # 防禦性(capture -p 本不帶)
-
-
-def _cc_token_stream_enabled() -> bool:
-    """旗標每次呼叫讀 env:預設 OFF,merge 零風險;善彰可在 plist 加
-    CC_TOKEN_STREAM=1 後重啟啟用(per-restart 開關)。"""
-    return str(os.environ.get("CC_TOKEN_STREAM", "")).strip().lower() in (
-        "1", "true", "yes", "on")
-
-
-def _cc_stream_content(pane: str):
-    """pane 擷取 → 對話區純文字;認不出版面(找不到輸入區)回 None,
-    呼叫端跳過該 tick(保守優先)。
-
-    輸入區錨點支援兩代 TUI(2026-08-15 spike 實測補):
-      · ≤v2.0:╭─╮ 輸入框 → 最後一個 ╭(最下方的框)。
-      · v2.1+:`❯` 提示行(上緣緊貼一條 ── 分隔線)→ 最後一個 ❯。
-    兩種都在就取「較下面」那個 —— 輸入區永遠在 transcript 之下;
-    2.1 的歡迎框仍是 ╭─╮,只認 ╭ 會把錨咬在頂部、歡迎框捲走後更是
-    整個認不出版面(feat/cc-token-stream 當初在 2.0.x 上寫,flag 一直
-    沒開的真因就是這條版面漂移)。"""
-    if not pane:
-        return None
-    pane = _CC_STREAM_ANSI_RE.sub("", pane)
-    lines = [ln.rstrip() for ln in pane.splitlines()]
-    box_top = prompt = None
-    for i, ln in enumerate(lines):
-        if _CC_STREAM_BOX_TOP_RE.match(ln):
-            box_top = i                     # 最後一個 ╭(≤v2.0 輸入框)
-        if _CC_STREAM_PROMPT_RE.match(ln):
-            prompt = i                      # 最後一條 ❯ 提示行(v2.1+)
-    if box_top is None and prompt is None:
-        return None
-    cut = max(x for x in (box_top, prompt) if x is not None)
-    if prompt is not None and cut == prompt and cut > 0 \
-            and _CC_STREAM_RULE_RE.match(lines[cut - 1]):
-        cut -= 1                            # 提示行上緣的 ── 分隔線一併切掉
-    content = lines[:cut]
-    # 尾端往上剝:空行、spinner/狀態行、busy 計時行(輸入框上那圈雜訊,
-    # 每張 capture 都在變,不剝乾淨 diff 永遠對不上)。
-    while content:
-        tail = content[-1]
-        if not tail.strip() or _CC_STREAM_CHROME_RE.match(tail) \
-                or _CC_BUSY_RE.search(tail):
-            content.pop()
-            continue
-        break
-    return "\n".join(content)
-
-
-def _cc_stream_diff_append(prev: str, new: str):
-    """回 (appended, ok)。ok=False = 對不上(重繪/rewrap),呼叫端重定基線。
-    附加型變化(token 打字、換行)→ new 以 prev 開頭;pane 捲動把頂部擠掉
-    → 用 prev 尾端錨定窗在 new 裡重新對齊。"""
-    if new == prev:
-        return "", True
-    if new.startswith(prev):
-        return new[len(prev):], True
-    # 錨定窗由大到小重試:pane 很短(prev 整串 < 大窗)時,大窗等於整串,
-    # 頂部一捲就永遠對不上 —— 縮窗到還留在畫面上的尾端即可重新對齊。
-    for win in (_CC_STREAM_TAIL_WINDOW, _CC_STREAM_TAIL_WINDOW // 2, 64):
-        tail = prev[-win:]
-        if not tail:
-            continue
-        i = new.rfind(tail)
-        if i != -1:
-            return new[i + len(tail):], True
-    return "", False
-
-
-class CCPaneStream:
-    """每 session 一份的 pane-diff 萃取狀態機(純邏輯,無 I/O,可單測)。
-
-    feed(pane) → (draft_text, changed):維護基線、辨識「⏺ prose / ⏺ Tool(...) /
-    ⎿ 結果 / > 使用者回顯」塊別,只累積助手 prose 進草稿。"""
-
-    def __init__(self):
-        self.baseline = None      # 上一張 content 文字(None = 未定基線)
-        self.in_prose = False     # 目前塊是否為助手 prose
-        self.draft = ""           # 累積草稿
-        self.draft_id = ""        # 開著的草稿卡 id("" = 無)
-        self.draft_turn = ""      # 草稿所屬 turn
-        self.final_deadline = 0.0 # turn 結束後的定稿期限(0 = 未武裝)
-        self._seq = 0             # 草稿卡 id 流水號(跨 turn 不重複)
-
-    # ── 生命週期 ──
-    def begin_turn(self):
-        self.draft = ""
-        self.draft_id = ""
-        self.draft_turn = ""
-        self.in_prose = False
-        self.final_deadline = 0.0
-
-    def resolve_draft(self):
-        """正典卡接管(或定稿)後關閉草稿。in_prose 一併關:同塊殘尾不再
-        另起片段草稿,新 prose 要等下一個 ⏺ 標記。"""
-        self.draft = ""
-        self.draft_id = ""
-        self.draft_turn = ""
-        self.in_prose = False
-        self.final_deadline = 0.0
-
-    def next_draft_id(self, turn_id: str) -> str:
-        self._seq += 1
-        self.draft_id = f"card-cc-stream-{self._seq}-{turn_id or 'noturn'}"
-        self.draft_turn = turn_id
-        return self.draft_id
-
-    # ── 萃取 ──
-    def feed(self, pane: str):
-        before = self.draft
-        content = _cc_stream_content(pane)
-        if content is None:
-            return self.draft, False          # 版面認不出 → 跳過
-        if self.baseline is None:
-            self.baseline = content
-            return self.draft, False
-        appended, ok = _cc_stream_diff_append(self.baseline, content)
-        self.baseline = content
-        if not ok or not appended:
-            return self.draft, False          # 重繪 → 重定基線,不出垃圾
-        if len(appended) > _CC_STREAM_MAX_TICK:
-            return self.draft, False          # 不合理暴增,多半是重繪
-        self._consume(appended)
-        return self.draft, self.draft != before
-
-    def _consume(self, appended: str):
-        parts = appended.split("\n")
-        # parts[0] 是「同一行長出來的字」(token 打字最常見),接在目前塊上。
-        if parts[0] and self.in_prose:
-            self._grow(parts[0], newline=False)
-        for ln in parts[1:]:
-            self._line(ln)
-
-    def _line(self, ln: str):
-        t = ln.strip()
-        if not t:
-            return          # 空行:不動草稿(段落以換行 join 呈現即可)
-        ch = t[0]
-        if ch in "⏺●":
-            rest = t[1:].strip()
-            if _CC_STREAM_TOOL_RE.match(rest):
-                self.in_prose = False          # 工具呼叫塊
-            else:
-                self.in_prose = True
-                if rest:
-                    self._grow(rest, newline=True)
-        elif ch in "⎿>│╭╰❯":
-            self.in_prose = False              # 工具結果/使用者回顯/框線
-        elif _CC_STREAM_CHROME_RE.match(ln) or _CC_BUSY_RE.search(ln):
-            return                             # 漏網雜訊:忽略,不翻塊別
-        else:
-            if self.in_prose:
-                self._grow(t, newline=True)
-
-    def _grow(self, piece: str, newline: bool):
-        if len(self.draft) >= _CC_STREAM_MAX_DRAFT:
-            return                             # 飽和:停止增長,等正典卡
-        if not self.draft:
-            piece = piece.lstrip()             # 空草稿不吃前導空白(2.1 實測:
-                                               # 「⏺」先落、字後到的同行增長會
-                                               # 帶進 ⏺ 後那個空格;≥4 空白還會
-                                               # 被 markdown 當 code block)
-        if newline and self.draft and not self.draft.endswith("\n"):
-            piece = "\n" + piece
-        self.draft = (self.draft + piece)[:_CC_STREAM_MAX_DRAFT]
-
-
-def _cc_stream_state(store) -> CCPaneStream:
-    st = getattr(store, "cc_stream", None)
-    if st is None:
-        st = store.cc_stream = CCPaneStream()
-    return st
-
-
-def _cc_stream_upsert_draft(store, st: CCPaneStream, draft: str):
-    if not st.draft_id:
-        st.next_draft_id(store.turn_id)
-    st.draft = draft
-    store.upsert_card(carddigest.make_card(
-        st.draft_id, st.draft_turn or store.turn_id, "assistant", "markdown",
-        {"text": draft, "fallback_text": draft, "origin": "pane.stream"},
-        final=False))
-
-
-def _cc_stream_reconcile(store, card: dict) -> dict:
-    """jsonl 正典助手 markdown 卡落地 → 接管開著的草稿卡 id。
-    app 端同 id、rev++、final:true → 原位換成正典全文,草稿無痕退場。
-    只碰「還不在庫裡」的新卡;重放/rev 遞增路徑原樣通過。"""
-    st = getattr(store, "cc_stream", None)
-    if not st or not st.draft_id:
-        return card
-    if (isinstance(card, dict) and card.get("role") == "assistant"
-            and card.get("kind") == "markdown"
-            and card.get("id") not in getattr(store, "cards", {})):
-        out = dict(card)
-        out["id"] = st.draft_id
-        st.resolve_draft()
-        return out
-    return card
-
-
-def _cc_stream_finalize(store, st: CCPaneStream):
-    """正典卡遲遲不來(被 digest 濾掉等)→ 草稿自行定稿,不讓 app 永遠
-    掛著 final:false 的「打字中」。文字以庫裡那張卡為準(st.draft 只是
-    extractor 的工作副本)。"""
-    if st.draft_id:
-        prev = (getattr(store, "cards", {}) or {}).get(st.draft_id) or {}
-        text = (st.draft or (prev.get("body") or {}).get("text") or "").strip()
-        if text:
-            store.upsert_card(carddigest.make_card(
-                st.draft_id, st.draft_turn or store.turn_id, "assistant",
-                "markdown",
-                {"text": text, "fallback_text": text,
-                 "origin": "pane.stream"}))
-    st.resolve_draft()
-
-
-def _cc_stream_on_turn_begin(store):
-    st = _cc_stream_state(store)
-    if st.draft_id:
-        _cc_stream_finalize(store, st)   # 上一 turn 的殘稿先定稿再歸零
-    st.begin_turn()
-
-
-def _cc_stream_on_turn_end(store):
-    st = getattr(store, "cc_stream", None)
-    if st and st.draft_id:
-        st.final_deadline = time.time() + _CC_STREAM_FINAL_GRACE
-
-
-def _cc_stream_finalize_expired(store):
-    st = getattr(store, "cc_stream", None)
-    if st and st.draft_id and st.final_deadline \
-            and time.time() > st.final_deadline:
-        _cc_stream_finalize(store, st)
-
-
-async def _cc_stream_subticks(name: str, store):
-    """busy + 有訂閱者時的快節奏子迴圈:總長約 1s(取代外圈那次 sleep),
-    每 _CC_STREAM_INTERVAL 抓一張新鮮 pane、diff、upsert 草稿。
-    任何一 tick 例外只記 log 並提前收工 —— 絕不外洩打死 follower。"""
-    ticks = max(1, int(round(1.0 / _CC_STREAM_INTERVAL)))
-    for _ in range(ticks):
-        await asyncio.sleep(_CC_STREAM_INTERVAL)
-        if store.subscribers <= 0:
-            return                         # 訂閱者中途走光 → 立刻停
-        try:
-            st = _cc_stream_state(store)
-            pane = await _cc_capture_pane_fresh(name)
-            draft, changed = st.feed(pane)
-            if changed and draft.strip():
-                _cc_stream_upsert_draft(store, st, draft)
-        except Exception as e:  # noqa: BLE001
-            _log_event("cc_stream_tick_error", session=name,
-                       error=type(e).__name__, error_message=str(e)[:160])
-            return
 
 
 def _cc_image_sink(session_id: str):
@@ -26779,299 +22663,6 @@ def _cc_image_sink(session_id: str):
                        error_message=str(e)[:120])
             return None
     return sink
-
-
-def _cc_digest_lines(store, lines, jsonl_path: str, start_lineno: int) -> int:
-    """把 jsonl 行灌進卡片庫;回傳新增/更新的卡數。順手維護人話 label 素材。"""
-    n = 0
-    media_payloads = []
-    ancestry = getattr(store, "_cc_native_ancestry", None)
-    if ancestry is None:
-        ancestry = store._cc_native_ancestry = carddigest.CCNativeAncestry()
-    for off, line in enumerate(lines):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            d = json.loads(line)
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_digest_lines", _exc, expected=True)
-            continue
-        if d.get("isApiErrorMessage") or d.get("apiError"):
-            # 第一刀(2026-12-06,機主實機回報 build 257「回覆中」卡 10 分鐘):
-            # 上游 API 串流中斷/額度用盡結束的那一輪,Claude Code **不發 Stop
-            # hook**,但它寫進 transcript 的那一行自帶終止旗標 ——
-            # `isApiErrorMessage` / `apiError`(connection_failed、
-            # usage_limit_reached…)/ `streamCutCause` / `truncatedAfterOutput`。
-            # 在這裡認下來,`_cc_api_error_stop` 下一圈就能把假忙碌翻掉,不必
-            # 等 `_CC_HOOK_TTL` 的 600 秒。
-            # 時間戳取**那一行自己的** timestamp(不是「我現在看到它」):冷啟
-            # seed 會掃到 transcript 尾端的歷史錯誤,拿 now 當起算點會讓一個
-            # 真的在跑的回合被歷史錯誤翻掉。
-            store.api_error_at = (_roster_ts_epoch(d.get("timestamp"))
-                                  or time.time())
-            store.api_error_kind = str(
-                d.get("apiError") or d.get("error") or "api_error")[:64]
-        media_payloads.append(d)
-        uid = _cc_card_uid(d, jsonl_path, start_lineno + off)
-        cards = carddigest.cc_event_to_cards(
-                d, uid, turn_id=store.turn_id,
-                image_sink=_cc_image_sink(getattr(store, "media_session_id", "") or "cc"))
-        ancestry.observe(d, rendered=bool(cards))
-        for card in cards:
-            card = carddigest.merge_input_accepted_echo(store, card)
-            if d.get("uuid"):
-                card["body"]["native_message_id"] = str(d["uuid"])
-                card["body"]["native_parent_id"] = str(d.get("parentUuid") or "")
-                card["body"]["native_link_parent_id"] = ancestry.parent(card["body"]["native_parent_id"])
-            # CC_TOKEN_STREAM:正典助手卡接管 pane-diff 草稿卡的 id(原位換文)。
-            card = _cc_stream_reconcile(store, card)
-            store.upsert_card(card)
-            n += 1
-            if card["kind"] == "tool_call":
-                store.last_tool = card["body"].get("tool") or ""
-            elif card["kind"] == "markdown":
-                store.saw_output = True
-                store.last_tool = ""
-    if media_payloads:
-        sid = getattr(store, "media_session_id", "")
-        # ① 既有:把逐字稿引用到的檔案收進媒體庫(`/app/v2/sessions/…/media`
-        #    的索引來源)。範圍比附件寬 —— 連 `.py` 的 `file_path` 都收,因為
-        #    媒體庫是「這條 session 碰過哪些檔」的索引,不是給卡片用的。
-        _schedule_media_capture(sid, media_payloads)
-        # ② 2026-11-17 補:擷取結果原本**整個被丟掉**,沒人寫回卡片 →
-        #    agent 產出的影片/PDF 在 Pocket 只是裸文字,點不開(機主回報
-        #    「要開 Claude 才看得到」)。這條掃剛落地的卡並掛上可點附件;
-        #    `_cc_digest_lines` 同時服務 seed 與 live tail,兩條一次到位。
-        _schedule_media_attach(store, sid)
-    return n
-
-
-def _cc_api_error_stop(name: str, store) -> bool:
-    """transcript 的 api-error 行 → 把 hook state 打平成 busy=False。
-
-    app 的「回覆中」完全由 bridge 的 `session.status.busy` 驅動,而 bridge 對
-    CC 的 busy 真相來源是 Claude Code 的 hook。上游串流中斷那輪**沒有 Stop
-    hook**,`_cc_status_core` 只要 hook state 還新鮮就不看 pane,於是假忙碌一路
-    亮到 `_CC_HOOK_TTL`(600s)到期 —— 2026-12-06 bridge.out.log 實測
-    06:26:39Z UserPromptSubmit → 06:36:43Z 才 turnend_push,相距 604 秒。
-    寫法比照 `_cc_interrupt_core` 成功時的同步(見那邊 2026-07-10 的 P0 註解),
-    source 標 `api_error` 以便與真 hook 區分。
-
-    回 True 代表這一圈真的翻了面;follower 緊接著的 `_cc_status_core` 就會算出
-    busy=False,推出 `turn.end` + `status{busy:false}`,app 端一行都不用改。
-    """
-    at = float(getattr(store, "api_error_at", 0.0) or 0.0)
-    if not at or at <= float(getattr(store, "api_error_handled_at", 0.0) or 0.0):
-        return False
-    store.api_error_handled_at = at          # 同一行只處理一次
-    fresh = _cc_fresh_hook_state(name)
-    if not (fresh and fresh.get("busy")):
-        return False                          # 本來就不忙 → 沒事可做
-    started = float(_CC_TURN_STARTED_AT.get(name) or 0.0)
-    if started and at < started:
-        # 這行錯誤屬於**更早的回合**(冷啟 seed 掃到 transcript 歷史尾端),
-        # 不能拿它翻掉現在這一輪。
-        return False
-    _CC_HOOK_STATE[name] = {"busy": False, "updated_at": time.time(),
-                            "source": "api_error"}
-    # **刻意不清 `_CC_TURN_STARTED_AT`**:這是推論,`_cc_busy_verdict` 的反向
-    # 逃生門隨時可能把它撤銷(pane 還在轉 → busy 回 True)。清掉就再也回不來,
-    # 撤銷後 app 的 WorkingBar 沒有 busy_since 可用,退化成一顆分不出死活的
-    # 脈動點。留著無害:`busy_since` 只在 busy 為真時外送,而真正的回合結束有
-    # hook 終止事件與「hook state 過期後走 pane」兩條路都會清掉它。
-    _log_event("cc_api_error_turn_end", session=name,
-               kind=str(getattr(store, "api_error_kind", "") or ""),
-               hook_source=str(fresh.get("source") or ""))
-    return True
-
-
-async def _cc_card_seed(store, name: str, workdir: str):
-    """冷載種子(冪等):最新 jsonl 尾端 → 卡片庫,並設好 tail 游標。"""
-    if store.seeded:
-        return
-    store.seeded = True
-    jsonl = await _cc_session_jsonl(name, workdir)
-    if not jsonl or not os.path.exists(jsonl):
-        return
-    try:
-        text = await asyncio.to_thread(
-            lambda: open(jsonl, encoding="utf-8", errors="replace").read())
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_card_seed_error", session=name, error=str(e)[:200])
-        return
-    lines = text.splitlines()
-    store.tail_partial = ""
-    if text and not text.endswith("\n") and lines:
-        store.tail_partial = lines.pop()
-    seed = lines[-_CC_CARD_SEED_LINES:]
-    _cc_digest_lines(store, seed, jsonl, len(lines) - len(seed))
-    store.tail_file = jsonl
-    store.tail_pos = len(text.encode("utf-8", errors="replace"))
-    store.tail_lineno = len(lines)
-    # A3 冷載:pending approval 不在 jsonl 裡(它活在 watcher + DB),seed 時
-    # 從 DB 對回 —— 與 codex seed 補 pending_approval_for_thread 同一精神。
-    active = _CC_APPROVAL_ACTIVE.get(name)
-    if active:
-        try:
-            rec = await asyncio.to_thread(
-                _approval_get_row, str(active.get("aid") or ""))
-            if rec and rec.get("status") == "pending":
-                _cc_cards_feed_approval(name, rec)
-        except Exception as e:  # noqa: BLE001
-            _log_event("cc_cards_feed_error", error=str(e)[:160])
-
-
-async def _cc_card_follower(name: str, workdir: str):
-    """每秒 tail 該 session 的 jsonl → digest 進卡片庫;有訂閱者時再巡
-    busy/mode/prompt(tmux capture 有成本)發 session.status / turn 事件。"""
-    store = _cc_card_store(name)
-    await _cc_card_seed(store, name, workdir)
-    prev_busy = None
-    while True:
-        streamed = False
-        try:
-            cur = await _cc_session_jsonl(name, workdir)
-            if cur != store.tail_file:               # session 換了新 jsonl
-                store.tail_file, store.tail_pos, store.tail_lineno = cur or "", 0, 0
-                store.tail_partial = ""
-            j = store.tail_file
-            if j and os.path.exists(j):
-                size = os.path.getsize(j)
-                if size > store.tail_pos:
-                    def _read_new():
-                        with open(j, encoding="utf-8", errors="replace") as f:
-                            f.seek(store.tail_pos)
-                            return f.read(), f.tell()
-                    new, store.tail_pos = await asyncio.to_thread(_read_new)
-                    chunk = (getattr(store, "tail_partial", "") or "") + new
-                    nl = chunk.splitlines()
-                    if chunk and not chunk.endswith("\n") and nl:
-                        store.tail_partial = nl.pop()
-                    else:
-                        store.tail_partial = ""
-                    _cc_digest_lines(store, nl, j, store.tail_lineno)
-                    store.tail_lineno += len(nl)
-            # **訂閱數要無條件記錄**,不能只在 >0 時記 —— 否則「掉到 0」永遠不會被
-            # 寫進 `_last_subs`。1→0→1 的重連回來時 `_last_subs` 仍是 1,`1 > 1`
-            # 為假 → 下面那條「新訂閱者強制重發狀態」的自癒**完全不會觸發**,
-            # 而它正是 client 游標跳過 status 事件時唯一的補救。
-            # (2026-08-14 修:這個自癒從寫下來就沒在重連路徑上生效過,是 CC 卡在
-            #  「執行中」不動的幫兇之一。另一半在 snapshot 契約,見 carddigest。)
-            subs_now = store.subscribers
-            subs_was = getattr(store, "_last_subs", 0)
-            store._last_subs = subs_now
-            # GAP-R2(feat/turnend-push):沒人在看(subs==0)但回合可能在跑
-            # (看過 busy,或 input 剛送達、還在排隊寬限內)→ 以低頻(每
-            # _TURNEND_BG_POLL_EVERY 圈)照巡 busy,才抓得到「背景收尾」那個
-            # busy→idle 轉場並推播;回合確定結束就停巡,維持「無訂閱時近乎
-            # 零 tmux capture 成本」的原性質。
-            bg_watch = False
-            if subs_now <= 0 and _turnend_push_enabled() and (
-                    prev_busy or time.time() < getattr(store, "queued_until", 0.0)):
-                store._turnend_tick = getattr(store, "_turnend_tick", 0) + 1
-                if store._turnend_tick >= _TURNEND_BG_POLL_EVERY:
-                    store._turnend_tick = 0
-                    bg_watch = True
-            elif subs_now <= 0:
-                store._turnend_tick = 0
-            # 第一刀:剛 tail 進來的行若帶 api-error 終止旗標,先把 hook state
-            # 打平,下面這次 _cc_status_core 才會算出 busy=False(≤1 圈 ≈ 1 秒)。
-            _cc_api_error_stop(name, store)
-            if subs_now > 0 or bg_watch:
-                st = await _cc_status_core(name)
-                busy = bool(st.get("busy"))
-                waiting_notice = (st.get("prompt") or {}).get("semantic") == "notice"
-                if busy:
-                    store.queued_until = 0.0   # 真忙了 → 排隊寬限交還正常路徑
-                # 新訂閱者(開啟/重連時可能在「忙碌中途」接入)→ 強制重發一次當前
-                # 狀態,否則 set_status「有變才發」會讓中途接入者停在舊的「待命」,
-                # 整段回覆期看起來像沒反應。
-                if subs_now > subs_was:
-                    store.status = None
-                if prev_busy is not None and busy != prev_busy and not waiting_notice:
-                    if busy:
-                        store.turn_id = "turn-" + uuid.uuid4().hex[:12]
-                        store.saw_output = False
-                        store.last_tool = ""
-                        store.push_turn("begin", store.turn_id)
-                        if _cc_token_stream_enabled():
-                            _cc_stream_on_turn_begin(store)
-                    else:
-                        store.push_turn("end", store.turn_id)
-                        store.turn_id = ""
-                        if _cc_token_stream_enabled():
-                            _cc_stream_on_turn_end(store)
-                        if subs_now <= 0:
-                            # 背景收尾:沒人在看畫面 → 推播叫人回來
-                            # (委派/節流的「不推」判定在函式內)。
-                            _cc_turn_end_push(name, store)
-                if not waiting_notice:
-                    prev_busy = busy
-                dispatch_status = None if busy else _cc_dispatch_status(store, st)
-                if waiting_notice:
-                    status = {"busy": False, "mode": st.get("mode"),
-                              "prompt": st["prompt"], "phase": "blocked",
-                              "label": carddigest.cc_status_label(False, st["prompt"])}
-                elif dispatch_status is not None:
-                    # The TUI is idle because it handed work to a background
-                    # process, but the accepted input has not produced a
-                    # follow-up card yet. Keep this visible until a real card
-                    # proves progress; do not fall back to idle.
-                    status = dispatch_status
-                elif not busy and time.time() < getattr(store, "queued_until", 0.0):
-                    # input 已送達但 session 還沒接手(忙上一輪/思考中):
-                    # 不用 idle 蓋掉「已排入佇列」,避免 UI 誤示「待命」死寂。
-                    status = {"busy": True, "mode": st.get("mode"),
-                              "prompt": st.get("prompt"),
-                              "phase": "queued",
-                              "label": "已排入佇列,等待接手…"}
-                else:
-                    label = carddigest.cc_status_label(busy, st.get("prompt"),
-                                                       store.last_tool, store.saw_output)
-                    status = {"busy": busy, "mode": st.get("mode"),
-                              "prompt": st.get("prompt"),
-                              "phase": "run" if busy else "idle",
-                              "label": label}
-                # v1 /ccsessions status 已算好的 usage {used,size} 順手帶進
-                # v2 session.status(同形,app ContextUsage decoder 直接吃;
-                # 有才帶 —— 缺鍵 = 舊行為,不會把 None 灌給 app)。
-                if st.get("usage"):
-                    status["usage"] = st["usage"]
-                # busy_since / blocked 同樣要帶進 v2 —— **出貨版的 CC 畫面走卡片
-                # 流,不是 v1 /ccsessions status**。這裡的 status 是逐欄手組的,
-                # 漏掉就等於那兩欄只在使用者關掉卡片流旗標時才有效(= 沒人看得
-                # 到的修)。`busy_since` 只在 st.busy 為真時存在,所以上面
-                # 「已排入佇列」那條假 busy 不會拿到一個還沒開始的起算點。
-                if st.get("busy_since"):
-                    status["busy_since"] = st["busy_since"]
-                if st.get("blocked"):
-                    # 刻意不受 phase 分支影響:它在等人這件事比「已送達,等待
-                    # Claude Code 開始…」更接近真相,app 端優先級也照這個排。
-                    status["blocked"] = True
-                store.set_status(status)
-                # CC_TOKEN_STREAM(預設 OFF):busy + 有訂閱者才啟動快節奏
-                # pane-diff 子迴圈(約 1s,取代外圈 sleep);idle/無人看零成本。
-                if _cc_token_stream_enabled():
-                    _cc_stream_finalize_expired(store)
-                    # subs_now > 0:bg_watch(GAP-R2 背景收尾巡邏)只為抓
-                    # busy→idle,沒人看畫面就不要燒 pane-diff 快節奏子迴圈。
-                    if busy and subs_now > 0:
-                        streamed = True
-                        await _cc_stream_subticks(name, store)
-        except Exception as e:  # noqa: BLE001
-            _log_event("cc_card_follower_error", session=name, error=str(e)[:200])
-            await asyncio.sleep(2.0)
-            continue
-        if not streamed:
-            await asyncio.sleep(1.0)
-
-
-def _ensure_cc_card_follower(name: str, workdir: str):
-    t = _CC_CARD_FOLLOWERS.get(name)
-    if t and not t.done():
-        return
-    _CC_CARD_FOLLOWERS[name] = asyncio.create_task(_cc_card_follower(name, workdir))
 
 
 def _oc_safe_session_key(key: str) -> str:
@@ -27161,24 +22752,19 @@ def _v2_card_source(session_id: str) -> tuple:
             raise http_err(400, "UNSUPPORTED_PROVIDER",
                            f"不支援的 provider: {prov}")
         session_id = rest
-    # 只有 enabled=1 的 conf 列才算 tmux 後端 —— 必須與階段 1 列表去重的
-    # 規則(`taken = enabled=="1"`)完全一致,否則停放(park)過的名字會
-    # 「列表顯示 cc2、輸入卻路由到死 tmux → 409」(12-21 shan-ops 實案)。
-    row = next((r for r in _cc_conf_rows()
-                if r[0] == session_id and r[2] == "1"), None)
-    if row:
-        return ("cc", row[0], row[1])
-    # ── 遷移階段 2:`claude_code:{name}` 的後端解析(2026-10-30)──────────
+    # `claude_code:{name}` 一律解析到 cc2。
     #
-    # 規格 §3「卡片流的 id 解析」。階段 1 讓 cc2 session 出現在 `/ccsessions`
-    # 列表裡,但 app 點進去時送的是 **`claude_code:{name}`** —— 解析不到就 404,
-    # 使用者看到「列表上有、點進去說找不到」,比完全看不到更糟。
+    # 規格 §3「卡片流的 id 解析」:app 點進 CC 卡片時送的是
+    # **`claude_code:{name}`**(不分後端),解析不到就 404 —— 使用者看到
+    # 「列表上有、點進去說找不到」,比完全看不到更糟。這條相容路徑是 app
+    # 零改動的支點,**不要為了「統一成 cc2:」而拿掉**。
     #
-    # 順序刻意是「**先 tmux,找不到才 cc2**」(不是規格 §4 建議的 cc2 優先):
-    # 階段 2 的目標是「讓 cc2 被打得到」,不是改變任何既有 session 的行為。
-    # 撞名時既有的 tmux 那條仍然勝出,與階段 1 的列表去重規則一致 ——
-    # 兩處規則必須相同,否則「列表顯示 tmux 那條、點進去開到 cc2」。
-    if CC_LIST_INCLUDES_CC2 and cc_sdk.enabled() and session_id:
+    # ⚠️ 歷史:這裡原本先查 ccsess 設定檔的 tmux 列、找不到才落 cc2,而且被
+    # `CC_LIST_INCLUDES_CC2` 擋著。兩者都在 P6 退役。留下的教訓是**列表來源與
+    # 這裡的解析規則必須同源** —— 不同步會變成「列表顯示 A、點進去開到 B」,
+    # 兩邊各自看起來都對、最難查(12-21 shan-ops 實案:停放過的名字「列表顯示
+    # cc2、輸入路由到死 tmux → 409」就是這兩處不同步)。
+    if cc_sdk.enabled() and session_id:
         if cc_sdk.registry().get(session_id) is not None:
             _log_event("cc_id_resolved_to_cc2", session=session_id)
             return ("cc2", session_id)
@@ -28675,6 +24261,15 @@ def _cc2_status_compat(name: str) -> dict:
            "mode": _cc2_mode_app_vocab(sess.permission_mode),
            "permission_mode": sess.permission_mode,
            "model": sess.model or None}
+    # P2-F5:status 也帶 usage(tmux 版的 _cc_status_core 本來就帶;app 的卡片
+    # 用這條刷即時的 context 儀表)。取不到就不給這個 key。
+    try:
+        usage = _cc_usage_for_transcript(cc_sdk.transcript_path(sess))
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc2_status_compat.usage", _exc, expected=True)
+        usage = None
+    if usage:
+        out["usage"] = usage
     return out
 
 
@@ -35420,11 +31015,10 @@ async def _v2_card_store(session_id: str):
         # jsonl 撈最近 N 則進卡片庫,再往前翻走 `/app/v2/cc2/{name}/history`。
         # (這裡原本寫「cc2 無歷史 seed」,那是 MVP 當時的實況,已過時。)
         return cc_sdk.registry().get(src[1]).digest.store
-    _, name, workdir = src
-    store = _cc_card_store(name)
-    await _cc_card_seed(store, name, workdir)
-    _ensure_cc_card_follower(name, workdir)
-    return store
+    # ⚠️ `_v2_card_source` 已經不可能回 ("cc", …) —— `claude_code:{name}` 一律
+    # 解析到 cc2(見那支的註解),認不得的名字在那裡就 404 了。原本這裡的
+    # 「建 store → seed jsonl → 起 follower」整段隨 P6 退役。
+    raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
 
 
 @app.get("/app/v2/sessions/{session_id}/cards")
@@ -37360,7 +32954,19 @@ async def app_delegation_input(delegation_id: str, request: Request):
             text += "\n\n[語音附件轉寫]\n" + " ".join(voice_lines)
         if saved:
             text += "\n\n[附件已存到本機,請用 Read 讀取/檢視]\n" + "\n".join(saved)
-        await _cc_paste_text(name, text)
+        # ⚠️ P6(2026-12-22):原本是 `_cc_paste_text(name, text)` —— 往 tmux
+        # pane 貼字。改走 cc2:附件以 metadata 傳進去(不只是文字裡的路徑),
+        # 卡片才有可載來源。文字裡那行路徑仍然保留,因為 Read 要吃得到。
+        if not cc_sdk.enabled():
+            raise HTTPException(status_code=409, detail="cc2 provider 未啟用")
+        sess = cc_sdk.registry().get(name)
+        if sess is None:
+            raise HTTPException(status_code=404,
+                                detail=f"unknown cc2 session: {name}")
+        att_meta = [{"path": pth, "available": True, "kind": "file",
+                     "filename": os.path.basename(pth)} for pth in saved]
+        await sess.submit(text, attachments=att_meta,
+                          client_id=f"delegation-{d['id']}")
         await asyncio.to_thread(
             _delegation_update, d["id"], status="running",
             updated_at=time.time(), last_error="")
@@ -37520,20 +33126,32 @@ async def app_delegation_create(request: Request):
     else:
         requested = (body.get("session_name") or body.get("name") or "").strip()
         # work_order 本身已含 task/subtask 資訊，直接當 session 名稱即可，不再
-        # 額外拼 title slug（新格式比 v1 長，拼上去容易變成過長又重複的 tmux
+        # 額外拼 title slug（新格式比 v1 長，拼上去容易變成過長又重複的
         # session 名稱）。
         cc_session_name = requested or work_order.lower()
-        if any(ch in cc_session_name for ch in "/|:\n\r\t"):
-            raise HTTPException(status_code=400, detail="unsupported session_name")
+        # ⚠️ P6(2026-12-22):名字規則從 tmux 的「不能有 /|: 與空白」收緊成 cc2
+        # 的英數/底線/連字號 —— 提前在這裡擋,而不是讓它在 registry 那層丟出
+        # 一個派工端點沒預期的錯。
+        if not re.fullmatch(cc_sdk.SESSION_NAME_RE, cc_session_name):
+            raise http_err(400, "BAD_SESSION_NAME",
+                           "session 名限英數/底線/連字號(≤64)",
+                           f"got {cc_session_name!r}")
+        if not cc_sdk.enabled():
+            raise http_err(409, "CC_SDK_DISABLED",
+                           "cc2 provider 未啟用(需 CC_SDK_PROVIDER=1),"
+                           "無法派 Claude Code 的工")
+        reg = cc_sdk.registry()
+        if reg.get(cc_session_name) is not None:
+            raise http_err(409, "NAME_TAKEN",
+                           f"已經有叫 {cc_session_name} 的 session")
         _pretrust_claude_dir(cwd)
         # P0 派工分級(2026-07-10):正式派工端點也支援 model 參數(與 Codex
         # 分支的 params["model"] 對齊),企劃/大局思考類任務可指定旗艦模型。
         cc_model = (body.get("model") or "").strip()
-        cc_new_args = ["new", cc_session_name, cwd] + ([cc_model] if cc_model else [])
-        await _run_ccsess(*cc_new_args)
-        ready = await _cc_wait_ready(cc_session_name)
+        sess = reg.ensure(cc_session_name, workdir=cwd, model=cc_model)
+        reg.save()
         cc_prompt = prompt
-        saved = []
+        att_meta: list = []
         voice_lines = []
         for a in (body.get("attachments") or []):
             path = _save_attachment(a, a.get("filename") or "file")
@@ -37544,14 +33162,20 @@ async def app_delegation_create(request: Request):
                 if t:
                     voice_lines.append(t)
             else:
-                saved.append(path)
+                meta = {"path": path, "available": True}
+                for k in ("kind", "filename", "mime"):
+                    if a.get(k) not in (None, ""):
+                        meta[k] = a.get(k)
+                att_meta.append(meta)
         if voice_lines:
             cc_prompt += "\n\n[語音附件轉寫]\n" + " ".join(voice_lines)
-        if saved:
-            cc_prompt += "\n\n[附件已存到本機,請用 Read 讀取/檢視]\n" + "\n".join(saved)
-        await _cc_paste_text(cc_session_name, cc_prompt)
+        if att_meta:
+            cc_prompt += ("\n\n[附件已存到本機,請用 Read 讀取/檢視]\n"
+                          + "\n".join(m["path"] for m in att_meta))
+        await sess.submit(cc_prompt, attachments=att_meta,
+                          client_id=f"delegation-{did}")
         provider_session_id = cc_session_name
-        status = "running" if ready else "starting"
+        status = "running"
 
     row = {
         "id": did,
@@ -38334,17 +33958,28 @@ def _tb_approval_stuck_cards(now: float) -> list:
 async def _tb_cc_cards(now: float, skip_names: set) -> list:
     """CC live sessions:busy(executing)→ running。idle/掛掉不上板(session
     本身不是任務);待核准的 stuck 判定走 approvals 表(_tb_approval_stuck_cards),
-    這裡不重複。被委派接管的 session 由 delegation 卡代表,跳過。"""
+    這裡不重複。被委派接管的 session 由 delegation 卡代表,跳過。
+
+    ⚠️ P6(2026-12-22):來源從 ccsess 設定檔 + `_cc_status_core`(每個名字一次
+    tmux 擷取)改成 cc2 registry 的記憶體態。順帶把**整個函式變同步快** ——
+    原本掃 N 條就是 N 次 subprocess,任務板是定期輪詢的,那是真實成本。
+    `session_ref` 仍用 `claude_code:{name}`(app 點卡片送的就是這個),別改。
+    """
     out = []
-    for name, workdir, enabled in _cc_conf_rows():
-        if enabled != "1" or name in skip_names:
+    if not cc_sdk.enabled():
+        return out
+    for row in _cc2_rows_for_cc_list():
+        name = row.get("name") or ""
+        if not name or name in skip_names:
             continue
-        st = await _cc_status_core(name)
-        if st.get("busy"):
-            out.append(_tb_card(f"cc:{name}", "cc", name, "running",
-                                since_ts=None,
-                                session_ref=f"claude_code:{name}",
-                                detail=f"執行中 · {workdir}"))
+        # busy 直接用列本身那一欄(同一個來源、少一次查表);
+        # awaiting(待審核)不在這裡上板 —— 那是 approvals 表的事。
+        if not row.get("busy"):
+            continue
+        out.append(_tb_card(f"cc:{name}", "cc", name, "running",
+                            since_ts=None,
+                            session_ref=f"claude_code:{name}",
+                            detail=f"執行中 · {row.get('workdir') or ''}"))
     return out
 
 
@@ -39931,10 +35566,11 @@ def _approval_response_capability(aid: str, provider: str, src: str,
     if status != "pending":
         return "none"
     try:
+        # ⚠️ P6(2026-12-22):`claude_code:` 前綴的 CC 審批只可能是 tmux
+        # 刮取版留下的歷史列(那條管線已退役),等待者必然不在 →
+        # 直接 not_resumable,讓 app 把按鈕灰掉而不是讓人按出 409。
         if src.startswith("claude_code:"):
-            name = src.split(":", 1)[1]
-            a = _CC_APPROVAL_ACTIVE.get(name)
-            return "live" if a and a.get("aid") == aid else "not_resumable"
+            return "not_resumable"
         if src.startswith("cc2:"):
             w = cc_sdk.registry().pending_approvals.get(aid)
             return "live" if w and w.get("decision") is None else "not_resumable"
@@ -40654,68 +36290,20 @@ async def _approval_decide_serial(aid: str, b: dict) -> dict:
         return await _guest_message_decide(aid, d, b)
     src = str((d or {}).get("source") or "")
     if d and src.startswith("claude_code:"):
-        # 批次 3 斷點③:CC 審核決議 → 回流 TUI 鍵。以「當下 pane 的 prompt」
-        # 為準(推播到點按之間 prompt 可能已被回掉——過時就 409,不盲送鍵)。
+        # ⚠️ P6(2026-12-22):這裡原本是「CC 審核決議 → 回流 TUI 鍵」——
+        # 以當下 pane 的 prompt 為準、比對簽章、再對 pane 送按鍵。整條隨 tmux
+        # 後端退役(pane、`_cc_status_core`、`_cc_key_core` 都已不存在)。
+        #
+        # 還會走到這裡的只有**舊列**:tmux 時代建的 `claude_code:` 審批,在 DB
+        # 裡還掛著 pending。它們的等待者早就不在了(那是 pane 上的一個確認框),
+        # 所以標成過期再回 409 —— 不是靜默吞掉,app 會看到一個說得通的狀態。
+        # cc2 的審批 source 前綴是 `cc2:`,走下面 cc2 那條,不經過這裡。
         name = src.split(":", 1)[1]
-        active = _CC_APPROVAL_ACTIVE.get(name)
-        st = await _cc_status_core(name)
-        prompt = st.get("prompt")
-        if not prompt or not active or active.get("aid") != aid:
-            await asyncio.to_thread(_cc_approval_set_status, aid, "expired")
-            raise HTTPException(status_code=409, detail="already decided or expired")
-        if d.get("kind") == "notice" or prompt.get("semantic") == "notice":
-            # Onboarding cancel-only notice(本分支):先於 explicit_choice 攔,
-            # 兩者互斥——notice 沒有可選項,只有一顆 cancel。
-            if (d.get("kind") != "notice" or prompt.get("semantic") != "notice"
-                    or _cc_prompt_sig(d) != _cc_prompt_sig(prompt)):
-                await asyncio.to_thread(
-                    _cc_approval_set_status, aid, "expired")
-                raise http_err(409, "PROMPT_STALE", "onboarding is no longer open")
-            # Shipped CC card clients send only an approve bool. For this
-            # single-action notice either value means cancel, never Continue.
-            if not key and isinstance(b.get("approve"), bool):
-                key = "cancel_onboarding"
-            if key != "cancel_onboarding":
-                raise http_err(400, "UNKNOWN_KEY", "choose the offered cancel action")
-            decision = "acknowledged"
-            await _cc_key_core(name, key)
-        else:
-            explicit_choice = bool(prompt.get("requires_explicit_choice")
-                                   or (d.get("meta") or {}).get("requires_explicit_choice"))
-            if explicit_choice:
-                if _cc_prompt_sig(prompt) != _cc_prompt_sig(d):
-                    await asyncio.to_thread(
-                        _cc_approval_set_status, aid, "expired")
-                    raise http_err(409, "PROMPT_STALE", "the permission request has changed")
-                if not key:
-                    raise http_err(400, "EXPLICIT_CHOICE_REQUIRED",
-                                   "請選擇明確選項；不能將單次讀取與永久權限混為一談")
-                if key not in {str(o.get("key")) for o in prompt.get("options") or []}:
-                    raise http_err(400, "UNKNOWN_KEY", "choose one of the offered options")
-            key = key or _cc_choice_key(prompt, bool(b.get("approve")))
-            # 決議語意:帶 approve bool 用 bool;只給 {key} 時由該鍵的 style 判斷
-            # (danger/esc=否決)— 之前 {key} 決定一律被記成 rejected 是誤標。
-            if "approve" in b and not explicit_choice:
-                decision = "approved" if b.get("approve") else "denied"
-            else:
-                styles = {str(o.get("key") or ""): o.get("style")
-                          for o in (d.get("options") or [])}
-                decision = "denied" if (key == "esc" or styles.get(key) == "danger") \
-                    else "approved"
-            if explicit_choice:
-                await _cc_key_core(name, key, expected_prompt_sig=_cc_prompt_sig(d))
-            else:
-                await _cc_key_core(name, key)
-        await asyncio.to_thread(_cc_approval_set_status, aid, decision)
-        _CC_APPROVAL_ACTIVE.pop(name, None)
-        try:
-            # A3:決定發生時也要收尾卡片流(同一決定路徑,三 provider 一致)。
-            _cc_cards_feed_approval(name, d, resolved=decision)
-        except Exception as e:  # noqa: BLE001
-            _log_event("cc_cards_feed_error", error=str(e)[:160])
-        _log_event("cc_approval_decision", session=name, approval_id=aid,
-                   status=decision, key=key)
-        return {"id": aid, "status": decision, "key": key}
+        await asyncio.to_thread(_cc_approval_set_status, aid, "expired")
+        _log_event("cc_approval_legacy_tmux_expired", session=name,
+                   approval_id=aid)
+        raise http_err(409, "APPROVAL_NOT_PENDING",
+                       "這是舊版 tmux 後端留下的核准請求,已經無法回答")
     if d and src.startswith("gemini:"):
         # 真相在 _gm_on_request 的等待者手上(同 cc2 seam)——這裡只叫醒。
         return _gm_approval_decide(aid, b)
@@ -41310,41 +36898,34 @@ def _dashboard_approvals():
         con.close()
 
 
-# CC 那一段必須有總上限。_cc_sessions() 對每個 session 逐一打 tmux(每次最多
+# ⚠️ 歷史:這一段曾經有自己的總逾時 `_DASH_CC_TIMEOUT`(預設 4s)。
+# tmux 後端年代 `_cc_sessions()` 對每個 session 逐一打 tmux(每次最多
 # _TMUX_TIMEOUT=15s、每個 session 好幾次),tmux 伺服器一停住,N 個 session ×
 # 數次呼叫就是幾分鐘;而 /app/v1/dashboard 是 gather,等最慢的那一個,app 端的
 # 請求逾時只有 15s —— 於是每次刷新都失敗,「最後同步」凍結在最後一次成功的時間。
 # 2026-10-24 實測:儀表板等 120s 仍無回應,同時 /health 與其他端點都在毫秒內回。
-# Codex / OpenClaw 早就有 5s 上限 + degraded,CC 當初被當成「tmux 快取、很便宜」
-# 而漏掉。
 #
-# 預算:這支函式的各段是**依序**的,最壞 = CC + Codex(5s) + OpenClaw(5s),而 app
-# 只等 15s,所以 CC 取 4s(合計最壞 14s,留 1s 餘裕)。要調只改這個,別動 5s 那兩個。
-_DASH_CC_TIMEOUT = float(os.environ.get("POCKET_DASH_CC_TIMEOUT", "4") or 4)
-
-
+# P6(2026-12-22)刪掉 tmux lane 後,CC 這一段是**純記憶體**的 cc2 registry 讀取
+# (微秒級、沒有子行程、沒有檔案 I/O),逾時再也不可能觸發。沒有把 wait_for 留著
+# 當「保險」是刻意的:同步讀要包進 wait_for 只能丟去 to_thread,而 to_thread 的
+# 執行緒**取消不掉** —— 真的卡住時 asyncio.run 收尾會在 shutdown_default_executor
+# 等它,反而把「不拖垮」變成「拖垮得更難查」。
+#
+# ⚠️ 給下一個人:要在這裡加任何 I/O(子行程、網路、檔案掃描),請連同總逾時一起
+# 加回來,別讓 app 的 15s 成為第一道防線。
 async def _dashboard_sessions():
     """cc/cx/persona 各 {working, idle} — 重用既有列表邏輯的最便宜組合:
-    cc 走 _cc_sessions()(tmux 快取 capture;有 _DASH_CC_TIMEOUT 總上限,逾時標
-    degraded),persona 走 PERSONAS + _hermes_pending_by_session(),codex 走
-    thread/list(短 timeout,掛了標 degraded 不拖垮整包)。
+    cc 走 cc2 registry 列,persona 走 PERSONAS + _hermes_pending_by_session(),
+    codex 走 thread/list(短 timeout,掛了標 degraded 不拖垮整包)。
     working = running/waiting_approval 同 v2 語意。"""
     degraded = []
     cc_w = cc_i = 0
     try:
-        cc_rows = await asyncio.wait_for(_cc_sessions(), timeout=_DASH_CC_TIMEOUT)
-        if any(s.get("stale") for s in cc_rows):
-            degraded.append("claude_code")     # 有列是 tmux 卡住時的替身,計數不一定準
-        for s in cc_rows:
+        for s in _cc2_rows_for_cc_list():
             if s.get("status") == "running" and (s.get("busy") or s.get("awaiting")):
                 cc_w += 1
             else:
                 cc_i += 1
-    except asyncio.TimeoutError:
-        # 逾時 ≠ 沒有 session:計數維持 0 只是沿用 Codex 降級的形狀(app 端
-        # 目前讀不到 degraded,會畫成 0/0,見 PR 說明)。
-        _log_event("dashboard_cc_timeout", timeout_s=_DASH_CC_TIMEOUT)
-        degraded.append("claude_code")
     except Exception as e:  # noqa: BLE001
         _log_event("dashboard_cc_failed", error=str(e)[:160])
         degraded.append("claude_code")
@@ -42429,23 +38010,18 @@ async def health(agents: int = 0):
     # 已落地的舊 turn,那段進行中的對話就從視窗上消失了,使用者只看到
     # 「指令跑一跑不見了」。
     #
-    # 代價:要抓 CC 每條 session 的 busy 旗標(走既有 _cc_sessions,含 hook
-    # 狀態),所以**不放進預設 health** —— 看門狗每分鐘打一次,不該付這個錢。
+    # 代價:要抓 CC 每條 session 的 busy 旗標,所以**不放進預設 health** ——
+    # 看門狗每分鐘打一次,不該付這個錢。
     if agents:
         cx_busy = len(getattr(CODEX_APP, "active_turns", {}) or {})
+        # `cc` = 舊 tmux lane 的忙碌數。P6 刪掉 tmux lane 之後永遠是 0,
+        # **但這個鍵不能拿掉**:scripts/bridge-safe-restart.sh 讀
+        # `a.get('cc', 0)` 並且把 -1 當成「問不到→別重啟」,少一個鍵雖然
+        # 靠 .get 預設值不會炸,留著才看得出「這條線是 0 不是沒問」。
         cc_busy = 0
-        try:
-            cc_rows = await _cc_sessions()
-            if any(r.get("stale") for r in cc_rows):
-                cc_busy = -1      # 有列是替身(tmux 卡住),busy 不可信 → 當「不確定」
-            else:
-                cc_busy = sum(1 for r in cc_rows if r.get("busy"))
-        except Exception as e:  # noqa: BLE001
-            _log_exc("health_agents_cc", e, expected=True)
-            cc_busy = -1          # -1 = 問不到,呼叫端要當成「不確定,別重啟」
-        # cc2 也要算。原本只算 tmux(cc)與 cx,scripts/bridge-safe-restart.sh
-        # 就是看這個數字決定能不能重啟 —— cc2 漏算等於「安全重啟」會安靜殺掉
-        # 正在跑的 cc2 回合,正是那支腳本當初要防的那類事故(2026-10-10)。
+        # cc2 才是現在真正的 CC。scripts/bridge-safe-restart.sh 就是看這個
+        # 數字決定能不能重啟 —— 漏算等於「安全重啟」會安靜殺掉正在跑的
+        # cc2 回合,正是那支腳本當初要防的那類事故(2026-10-10)。
         cc2_busy = 0
         if cc_sdk.enabled():
             try:
@@ -42674,8 +38250,7 @@ async def _registry_is_busy(sid: str) -> bool:
     kind, ref = _registry_provider_ref(sid)
     try:
         if kind == "cc":
-            st, _ = await _v2_cc_state(ref)
-            return st in ("running", "waiting_approval")
+            return _cc2_state(ref) in ("running", "waiting_approval")
         if kind == "cx":
             d = _CX_CARD_DIGESTS.get(ref)
             return bool(d and getattr(d.store, "turn_id", ""))
@@ -42688,8 +38263,8 @@ async def _registry_is_busy(sid: str) -> bool:
         if kind == "dlg":
             meta = (REGISTRY.get(sid) or {}).get("meta") or {}
             if meta.get("cc_session_name"):
-                st, _ = await _v2_cc_state(meta["cc_session_name"])
-                return st in ("running", "waiting_approval")
+                return _cc2_state(meta["cc_session_name"]) in (
+                    "running", "waiting_approval")
             d = _CX_CARD_DIGESTS.get(meta.get("codex_thread_id") or "")
             return bool(d and getattr(d.store, "turn_id", ""))
     except Exception as _exc:  # noqa: BLE001
@@ -42704,14 +38279,14 @@ def _registry_card_store(sid: str):
     kind, ref = _registry_provider_ref(sid)
     try:
         if kind == "cc":
-            return _CC_CARD_STORES.get(ref)
+            return _cc2_card_store(ref)
         if kind == "cx":
             d = _CX_CARD_DIGESTS.get(ref)
             return d.store if d else None
         if kind == "dlg":
             meta = (REGISTRY.get(sid) or {}).get("meta") or {}
             if meta.get("cc_session_name"):
-                return _CC_CARD_STORES.get(meta["cc_session_name"])
+                return _cc2_card_store(meta["cc_session_name"])
             d = _CX_CARD_DIGESTS.get(meta.get("codex_thread_id") or "")
             return d.store if d else None
     except Exception as _exc:  # noqa: BLE001
@@ -42758,12 +38333,12 @@ async def _registry_teardown(row: dict) -> None:
     meta = row.get("meta") or {}
     try:
         if kind == "cc":
-            await _run_ccsess("archive", ref)
+            await _cc2_archive_name(ref)
         elif kind == "cx":
             await _codex_thread_set_archived(ref, True)
         elif kind == "dlg":
             if meta.get("cc_session_name"):
-                await _run_ccsess("archive", meta["cc_session_name"])
+                await _cc2_archive_name(meta["cc_session_name"])
             elif meta.get("codex_thread_id"):
                 await _codex_thread_set_archived(meta["codex_thread_id"], True)
         elif kind == "hp":
@@ -42850,18 +38425,13 @@ def _registry_legacy_row(sid: str, provider: str, name: str) -> dict:
 
 
 async def _registry_legacy_rows(known_ids: set) -> list:
-    """盤點旁路 session:ccsess 設定檔、dispatch 子行程、codex 可見 threads
-    (app-server 掛了就略過,不讓治理視圖跟著掛)。"""
+    """盤點旁路 session:cc2 沒戶政的、dispatch 子行程、codex 可見 threads
+    (app-server 掛了就略過,不讓治理視圖跟著掛)。
+
+    ⚠️ P6(2026-12-22):原本第一段是掃 ccsess 設定檔裡 enabled 的那些列。
+    設定檔那一層退役,這段跟著走 —— 同樣的東西現在由下面 cc2 那段收。
+    """
     out = []
-    try:
-        for name, _workdir, enabled in _cc_conf_rows():
-            if enabled != "1":
-                continue
-            sid = f"claude_code:{name}"
-            if sid not in known_ids:
-                out.append(_registry_legacy_row(sid, "claude_code", name))
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_registry_legacy_rows#cc", _exc, expected=True)
     # cc2(2026-10-30 補):建立路徑現在會 `_registry_register`,但**既有的**
     # cc2 session 不會 —— 這次改動之前建的、以及走 `_resume`/adopt-by-cwd
     # 那兩條路進來的,都沒有戶政。那正是這支「盤點旁路」要收的東西。
@@ -43096,7 +38666,11 @@ async def _proc_env_has_api_key(pids, names) -> dict:
 
 
 async def _discovery_cc_items() -> list:
-    """cc:掃全機 tmux pane,比對 `~/.config/ccsess/sessions.conf`。
+    """cc:掃全機 tmux pane,找出在跑 `claude` 的那些。
+
+    ⚠️ P6(2026-12-22):這支**沒有**跟著 tmux 後端一起刪。它盤的是「這台機器
+    上還有誰在跑 claude」—— 包括使用者自己在終端機開的。那是 inventory,與
+    bridge 用哪個後端驅動 CC 無關,拿掉等於讓人看不見自己機器上的東西。
 
     `pane_current_command` 實測回的是版本字串(如 `2.1.207`)而不是
     `claude`,**不能**拿來認 agent —— 一律回頭掃 pane pid 的行程樹 cmdline
@@ -43118,8 +38692,12 @@ async def _discovery_cc_items() -> list:
     api_flags = await _proc_env_has_api_key(
         [v["pid"] for v in claude_by_pane.values()],
         host_discovery.API_KEY_ENV_BY_PROVIDER[host_discovery.CC_PROVIDER])
+    # ⚠️ P6(2026-12-22):`cc_discovery_items` 的 `conf_rows` 參數也刪了 ——
+    # 它原本用來標「這個 pane 已經在 ccsess 名單裡 → managed」。設定檔那層
+    # 退役後掃到的 pane 一律是「未登記」,這是誠實的:bridge 確實不再管理
+    # 任何 tmux 裡的 claude(見 `v2_discovery_adopt` 對收編語意的註解)。
     return host_discovery.cc_discovery_items(
-        panes, _cc_conf_rows(), claude_by_pane,
+        panes, claude_by_pane,
         api_key_by_pid=api_flags if api_flags else None)
 
 
@@ -43612,53 +39190,25 @@ async def v2_discovery(request: Request, refresh: int = 0, provider: str = ""):
                                          if i.get("state") == host_discovery.STATE_DISCOVERED)}}
 
 
-def _cc_conf_adopt(name: str, workdir: str) -> bool:
-    """把這個 pane 寫進 ccsess 常駐名單(冪等)。回「有沒有真的動到檔案」。
-
-    **只動設定檔**:不 respawn、不 kill、不送任何按鍵。pane 上跑到一半的
-    turn 完全不受影響 —— 收編就只是把它列進名單而已。
-
-    已在名單的同名 session **不覆蓋 workdir**(那是既有 lane 的權威設定,
-    使用者可能刻意設成別的目錄),只在 enabled=0 時把它打開。
-    """
-    if not name:
-        return False
-    existing = {n: (wd, en) for n, wd, en in _cc_conf_rows()}
-    if name in existing:
-        wd, enabled = existing[name]
-        if enabled == "1":
-            return False              # 已經在管了,不寫、不備份
-        _cc_conf_backup()
-        _cc_conf_upsert(name, wd, "1")
-        return True
-    _cc_conf_backup()
-    _cc_conf_upsert(name, workdir or "", "1")
-    return True
-
-
-def _cc_conf_release(name: str) -> bool:
-    """釋放時的選配動作:把該行整條從名單移除(先備份)。預設不做。"""
-    if not name or not any(n == name for n, _wd, _en in _cc_conf_rows()):
-        return False
-    _cc_conf_backup()
-    removed = {"hit": False}
-
-    def _tx(lines):
-        out, hit = host_discovery.conf_remove_lines(lines, name)
-        removed["hit"] = hit
-        return out if hit else None
-
-    _cc_conf_mutate(_tx)
-    return removed["hit"]
+# ⚠️ P6(2026-12-22):`_cc_conf_adopt` / `_cc_conf_release` 刪了 —— 它們是
+# 「收編 = 往 ccsess 名單寫一行(先備份)」的那一半。設定檔那層退役後,收編
+# 對 cc 只剩記帳(見下面端點的註解)。
 
 
 @app.post("/app/v2/discovery/{sid:path}/adopt")
 async def v2_discovery_adopt(sid: str, request: Request):
     """收編:body `{purpose?, class?}`。
 
-    收編 = **記帳**,不是重啟。cc 只多寫一行 ccsess 名單(先備份),
-    cx/hermes/openclaw 純登記(它們本來就打得到)。收編後這條就有
-    purpose/class/TTL、進得了家譜、受治理 —— 但進行中的工作一秒都不會斷。
+    收編 = **記帳**,不是重啟。收編後這條就有 purpose/class/TTL、進得了家譜、
+    受治理 —— 但進行中的工作一秒都不會斷。
+
+    ⚠️ P6(2026-12-22)語意變窄了,值得講清楚:以前 cc 的收編**還會多寫一行
+    ccsess 名單**,那一行是讓 bridge 之後驅動得了那條 tmux session 的東西。
+    設定檔那層退役後,收編對 cc 就只剩**記帳**:那條 tmux 裡的 claude 會出現
+    在治理視圖、算進家譜與配額,但 Pocket **驅動不了它**(SDK 接不上一個別人
+    開的行程)。要真的在 Pocket 裡接手那段對話,走
+    `POST /cchistory/{sid}/resume` —— 它會用同一份 transcript 開一條 cc2。
+    ⚠️ 不要為了「讓收編看起來完整」而去重生一個 tmux:那正是 12-21 殭屍案。
 
     未知 id → 404;已收編 → 200 冪等。
     """
@@ -43676,10 +39226,7 @@ async def v2_discovery_adopt(sid: str, request: Request):
     prev = REGISTRY.get(sid)
     already = bool(prev and prev.get("registered")
                    and prev.get("state") != "archived")
-    conf_updated = False
-    if item.get("provider") == host_discovery.CC_PROVIDER:
-        conf_updated = _cc_conf_adopt(item.get("name") or "",
-                                      item.get("workdir") or "")
+    conf_updated = False      # P6:設定檔那層沒了,恆 False(欄位保留給舊 app)
     row = REGISTRY.adopt(
         sid, provider=item.get("provider") or "", name=item.get("name") or sid,
         purpose=body.get("purpose") or "", cls=cls,
@@ -43699,9 +39246,8 @@ async def v2_discovery_adopt(sid: str, request: Request):
 async def v2_discovery_release(sid: str, request: Request):
     """收編的逆操作:registry 取消登記(registered=0 → reaper 永不碰它)。
 
-    body `{remove_from_conf?}`:cc 預設**保留** ccsess 名單(釋放治理不等
-    於要它別再自癒);帶 true 才連名單那行一起移除(先備份)。
     一樣不 kill、不重啟 —— 釋放只是不管它了,不是收掉它。
+    (`remove_from_conf` 這個 body 欄位在 P6 之後沒有對應動作,見下方註解。)
     """
     _check_auth(request)
     body = await _json_body(request)
@@ -43711,11 +39257,9 @@ async def v2_discovery_release(sid: str, request: Request):
         raise http_err(404, "DISCOVERY_ID_UNKNOWN",
                        "發現面與 registry 都沒有這個 session",
                        f"unknown discovery id: {sid}")
+    # P6(2026-12-22):`remove_from_conf` 已無對應動作(ccsess 名單退役),
+    # 收到也不報錯 —— 舊 app 還會送這個欄位。回應裡恆 False。
     conf_removed = False
-    want_remove = str(body.get("remove_from_conf", "")).strip().lower() \
-        in ("1", "true", "yes", "on")
-    if sid.startswith(host_discovery.CC_PROVIDER + ":") and want_remove:
-        conf_removed = _cc_conf_release(sid.split(":", 1)[1])
     released = REGISTRY.release(sid)
     _DISCOVERY_CACHE["ts"] = 0.0
     _log_event("discovery_released", session=sid,
@@ -43883,9 +39427,8 @@ async def _agent_call_target_blocked(sid: str) -> str | None:
                 if "waitingOnApproval" in flags or "waitingOnUserInput" in flags:
                     return "codex 停在待審核/待作答"
         elif sid.startswith("claude_code:"):
-            state, _prompt = await _v2_cc_state(sid.split(":", 1)[1])
-            if state == "waiting_approval":
-                return "Claude Code 停在權限審核選單"
+            if _cc2_state(sid.split(":", 1)[1]) == "waiting_approval":
+                return "Claude Code 停在待審核"
         elif sid.startswith("cc2:"):
             if cc_sdk.enabled() and cc_sdk.registry().pending_for(
                     sid.split(":", 1)[1]):
@@ -44839,8 +40382,14 @@ def _harness_store():
 def _harness_node_meta(sid: str) -> dict:
     """registry 的節點中繼:purpose / provider / node_config(已去密)。
 
-    node_config 走現成的 `_spawn_config_public()`(api_key 連遮罩版都不給,
+    node_config 原本走現成的 `_spawn_config_public()`(api_key 連遮罩版都不給,
     只留 has_api_key 布林),再由 `trajectory.redact_config()` 擋第二道。
+
+    ⚠️ P6(2026-12-22):那一欄只有 tmux CC 填得出來(來源是
+    `~/.config/ccsess/spawn/<name>` 落盤的 spawn config)。tmux 後端退役後它
+    **一律是空 dict** —— 欄位刻意保留(harness DB 與 redact_config 都吃這個
+    形狀),但 cc2 的 launch 設定住在 registry 裡,要填回來得另接一條,
+    不是把舊的留著假裝還有值。
     """
     row = REGISTRY.get(sid) or {}
     provider = str(row.get("provider") or "")
@@ -44851,11 +40400,6 @@ def _harness_node_meta(sid: str) -> dict:
     except Exception as _exc:  # noqa: BLE001 — 認不得的 id 就沒有 spawn config
         _log_exc("_spawn_config_probe", _exc, expected=True)
         src = None
-    if src and src[0] == "cc":
-        try:
-            cfg = _spawn_config_public(_cc_read_spawn_config(src[1]))
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_harness_node_meta.cfg", _exc, expected=True)
     meta = {"purpose": str(row.get("purpose") or ""),
             "provider": provider or (src[0] if src else ""),
             "node_config": cfg,
@@ -46245,17 +41789,14 @@ async def _reseed_cc_resume_pins():
     # cmdline 解到凍結舊 sid(見 _cc_reseed_pins_from_files 註解)。
     n = _cc_reseed_pins_from_files()
     _log_event("cc_resume_pins_reseeded", count=n)
-    # 同源盲窗:`_CC_APPROVAL_ACTIVE` 也是行程內狀態,重啟即清空 → watcher
-    # 首巡前的空窗會把 App 手上舊 aid 的 CC 審核決議打成 409。先從 DB 灌回。
-    await asyncio.to_thread(_cc_reseed_approvals_from_db)
 
 
 @app.on_event("startup")
 async def _start_cc_approval_watcher():
-    # 批次 3 斷點③:CC waiting_approval → approval feed + 推播(常駐)
-    task = asyncio.create_task(_cc_approval_watcher())
-    _BG_TASKS.add(task)
-    task.add_done_callback(_BG_TASKS.discard)
+    # ⚠️ P6(2026-12-22):原本第一件事是起 `_cc_approval_watcher`(每 1.5 秒
+    # 擷取每個 pane 找確認框)。那條退役了 —— cc2 的審批由 SDK 回呼推過來,
+    # 不需要巡。函式名留著(它現在負責下面這兩個常駐巡邏),改名要連 log
+    # 與任何外部監看一起改,不值得。
     # M1:CC 委派完成偵測(15s;codex 走 turn/completed 事件不用巡)
     dtask = asyncio.create_task(_delegation_cc_watcher())
     _BG_TASKS.add(dtask)

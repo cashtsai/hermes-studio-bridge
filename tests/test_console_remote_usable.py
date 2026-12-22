@@ -45,22 +45,57 @@ class ConsoleRemoteUsableTest(unittest.TestCase):
         self.repo = Path(tmp.name)
         self.wd = self.repo / "shared"
         self.wd.mkdir()
-        self.sid = "claude_code:demo"
+        # ⚠️ P6(2026-12-22):這組 fixture 從 tmux CC(ccsess 設定檔一列 +
+        # pane 上的確認框)改成 cc2。
+        #
+        # id 用 `cc2:demo` 而不是 `claude_code:demo`:console 的權限授與
+        # (`_console_remote_list` 的 grants)是**按列表吐出來的 id 逐一發的**,
+        # 瀏覽器只能打它收到的那個 id。手機 app 對 CC 卡片送 `claude_code:<name>`
+        # 是另一條相容路徑(`_v2_card_source` 解回 cc2),兩者不該混用 ——
+        # 混用的症狀就是這支測試改錯時看到的那個:列得出來、打進去 403。
+        self.sid = "cc2:demo"
         self.base = "/app/v2/sessions/" + self.sid
-        self.a = {"id":"aid-demo", "session_id":self.sid, "kind":"permission", "status":"pending",
-                  "options":[{"key":"1","label":"Yes"}, {"key":"2","label":"Always allow"}]}
+        # cc2 的審批 record 形狀(見 cc_sdk 的三態選項);console 只給得出
+        # `approve`/`deny` 這類鍵,不是 TUI 的數字鍵。
+        self.a = {"id":"aid-demo", "session_id":"cc2:demo", "provider":"cc2",
+                  "kind":"permission", "status":"pending",
+                  "options":[{"key":"approve","label":"允許","style":"primary"},
+                             {"key":"approve_for_session","label":"本次全允許",
+                              "style":"secondary"},
+                             {"key":"deny","label":"拒絕","style":"danger"}]}
         self.enterContext(patch.object(bridge, "PERSONAS", {}))
         self.enterContext(patch.object(bridge, "_CONSOLE_GRANTS", {}))
-        self.enterContext(patch.object(bridge, "_CC_APPROVAL_ACTIVE", {"demo":{"aid":"aid-demo"}}))
         self.enterContext(patch.object(bridge, "CONSOLE_REMOTE_FILE_ROOTS", [str(self.wd.resolve())]))
+
+        _wd = str(self.wd)
+        _row = {"id": "cc2:demo", "provider": "cc2", "title": "demo",
+                "subtitle": _wd, "status": "waiting_approval",
+                "last_event_at": None,
+                "capabilities": ["input", "interrupt", "attachments",
+                                 "replay", "follow", "approve"],
+                "meta": {"workdir": _wd, "approval": self.a}}
+
+        class _Sess:
+            workdir = _wd
+
+        class _Reg:
+            def v2_rows(self, include_archived=False):
+                return [dict(_row)]
+
+            def get(self, name):
+                return _Sess() if name == "demo" else None
+
+            def pending_for(self, name):
+                return None
+
         for name, val in [("_delegation_v2_sessions", []), ("_delegated_codex_thread_ids", set()),
                           ("_codex_v2_visible_threads", []), ("_hermes_pending_by_session", {}),
-                          ("_cc_conf_rows", [("demo",str(self.wd),"1")]),
-                          ("_v2_cc_state", ("waiting_approval", {"options":self.a["options"]})),
                           ("_approval_get_row", self.a), ("_registry_call_safe", None)]:
             self.enterContext(patch.object(bridge, name, return_value=val))
-        for m,k in [(bridge.GEMINI,"configured"),(bridge.OPENCLAW,"configured"),(bridge.cc_sdk,"enabled")]:
+        for m,k in [(bridge.GEMINI,"configured"),(bridge.OPENCLAW,"configured")]:
             self.enterContext(patch.object(m,k,return_value=False))
+        self.enterContext(patch.object(bridge.cc_sdk, "enabled", return_value=True))
+        self.enterContext(patch.object(bridge.cc_sdk, "registry", return_value=_Reg()))
         with bridge._PAIR_LOCK:
             bridge._DEVICE_TOKENS[self.TOKEN] = {
                 "name": "borrowed laptop", "platform": "web",
@@ -94,7 +129,11 @@ class ConsoleRemoteUsableTest(unittest.TestCase):
         self.assertEqual(row["id"], self.sid)
         self.assertIn("changes", row["capabilities"])
         self.assertNotIn("keys", row["capabilities"])
-        self.assertEqual([o["key"] for o in row["meta"]["console_options"]], ["1"])
+        # cc2 的審批鍵是 approve / approve_for_session / deny。console 只准看到
+        # 二元的那兩顆 —— `approve_for_session`(本次全允許)是**持續性授權**,
+        # 借來的瀏覽器不該有那一顆(它會讓後續同類工具呼叫全部自動放行)。
+        self.assertEqual([o["key"] for o in row["meta"]["console_options"]],
+                         ["approve", "deny"])
 
     def test_can_read_a_session_card_stream(self):
         """第二步:點進去要看得到內容。"""
@@ -108,22 +147,23 @@ class ConsoleRemoteUsableTest(unittest.TestCase):
 
         被 scope 擋掉的話,控制台就只是個唯讀觀景窗,付費賣的東西不存在。
         """
-        with patch.object(bridge, "_cc_capture_pane_fresh", return_value="> "), \
-             patch.object(bridge, "_cc_input_core", return_value={"ok":True}) as provider:
+        with patch.object(bridge, "_cc2_input_core",
+                          return_value={"ok": True}) as provider:
             r = self.http.post(self.base + "/input", headers=self._hdr(), json={"text":"hello"})
         self.assertEqual(r.status_code, 200, r.text)
-        provider.assert_awaited_once_with("demo", {"text":"hello"})
+        provider.assert_awaited_once_with("demo", self.sid, {"text":"hello"})
 
     def test_can_reach_approvals(self):
         """第四步:agent 要權限時要能在遠端按同意。"""
         with patch.object(bridge, "_approval_decide_core", return_value={"status":"approved"}) as dispatch:
-            for body in [{"key":"1"}, {"approval_id":"other","key":"1"}, {"approval_id":"aid-demo","key":"2"},
+            for body in [{"key":"approve"}, {"approval_id":"other","key":"approve"},
+                         {"approval_id":"aid-demo","key":"approve_for_session"},
                          {"approval_id":"aid-demo","approve":True,"remember":True}]:
                 self.assertEqual(self.http.post(self.base + "/approve",headers=self._hdr(),json=body).status_code,403)
-            body = {"approval_id":"aid-demo","key":"1"}
+            body = {"approval_id":"aid-demo","key":"approve"}
             self.assertEqual(self.http.post(self.base + "/approve",headers=self._hdr(),json=body).status_code,200)
             dispatch.assert_awaited_once_with("aid-demo",body)
-            self.a["session_id"] = "claude_code:other"
+            self.a["session_id"] = "cc2:other"
             self.assertEqual(self.http.post(self.base + "/approve",headers=self._hdr(),json=body).status_code,403)
 
     def test_method_path_and_session_guesses_fail_closed(self):
@@ -182,26 +222,30 @@ class ConsoleRemoteUsableTest(unittest.TestCase):
             self.assertEqual(diff("x.txt").status_code,403)
 
     def test_attachment_reference_shell_and_persistent_options_are_not_inputs(self):
-        with patch.object(bridge, "_cc_input_core") as provider:
+        with patch.object(bridge, "_cc2_input_core") as provider:
             for body in [{"content":"test","attachments":[{"path":"/tmp/stored"}]},
                          {"text":"!ls"},{"text":"/permissions"},{"text":"a","config":{}}]:
                 self.assertEqual(self.http.post(self.base+"/input",headers=self._hdr(),json=body).status_code,403)
             provider.assert_not_awaited()
 
-    def test_cc_foreground_check_rejects_background_claude_and_shell(self):
-        with patch.object(bridge,"_tmux_run",return_value=(0,"%4 /dev/ttys000","")), \
-             patch.object(bridge,"_capture_stdout",return_value=(0,"4 4 zsh\n5 4 claude")):
-            with self.assertRaises(bridge.HTTPException):
-                asyncio.run(bridge._cc_console_pane("demo"))
-        with patch.object(bridge,"_tmux_run",return_value=(0,"%4 /dev/ttys000","")), \
-             patch.object(bridge,"_capture_stdout",return_value=(0,"4 5 zsh\n5 5 claude")):
-            self.assertEqual(asyncio.run(bridge._cc_console_pane("demo")), "%4")
+    # ⚠️ P6(2026-12-22):原本這裡有
+    # `test_cc_foreground_check_rejects_background_claude_and_shell`,釘的是
+    # `_cc_console_pane` —— console 送字進 pane 之前先確認「前景真的是 claude、
+    # 不是殼層」(不然 `!ls` 那類輸入會直接打進 shell)。
+    # SDK 後端沒有 pane、沒有前景行程這回事,`_cc_console_pane` 整支刪掉,
+    # 這個風險從「要檢查」變成「不存在」。真正還在的那條守門是上面那支
+    # (`!`/`/` 前綴一律擋),它守的是 **Claude Code 自己的** shell 逃逸,
+    # 與前景判定無關 —— 那一條不准拿掉。
 
     def test_grants_are_not_shared_between_browsers_or_retained_after_refresh(self):
         with patch.dict(bridge._DEVICE_TOKENS, {"other-browser":dict(bridge._DEVICE_TOKENS[self.TOKEN])}):
             r = self.http.post(self.base+"/interrupt",headers={"Authorization":"Bearer other-browser"})
             self.assertEqual(r.status_code,403)
-        with patch.object(bridge,"_cc_conf_rows",return_value=[]):
+        class _Empty:
+            def v2_rows(self, include_archived=False):
+                return []
+
+        with patch.object(bridge.cc_sdk, "registry", return_value=_Empty()):
             self.assertEqual(self.http.get("/app/v2/sessions",headers=self._hdr()).json()["sessions"],[])
         self.assertEqual(self.http.post(self.base+"/input",headers=self._hdr(),json={"text":"late"}).status_code,403)
 

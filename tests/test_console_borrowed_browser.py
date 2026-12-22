@@ -99,27 +99,50 @@ class BorrowedBrowserTest(unittest.TestCase):
         self.assertIn("data: [DONE]", r.text)
 
     def test_home_recency_is_per_cc_lane_not_per_directory(self):
+        """首頁的「最後活動」要**逐條 session** 各自算,不是看共用目錄。
+
+        兩條 CC session 可以住在同一個工作目錄;拿目錄的檔案 mtime 當活動時間,
+        會讓沒人碰過的那條也跟著亮。
+
+        ⚠️ P6(2026-12-22):CC 的列從 ccsess 設定檔 + `_CC_HOOK_STATE` 改成
+        `cc_sdk.registry().v2_rows()`,逐條的 `last_event_at` 由 cc_sdk 自己記。
+        這裡釘的是**門面不准把它壓平或覆寫** —— v2_sessions 要原樣帶出來。
+        """
         h = {"Authorization": "Bearer " + self.login()}
+        rows = [{"id": "cc2:edited", "provider": "cc2", "title": "edited",
+                 "subtitle": "/demo", "status": "idle",
+                 "last_event_at": "1970-01-01T00:16:40Z",
+                 "capabilities": ["input"], "meta": {}},
+                {"id": "cc2:unseen", "provider": "cc2", "title": "unseen",
+                 "subtitle": "/demo", "status": "idle", "last_event_at": None,
+                 "capabilities": ["input"], "meta": {}}]
+
+        class _Reg:
+            def v2_rows(self, include_archived=False):
+                return [dict(r) for r in rows]
+
         with ExitStack() as stack:
             def stub(key, value):
                 stack.enter_context(patch.object(bridge, key, return_value=value))
-            stub("_cc_conf_rows", [(n, "/demo", "1") for n in ("edited", "unseen")])
-            stub("_v2_cc_state", ("idle", None))
             stub("_delegation_v2_sessions", [])
             stub("_delegated_codex_thread_ids", set())
             stub("_hermes_pending_by_session", {})
             stub("_codex_v2_visible_threads", [])
-            stack.enter_context(patch.object(bridge, "_CC_HOOK_STATE", {"edited": {"updated_at": 1000}}))
             stack.enter_context(patch.object(bridge, "PERSONAS", {}))
-            for mod, flag in [(bridge.GEMINI, "configured"), (bridge.OPENCLAW, "configured"), (bridge.cc_sdk, "enabled")]:
+            for mod, flag in [(bridge.GEMINI, "configured"),
+                              (bridge.OPENCLAW, "configured")]:
                 stack.enter_context(patch.object(mod, flag, return_value=False))
+            stack.enter_context(patch.object(bridge.cc_sdk, "enabled",
+                                             return_value=True))
+            stack.enter_context(patch.object(bridge.cc_sdk, "registry",
+                                             return_value=_Reg()))
             stack.enter_context(patch.dict(os.environ, {"POCKET_HOST_NAME": "QA Studio"}))
             res = self.web.get("/app/v2/sessions", headers=h)
         self.assertEqual(res.status_code, 200)
         data = res.json()
         self.assertEqual(data["host_name"], "QA Studio")
         self.assertEqual({s["id"]: s["last_event_at"] for s in data["sessions"]},
-                         {"claude_code:edited": "1970-01-01T00:16:40Z", "claude_code:unseen": None})
+                         {"cc2:edited": "1970-01-01T00:16:40Z", "cc2:unseen": None})
 
     def test_qr_enabled_relay_does_not_offer_short_code_bypass(self):
         with patch.object(bridge, "_console_web_ok", return_value=True):

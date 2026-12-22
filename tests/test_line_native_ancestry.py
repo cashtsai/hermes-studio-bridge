@@ -1,12 +1,15 @@
+"""CC 原生血緣 → LINE 回覆串接。
+
+⚠️ P6(2026-12-22):受測對象從 bridge 的 `_cc_digest_lines`(tmux 專屬,已刪)
+改成 `carddigest.tag_native_ancestry` —— 同一段邏輯搬進共用層,cc2 的歷史 seed
+呼叫它。最後一個測試釘住那條接線,否則這裡全綠、實際上沒人呼叫也看不出來。
+"""
 import _isolation  # noqa: F401
-import json
 import os
 import sys
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import bridge
 import carddigest
 from line_sessions import ReplyTracker
 
@@ -20,9 +23,13 @@ def event(mid, parent, kind, text=""):
 
 class NativeAncestryTests(unittest.TestCase):
     def digest(self, store, rows):
-        with patch.object(bridge, "_schedule_media_capture"), \
-             patch.object(bridge, "_schedule_media_attach"):
-            bridge._cc_digest_lines(store, [json.dumps(row) for row in rows], "test.jsonl", 0)
+        """照 cc_sdk `_seed_history` 的做法灌一批事件(翻卡 → 標血緣 → 入庫)。"""
+        for off, row in enumerate(rows):
+            cards = carddigest.cc_event_to_cards(row, f"uid-{row['uuid']}-{off}")
+            carddigest.tag_native_ancestry(store, row, cards)
+            for card in cards:
+                card["final"] = True
+                store.upsert_card(card)
 
     def tracker(self, store):
         user = next(c for c in store.cards.values() if c["body"].get("native_message_id") == "u")
@@ -82,6 +89,22 @@ class NativeAncestryTests(unittest.TestCase):
         for i in range(300):
             ancestry.observe(event(str(i), str(i + 1), "attachment"), False)
         self.assertEqual(ancestry.parent("0"), "0")
+
+
+class Cc2WiringTest(unittest.TestCase):
+    """cc2 的歷史 seed 真的有呼叫 `tag_native_ancestry`。
+
+    沒有這條,上面六個測試可以全綠而 production 完全沒標血緣 —— P6 把舊的
+    呼叫點刪掉時,正是這種「邏輯還在、接線沒了」最難發現。
+    """
+
+    def test_cc_sdk_seed_tags_ancestry(self):
+        path = os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "cc_sdk.py")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("carddigest.tag_native_ancestry(self.digest.store, d, batch)",
+                      src)
 
 
 if __name__ == "__main__":

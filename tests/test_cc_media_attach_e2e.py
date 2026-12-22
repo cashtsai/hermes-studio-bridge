@@ -324,9 +324,18 @@ class MediaAttachEndToEndTests(unittest.IsolatedAsyncioTestCase):
 class MediaSessionCwdTests(unittest.TestCase):
     """`_media_session_cwd`:各 provider 的工作目錄解析(查不到一律 "")。"""
 
-    def test_claude_code_prefix_reads_sessions_conf(self):
-        with patch.object(bridge, "_cc_conf_rows",
-                          lambda: [("flip", "/Users/you/apps/fliper")]):
+    def test_claude_code_prefix_reads_the_cc2_registry(self):
+        """⚠️ P6(2026-12-22):`claude_code:` 前綴的 workdir 從 ccsess 設定檔
+        改讀 cc2 registry —— 同一支 `_cc_workdir`(原 `_cc_conf_workdir`)。
+        裸名(沒有前綴)也要走同一條,附件的來源路徑才不會解析成空字串。"""
+        class _S:
+            workdir = "/Users/you/apps/fliper"
+
+        class _R:
+            def get(self, name):
+                return _S() if name == "flip" else None
+
+        with patch.object(bridge.cc_sdk, "registry", lambda: _R()):
             self.assertEqual(bridge._media_session_cwd("claude_code:flip"),
                              "/Users/you/apps/fliper")
             self.assertEqual(bridge._media_session_cwd("flip"),
@@ -396,7 +405,10 @@ class MediaSessionCwdTests(unittest.TestCase):
             home.assert_not_called()
 
     def test_resolution_is_failsafe(self):
-        with patch.object(bridge, "_cc_conf_rows",
+        # P6:CC 的 workdir 來源從 ccsess 設定檔改成 cc2 registry(`_cc_workdir`)。
+        # 釘的契約沒變:**查詢炸了就回空字串**,不要把例外往上丟 —— 附件掃描的
+        # 允許根目錄解不出來時,正確行為是「沒有允許根目錄」,不是 500。
+        with patch.object(bridge, "_cc_workdir",
                           side_effect=RuntimeError("boom")):
             self.assertEqual(bridge._media_session_cwd("claude_code:x"), "")
 

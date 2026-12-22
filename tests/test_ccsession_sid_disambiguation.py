@@ -61,40 +61,47 @@ class TestCCSessionSidDisambiguation(unittest.IsolatedAsyncioTestCase):
         bridge._CC_SID_HISTORY.clear()
         bridge._CC_HOOK_STATE.clear()
 
-    async def test_clear_sid_hook_routes_to_busy_candidate_and_pins_new_jsonl(self):
-        async def fake_capture(name):
-            if name == self.cc_name:
-                return "esc to interrupt"
-            return "idle prompt"
+    def _fake_registry(self, names):
+        """cc2 registry 的最小替身 —— `_cc_names_for_cwd` 只看 workdir/archived。"""
+        sessions = {n: type("_S", (), {"workdir": self.workdir,
+                                       "archived": False})()
+                    for n in names}
+        return type("_R", (), {"sessions": sessions})()
 
+    async def test_sid_pin_routes_the_hook_and_stays_authoritative(self):
+        """sid 是權威身分:pin 到哪條就落定在哪條,不經過 cwd 消歧。
+
+        ⚠️ P6(2026-12-22):原本這支叫
+        `test_clear_sid_hook_routes_to_busy_candidate_and_pins_new_jsonl` ——
+        同 cwd 撞名、sid 反查不到時,靠「唯一一個 pane 在轉圈的」認人
+        (hook 先回 200 讓 claude 開跑,背景再輪詢 spinner)。那條 pane 兜底
+        隨 tmux 後端退役,所以現在驗的是**還在的那條路**:sid → name。
+
+        後半的 TTL 邊界斷言原樣保留:快取過期、cmdline 還掛著舊 `--resume`
+        時,hook 落下的 pin 必須仍然勝出,否則 app 會跟到舊 transcript
+        (2026-07-16 cc-51a85f55 不同步案)。
+        """
+        bridge._CC_SID_PINS[self.cc_name] = self.cc_new_sid
         body = {
             "hook_event_name": "UserPromptSubmit",
             "session_id": self.cc_new_sid,
             "transcript_path": self.cc_new_jsonl,
             "cwd": self.workdir,
         }
-        rows = [("Main", self.workdir, "1"), (self.cc_name, self.workdir, "1")]
         with (
-            patch.object(bridge, "_cc_conf_rows", return_value=rows),
             patch.object(bridge, "_cc_project_dir", return_value=self.project_dir),
             patch.object(bridge, "_cchist_find", return_value=None),
-            patch.object(bridge, "_cc_capture_pane_fresh", side_effect=fake_capture),
             patch.object(bridge, "_cc_write_resume_pin", return_value=None),
             patch.object(bridge, "_log_event", return_value=None),
         ):
             result = await bridge.cc_session_hook(FakeHookRequest(body))
 
-            # busy 輪詢改為 hook 回應後的延後任務(claude 在 hook 回應前不會
-            # 開跑,同步輪詢等不到 spinner)——先拿到 deferred,再等背景任務收斂。
-            self.assertTrue(result["deferred"])
-            await asyncio.gather(*list(bridge._CC_HOOK_BG_TASKS))
+            self.assertEqual(result["session"], self.cc_name)
             self.assertEqual(bridge._CC_HOOK_STATE[self.cc_name]["busy"], True)
             self.assertNotIn("Main", bridge._CC_HOOK_STATE)
             self.assertEqual(bridge._CC_SID_PINS[self.cc_name], self.cc_new_sid)
 
-            # Simulate the 30s TTL boundary: the cache is stale and the pane
-            # cmdline still advertises the old --resume sid. The hook pin must
-            # remain authoritative so the app follows the new transcript.
+            # TTL 邊界:快取過期 + cmdline 仍是舊 sid → pin 必須勝出。
             bridge._CC_SID_CACHE[self.cc_name] = (
                 time.monotonic() - bridge._CC_SID_TTL - 1,
                 self.cc_old_sid,
@@ -104,30 +111,29 @@ class TestCCSessionSidDisambiguation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(jsonl, self.cc_new_jsonl)
 
     async def test_ambiguous_same_cwd_hook_does_not_pollute_first_session(self):
-        async def fake_capture(_name):
-            return "idle prompt"
+        """同 workdir 兩條 session、sid 反查不到 → 誰都不准被寫到。
 
+        寧可丟掉一則 hook,也不要把 busy 與 sid 記到錯的 session
+        (2026-07-31 的 Main/cc-* 撞名案)。P6 之後這是唯一的結局 ——
+        pane 兜底沒有了,所以這條守門比以前更重要。
+        """
         body = {
             "hook_event_name": "UserPromptSubmit",
             "session_id": self.cc_new_sid,
             "transcript_path": self.cc_new_jsonl,
             "cwd": self.workdir,
         }
-        rows = [("Main", self.workdir, "1"), (self.cc_name, self.workdir, "1")]
         with (
-            patch.object(bridge, "_cc_conf_rows", return_value=rows),
+            patch.object(bridge.cc_sdk, "enabled", lambda: True),
+            patch.object(bridge.cc_sdk, "registry",
+                         lambda: self._fake_registry(["Main", self.cc_name])),
             patch.object(bridge, "_cc_project_dir", return_value=self.project_dir),
-            patch.object(bridge, "_cc_capture_pane_fresh", side_effect=fake_capture),
             patch.object(bridge, "_cc_write_resume_pin", return_value=None),
             patch.object(bridge, "_log_event", return_value=None),
-            patch.object(bridge, "_CC_HOOK_BUSY_POLL_ATTEMPTS", 2),
-            patch.object(bridge, "_CC_HOOK_BUSY_POLL_DELAY", 0.01),
         ):
             result = await bridge.cc_session_hook(FakeHookRequest(body))
-            self.assertTrue(result["deferred"])
-            # 兩個候選 pane 都閒置 → 延後輪詢也不敢認人,誰都不准被污染。
-            await asyncio.gather(*list(bridge._CC_HOOK_BG_TASKS))
-
+            self.assertTrue(result["ignored"])
+            self.assertEqual(result["reason"], "ambiguous_no_sid")
         self.assertNotIn("Main", bridge._CC_HOOK_STATE)
         self.assertNotIn(self.cc_name, bridge._CC_HOOK_STATE)
         self.assertNotIn(self.cc_name, bridge._CC_SID_PINS)

@@ -1,6 +1,7 @@
 """Pocket CC/CX agent bindings."""
 import _isolation  # noqa: F401  # 測試隔離閂:必須是第一個 import(2026-08-15 事故防線,見 tests/_isolation.py)
 
+import contextlib
 import os
 import sys
 import tempfile
@@ -25,171 +26,182 @@ class FakeRequest:
         return self.body
 
 
+class _FakeCc2Session:
+    """只長出 lane 綁定會碰到的那幾個面 —— 刻意不碰真的 SDK。"""
+
+    def __init__(self, name, workdir):
+        self.name = name
+        self.workdir = workdir
+        self.sdk_session_id = ""
+        self.client = None          # cc2 是 lazy 連線:還沒連就是 None
+        self.seeded = False
+        self.hinted = False
+
+    def _seed_history(self):
+        self.seeded = True
+
+    def _upsert_resume_hint_card(self):
+        self.hinted = True
+
+
+class _FakeCc2Registry:
+    def __init__(self):
+        self.sessions = {}
+        self.saved = 0
+
+    def get(self, name):
+        return self.sessions.get(name)
+
+    def ensure(self, name, workdir=""):
+        sess = self.sessions.get(name)
+        if sess is None:
+            sess = self.sessions[name] = _FakeCc2Session(name, workdir)
+        return sess
+
+    def save(self):
+        self.saved += 1
+
+
+@contextlib.contextmanager
+def _cc2_env(reg, live=()):
+    """把 lane 綁定需要的 cc2 面一次裝好(enabled / registry / 誰正握著)。
+
+    ⚠️ 包成一個 context manager 而不是回傳 tuple:`with (...)` 的項目清單裡
+    **不能**放 `*unpack`(SyntaxError),踩過一次。
+    """
+    with (
+        patch.object(bridge.cc_sdk, "enabled", lambda: True),
+        patch.object(bridge.cc_sdk, "registry", lambda: reg),
+        patch.object(bridge.cc_sdk, "_live_session_ids", lambda: set(live)),
+    ):
+        yield
+
+
 class TestPocketAgentLanes(unittest.IsolatedAsyncioTestCase):
-    async def test_activate_cc_lane_resumes_history_sid_into_fixed_tmux(self):
+    """P6(2026-12-22):CC lane 不再是「就地重啟具名 tmux」,而是綁成一條 cc2。
+
+    舊版這裡驗的是 `tmux new-session … claude --resume <sid> --remote-control`
+    的 argv、remote-control pin、以及 `pocket-cc` 固定 lane。那條路整個退役了
+    (Agent SDK 不吃 `--remote-control`),所以改驗**綁定本身**:同一份
+    transcript、單一寫入者、回傳形狀不變。
+    """
+
+    async def test_activate_cc_lane_binds_history_sid_into_cc2(self):
+        """只給一個歷史 sid(沒有來源名字)→ 建一條 hist-xxxxxxxx 的 cc2。"""
         cwd = tempfile.mkdtemp(prefix="pocket-cc-cwd-")
         sid = "12345678-1234-1234-1234-123456789abc"
-        tmux = AsyncMock(return_value=(0, "", ""))
-        remote_log = "/tmp/pocket-cc-test.remote.log"
+        reg = _FakeCc2Registry()
         with (
             patch.object(bridge, "_check_auth"),
-            patch.object(bridge, "POCKET_CC_TMUX", "pocket-cc-test"),
             patch.object(bridge, "_cchist_find", return_value="/tmp/session.jsonl"),
-            patch.object(bridge, "_cchist_meta", return_value={"cwd": cwd, "title": "resume me"}),
-            patch.object(bridge, "_tmux_alive", AsyncMock(return_value=False)),
-            patch.object(bridge, "_tmux_run", tmux),
-            patch.object(bridge, "_run_ccsess", AsyncMock(return_value="")),
-            patch.object(bridge, "_cc_wait_ready", AsyncMock(return_value=True)),
+            patch.object(bridge, "_cchist_meta",
+                         return_value={"cwd": cwd, "title": "resume me"}),
             patch.object(bridge, "_pocket_lane_note"),
-            patch.object(bridge, "_cc_write_resume_pin"),
-            patch.object(bridge, "_cc_write_remote_control_pin") as remote_pin,
-            patch.object(bridge, "_cc_remote_debug_path", return_value=remote_log),
-            patch.object(bridge, "_cc_register_explicit_resume", AsyncMock()),
-            patch.object(bridge, "_cc_cache_sid"),
-            patch.object(bridge, "_cc_mark_app_owned"),
+            _cc2_env(reg),
         ):
             res = await bridge.app_agent_lane_activate(
                 "cc", FakeRequest({"session_id": sid})
             )
 
         self.assertTrue(res["ok"])
-        self.assertEqual(res["session"]["name"], "pocket-cc-test")
+        self.assertEqual(res["provider"], "claude_code")
+        name = f"hist-{sid[:8]}"
+        self.assertEqual(res["session"]["name"], name)
         self.assertEqual(res["session"]["sessionId"], sid)
-        self.assertIn(
-            ("new-session", "-d", "-s", "pocket-cc-test", "-c", os.path.realpath(cwd),
-             bridge.CLAUDE_BIN, "--resume", sid,
-             "--remote-control", "pocket-cc-test", "--debug-file", remote_log),
-            [call.args for call in tmux.await_args_list],
-        )
-        remote_pin.assert_called_once_with("pocket-cc-test")
+        # `tmux` 這個鍵名為了相容舊 app 保留,但裝的是 cc2 的 session 名。
+        self.assertEqual(res["tmux"], name)
+        sess = reg.get(name)
+        self.assertIsNotNone(sess, "沒建進 cc2 registry = 綁定其實沒發生")
+        self.assertEqual(sess.sdk_session_id, sid)
+        self.assertEqual(sess.workdir, os.path.realpath(cwd))
+        self.assertTrue(sess.seeded, "沒 seed 歷史 → 畫面一進去會是空的")
+        self.assertTrue(sess.hinted)
+        self.assertGreaterEqual(reg.saved, 1, "沒 save = 重啟後綁定就不見了")
 
-    async def test_activate_existing_cc_lane_restarts_when_remote_control_is_missing(self):
+    async def test_activate_cc_lane_reuses_existing_cc2_session(self):
+        """名字已經是 cc2 且指著同一條 transcript → 原地接手,不重新 seed。
+
+        12-21 殭屍案的反面教材:當時是「名字已遷 cc2 卻還為它重生一個 tmux」,
+        造成雙寫 + 撞名蓋路由。現在 cc2 是唯一後端,同名同 sid 就是同一條,
+        **不准**再 seed 一次(會重複灌歷史卡)。
+        """
         cwd = tempfile.mkdtemp(prefix="pocket-cc-existing-cwd-")
         sid = "23456789-2345-2345-2345-23456789abcd"
-        replace = AsyncMock()
-        register = AsyncMock()
-        remote_log = "/tmp/pocket-cc-existing.remote.log"
+        reg = _FakeCc2Registry()
+        sess = reg.ensure("FLiPER", workdir=os.path.realpath(cwd))
+        sess.sdk_session_id = sid
         with (
             patch.object(bridge, "_check_auth"),
-            patch.object(bridge, "POCKET_CC_TMUX", "pocket-cc-existing"),
-            patch.object(bridge, "_tmux_alive", AsyncMock(return_value=True)),
-            patch.object(bridge, "_cc_pane_session_id", AsyncMock(return_value=sid)),
-            patch.object(bridge, "_cc_pane_has_remote_control", AsyncMock(return_value=False)),
-            patch.object(bridge, "_pocket_tmux_replace", replace),
-            patch.object(bridge, "_cc_wait_ready", AsyncMock(return_value=True)),
-            patch.object(bridge, "_cc_register_explicit_resume", register),
-            patch.object(bridge, "_cc_remote_debug_path", return_value=remote_log),
-            patch.object(bridge, "_cc_write_remote_control_pin"),
-            patch.object(bridge, "_cc_write_resume_pin"),
-            patch.object(bridge, "_cc_cache_sid"),
-            patch.object(bridge, "_cc_mark_app_owned"),
             patch.object(bridge, "_pocket_lane_note"),
+            _cc2_env(reg, live=[sid]),   # 自己持有也不該被擋
         ):
             res = await bridge.app_agent_lane_activate(
-                "cc", FakeRequest({"session_id": sid, "cwd": cwd, "adopt_source": False})
+                "cc", FakeRequest({"name": "FLiPER", "session_id": sid, "cwd": cwd})
             )
 
-        self.assertEqual(res["session"]["status"], "running")
-        replace.assert_awaited_once_with(
-            "pocket-cc-existing", os.path.realpath(cwd),
-            [bridge.CLAUDE_BIN, "--resume", sid,
-             "--remote-control", "pocket-cc-existing", "--debug-file", remote_log],
-        )
-        register.assert_awaited_once_with("pocket-cc-existing", os.path.realpath(cwd))
+        self.assertEqual(res["session"]["name"], "FLiPER")
+        self.assertEqual(res["session"]["sessionId"], sid)
+        self.assertEqual(res["session"]["status"], "starting")  # client 還沒連
+        self.assertFalse(sess.seeded, "既有 session 不該被重新 seed")
+        self.assertEqual(len(reg.sessions), 1, "不該多生一條同義 session")
 
-    async def test_cc_question_choice_sends_digit_then_enter(self):
-        tmux = AsyncMock(return_value=(0, "", ""))
-        pane = "Choose a release lane\n  1. Stable\n  2. Preview\nEnter to select"
-        with (
-            patch.object(bridge, "_tmux_alive", AsyncMock(return_value=True)),
-            patch.object(bridge, "_tmux_capture_cached", AsyncMock(return_value=pane)),
-            patch.object(bridge, "_cc_conf_rows", return_value=[]),
-            patch.object(bridge, "_tmux_run", tmux),
-        ):
-            res = await bridge._cc_key_core("pocket-cc-test", "2")
+    async def test_activate_refuses_when_name_points_at_another_transcript(self):
+        """同一個名字指著別條 transcript → 409,不默默改綁。
 
-        self.assertTrue(res["ok"])
-        self.assertEqual(
-            [call.args for call in tmux.await_args_list],
-            [("send-keys", "-t", "pocket-cc-test", "-l", "2"),
-             ("send-keys", "-t", "pocket-cc-test", "Enter")],
-        )
-
-    async def test_live_source_session_is_reused_in_place(self):
-        cwd = tempfile.mkdtemp(prefix="pocket-cc-source-cwd-")
+        默默改綁等於把使用者正在看的那條對話換掉,而且舊 sid 的卡片會留在
+        畫面上變成鬼影。
+        """
+        cwd = tempfile.mkdtemp(prefix="pocket-cc-moved-cwd-")
         sid = "34567890-3456-3456-3456-34567890abcd"
-        write_pin = Mock()
-        replace = AsyncMock()
+        reg = _FakeCc2Registry()
+        sess = reg.ensure("FLiPER", workdir=os.path.realpath(cwd))
+        sess.sdk_session_id = "99999999-9999-9999-9999-999999999999"
         with (
-            patch.object(bridge, "_tmux_alive", AsyncMock(return_value=True)),
-            patch.object(bridge, "_cc_pane_session_id", AsyncMock(return_value=sid)),
-            patch.object(bridge, "_cc_pane_has_remote_control", AsyncMock(return_value=True)),
-            patch.object(bridge, "_pocket_tmux_replace", replace),
-            patch.object(bridge, "_cc_register_explicit_resume", AsyncMock()),
-            patch.object(bridge, "_cc_write_remote_control_pin"),
-            patch.object(bridge, "_cc_write_resume_pin", write_pin),
-            patch.object(bridge, "_cc_cache_sid"),
-            patch.object(bridge, "_cc_mark_app_owned"),
-            patch.object(bridge, "_pocket_lane_note"),
-        ):
-            res = await bridge._pocket_bind_cc_source(
-                "cc-source", sid, cwd, "Existing Claude App session"
-            )
-
-        self.assertEqual(res["name"], "cc-source")
-        self.assertEqual(res["sessionId"], sid)
-        write_pin.assert_called_once_with("cc-source", sid)
-        replace.assert_not_awaited()
-
-    async def test_bind_refuses_cc2_backed_name(self):
-        """12-21 殭屍案:名字已遷 cc2 → 絕不為它重生 tmux(雙寫+撞名蓋路由)。"""
-        cwd = tempfile.mkdtemp(prefix="pocket-cc-source-cwd-")
-        sid = "45678901-4567-4567-4567-45678901abcd"
-        replace = AsyncMock()
-        fake_reg = Mock()
-        fake_reg.get.return_value = object()   # cc2 registry 有這個名字
-        with (
-            patch.object(bridge.cc_sdk, "registry", Mock(return_value=fake_reg)),
-            patch.object(bridge, "_pocket_tmux_replace", replace),
-            patch.object(bridge, "_cc_write_remote_control_pin") as pin,
-            patch.object(bridge, "_cc_register_explicit_resume", AsyncMock()) as reg,
+            patch.object(bridge, "_check_auth"),
+            patch.object(bridge, "_pocket_lane_note") as note,
+            _cc2_env(reg),
         ):
             with self.assertRaises(Exception) as ctx:
-                await bridge._pocket_bind_cc_source("FLiPER", sid, cwd, "t")
-        self.assertIn("409", str(getattr(ctx.exception, "status_code", ""))
-                      or str(ctx.exception))
-        replace.assert_not_awaited()
-        pin.assert_not_called()
-        reg.assert_not_awaited()
+                await bridge.app_agent_lane_activate(
+                    "cc", FakeRequest({"name": "FLiPER", "session_id": sid,
+                                       "cwd": cwd})
+                )
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 409)
+        self.assertEqual(sess.sdk_session_id,
+                         "99999999-9999-9999-9999-999999999999")
+        note.assert_not_called()
 
-    async def test_activate_live_source_returns_original_tmux_name(self):
+    async def test_activate_refuses_session_held_by_another_claude(self):
+        """sid 正被另一個 claude 行程握著 → 409 SESSION_HELD。
+
+        SDK/CLI 都沒有檔案鎖,兩個寫入者會讓 transcript 的父子鏈分岔 ——
+        這條守門是 P6 之後唯一擋得住雙寫的東西。
+        """
+        cwd = tempfile.mkdtemp(prefix="pocket-cc-held-cwd-")
         sid = "45678901-4567-4567-4567-45678901abcd"
-        session = {
-            "name": "cc-original", "workdir": "/tmp", "status": "running",
-            "sessionId": sid, "sessionTitle": "Original",
-        }
-        bind = AsyncMock(return_value=session)
+        reg = _FakeCc2Registry()
         with (
             patch.object(bridge, "_check_auth"),
-            patch.object(bridge, "_pocket_selected_cc", AsyncMock(
-                return_value=(sid, "/tmp", "Original", "cc-original"))),
-            patch.object(bridge, "_pocket_bind_cc_source", bind),
+            patch.object(bridge, "_pocket_lane_note"),
+            _cc2_env(reg, live=[sid]),
         ):
-            res = await bridge.app_agent_lane_activate(
-                "cc", FakeRequest({"name": "cc-original", "session_id": sid})
-            )
+            with self.assertRaises(Exception) as ctx:
+                await bridge.app_agent_lane_activate(
+                    "cc", FakeRequest({"session_id": sid, "cwd": cwd})
+                )
+        self.assertEqual(getattr(ctx.exception, "status_code", None), 409)
+        self.assertEqual(reg.sessions, {}, "被擋下來還是建了 = 守門沒作用")
 
-        self.assertEqual(res["tmux"], "cc-original")
-        self.assertEqual(res["session"]["name"], "cc-original")
-        bind.assert_awaited_once_with("cc-original", sid, "/tmp", "Original")
+    # ⚠️ P6(2026-12-22):`test_cc_question_choice_sends_digit_then_enter`
+    # 刪了 —— 它驗的是「選第 2 個選項 = 送數字鍵 2 再送 Enter」,受測對象
+    # `_cc_key_core` 整支隨 pane 層退役。cc2 的選項是結構化審批的 key,
+    # 走 `POST /app/v1/approvals/{id}/decision`,不是按鍵。
 
     async def test_activate_codex_lane_uses_app_server_without_tmux(self):
         cwd = tempfile.mkdtemp(prefix="pocket-cx-cwd-")
-        replace = AsyncMock()
         note = Mock()
         with (
             patch.object(bridge, "_check_auth"),
-            patch.object(bridge, "_pocket_tmux_replace", replace),
             patch.object(bridge, "_pocket_lane_note", note),
         ):
             res = await bridge.app_agent_lane_activate(
@@ -200,25 +212,34 @@ class TestPocketAgentLanes(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(res["tmux"])
         self.assertEqual(res["session"]["thread_id"], "thread-123")
         self.assertEqual(res["session"]["source"], "codex-app-server")
-        replace.assert_not_awaited()
         note.assert_called_once_with("codex", "", "thread-123", os.path.realpath(cwd), "CX")
 
-    async def test_cc_history_resume_registers_without_unpacking_ccsess_output(self):
+    async def test_cc_history_resume_接回成_cc2_而不是開一個_tmux(self):
+        """P6(2026-12-22):`/cchistory/{sid}/resume` 改接成 cc2。
+
+        退役掉的是「開一個新 tmux session 跑 `claude --resume <id>`、寫進
+        CCSESS_CONF、再落一份 resume pin」那整條路。對 app 的回傳形狀
+        (`{ok, name, cwd}`)**一個位元都不准變** —— 那是它唯一的客戶。
+        """
         cwd = tempfile.mkdtemp(prefix="pocket-history-cwd-")
         sid = "87654321-4321-4321-4321-cba987654321"
+        reg = _FakeCc2Registry()
         with (
             patch.object(bridge, "_check_auth"),
             patch.object(bridge, "_cchist_find", return_value="/tmp/session.jsonl"),
             patch.object(bridge, "_cchist_meta", return_value={"cwd": cwd}),
-            patch.object(bridge, "_cc_conf_rows", return_value=[]),
-            patch.object(bridge, "_tmux_alive", AsyncMock(return_value=False)),
-            patch.object(bridge, "_tmux_run", AsyncMock(return_value=(0, "", ""))),
-            patch.object(bridge, "_run_ccsess", AsyncMock(return_value="registered")),
+            _cc2_env(reg),
         ):
             res = await bridge.cc_history_resume(sid, FakeRequest({}))
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["name"], f"cc-{sid[:8]}")
+        self.assertEqual(res["cwd"], cwd)
+        # 真的建在 cc2 registry 裡,而且綁回原本那條 transcript。
+        sess = reg.get(f"cc-{sid[:8]}")
+        self.assertIsNotNone(sess, "沒建進 cc2 registry = 接回其實沒發生")
+        self.assertEqual(sess.sdk_session_id, sid)
+        self.assertEqual(sess.workdir, cwd)
 
 
 if __name__ == "__main__":

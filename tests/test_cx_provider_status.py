@@ -538,7 +538,6 @@ class V2SessionRowTests(unittest.TestCase):
         try:
             with patch.object(bridge, "_check_auth", return_value=None), \
                  patch.object(bridge, "_delegation_v2_sessions", fake_delegations), \
-                 patch.object(bridge, "_cc_conf_rows", lambda: []), \
                  patch.object(bridge, "_hermes_pending_by_session", lambda: {}), \
                  patch.object(bridge, "PERSONAS", {}), \
                  patch.object(bridge, "_delegated_codex_thread_ids",
