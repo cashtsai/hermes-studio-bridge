@@ -1102,40 +1102,25 @@ class TestCcIdResolvesToCc2(CC2Base):
 
     def test_claude_code_id_falls_through_to_cc2(self):
         cc_sdk.registry().ensure("r2a", workdir=_TMP)
-        with patch.object(bridge, "_cc_conf_rows", lambda: []):
-            self.assertEqual(bridge._v2_card_source("claude_code:r2a"),
-                             ("cc2", "r2a"))
+        self.assertEqual(bridge._v2_card_source("claude_code:r2a"),
+                         ("cc2", "r2a"))
 
     def test_retired_flag_does_not_gate_resolution(self):
         """旗標關著也要解析得到 —— 否則清 plist = CC 分頁整個不見。"""
         cc_sdk.registry().ensure("r2c", workdir=_TMP)
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", False), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
+        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", False):
             self.assertEqual(bridge._v2_card_source("claude_code:r2c"),
                              ("cc2", "r2c"))
 
-    def test_leftover_conf_row_no_longer_shadows_cc2(self):
-        """殘留的 conf 列不准再搶路由。
-
-        清不乾淨的 `sessions.conf` 若還能贏,活著的 cc2 session 會被導進一條
-        死路(12-21 shan-ops 實案的反向版)。"""
-        cc_sdk.registry().ensure("dup2", workdir=_TMP)
-        with patch.object(bridge, "_cc_conf_rows",
-                          lambda: [("dup2", "/tmp/y", "1")]):
-            self.assertEqual(bridge._v2_card_source("claude_code:dup2"),
-                             ("cc2", "dup2"))
-
     def test_unknown_name_still_404(self):
-        with patch.object(bridge, "_cc_conf_rows", lambda: []):
-            with self.assertRaises(HTTPException) as cm:
-                bridge._v2_card_source("claude_code:never-existed")
+        with self.assertRaises(HTTPException) as cm:
+            bridge._v2_card_source("claude_code:never-existed")
         self.assertEqual(cm.exception.status_code, 404)
 
     def test_cc2_disabled_keeps_404(self):
         """provider 整個關掉時 → 404(id 空間不存在),不是 500。"""
         cc_sdk.registry().ensure("r2b", workdir=_TMP)
-        with patch.object(cc_sdk, "enabled", lambda: False), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
+        with patch.object(cc_sdk, "enabled", lambda: False):
             with self.assertRaises(HTTPException) as cm:
                 bridge._v2_card_source("claude_code:r2b")
             self.assertEqual(cm.exception.status_code, 404)
@@ -1146,7 +1131,7 @@ class TestCcWriteEndpointsDispatch(CC2Base):
 
     **這不是選配** —— 階段 1+2 讓 cc2 session 對 app 長得像 `claude_code:`,
     於是 app 的 ⋮ 選單(改名/模型/審核模式/壓縮)會對它顯示,而那些端點原本
-    一律 404(名字不在 ccsess 設定檔裡)。不補就是把階段 1+2 留在壞的狀態。
+    一律 404(名字不在當年的 ccsess 設定檔裡)。不補就是把階段 1+2 留在壞的狀態。
     """
 
     def setUp(self):
@@ -1154,17 +1139,12 @@ class TestCcWriteEndpointsDispatch(CC2Base):
         cc_sdk.registry().ensure("w1", workdir=_TMP)
 
     def test_backend_resolver_is_cc2_only(self):
-        """`_cc_backend()` 只回 `"cc2"` 或 `""` —— 寫入面已經沒有第二個後端。
+        """`_cc_backend()` 只回 `"cc2"` 或 `""` —— 已經沒有第二個後端。
 
-        ⚠️ 這條原本還驗「撞名時 tmux 勝,與列表/卡片流同一條規則」。P6 把寫入面
-        切成 cc2-only,卡片流(`_v2_card_source`)的 conf 分支留到 B5 —— 兩者
-        在這個 PR 中間**刻意不同步**,理由見 TestCcIdResolvesToCc2 的 docstring。"""
+        ⚠️ 這條原本還驗「撞名時 tmux 勝,與列表/卡片流同一條規則」,
+        P6-B7 之後連那份名單都不存在了,所以只剩「在 registry 裡 / 不在」兩種。"""
         self.assertEqual(bridge._cc_backend("w1"), "cc2")
         self.assertEqual(bridge._cc_backend("never"), "")
-        with patch.object(bridge, "_cc_conf_rows",
-                          lambda: [("w1", "/tmp/z", "1")]):
-            self.assertEqual(bridge._cc_backend("w1"), "cc2",
-                             "conf 列不該再影響寫入面的後端判定")
 
     def test_mode_and_model_go_to_cc2_compat(self):
         # 2026-12-22 選單修之後,mode/model 不再直轉 v2_cc2_settings

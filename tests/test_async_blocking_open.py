@@ -97,7 +97,19 @@ SRC = os.path.join(ROOT, "bridge.py")
 #: 不是改寫 —— 沒有新的非阻塞寫法要維護。
 #: 2026-12-22(P6-B5)再還一處:tmux CC 卡片管線(`_cc_card_seed` 讀 jsonl
 #: 尾端那一處整檔同步讀)隨管線一起刪除 → 20 降 19。同樣是刪碼還的債。
-BASELINE = 19
+#: 2026-12-22(P6-B6/B7)再還兩處:pane 擷取/狀態那層(`_cc_status_core`、
+#: `_cc_scan_jsonl`、`_cc_pending_ask` 等)整組刪除 → 19 降 17。
+#: ⚠️ 同一刀**刻意不還**的:`_cc_context_usage_cached` / `_cc_cum_usage_cached`
+#: / `_cc_last_activity` 這三支 transcript 讀取器留著,而且 P6 把它們接上了
+#: cc2 的列與 status(`_cc_usage_for_transcript`)—— 不留就是把 context/花費
+#: 儀表連同 tmux 一起弄丟(功能對等紅線)。
+#: 照實記一筆**這個棘輪照設計看不到的殘留**:那三支是同步函式,`open()` 寫在
+#: 同步的 def 裡,而這支檢查器明文只數 `async def` 內的裸 `open()`(見
+#: `_blocking_opens` 的註解),所以它們從來就不在這個計數裡 —— 不是「還掉了」。
+#: 它們由 `/ccsessions`(async)經兩層同步呼叫到達,實際仍在事件迴圈上讀檔;
+#: 減傷的是三支都有 mtime 快取(檔案沒動就零讀取)。要徹底還這筆債,得把
+#: `_cc2_rows_for_cc_list` 整支移到 `to_thread`,那是另一個題目。
+BASELINE = 17
 
 #: 2026-12-06 凍結,2026-12-07 收到 1。**只准往下調。** 剩下的一處:
 #: 1. `_stream_agent` 的 `_subsession_persist`,只在

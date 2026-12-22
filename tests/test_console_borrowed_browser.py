@@ -124,7 +124,6 @@ class BorrowedBrowserTest(unittest.TestCase):
         with ExitStack() as stack:
             def stub(key, value):
                 stack.enter_context(patch.object(bridge, key, return_value=value))
-            stub("_cc_conf_rows", [])
             stub("_delegation_v2_sessions", [])
             stub("_delegated_codex_thread_ids", set())
             stub("_hermes_pending_by_session", {})

@@ -405,7 +405,10 @@ class MediaSessionCwdTests(unittest.TestCase):
             home.assert_not_called()
 
     def test_resolution_is_failsafe(self):
-        with patch.object(bridge, "_cc_conf_rows",
+        # P6:CC 的 workdir 來源從 ccsess 設定檔改成 cc2 registry(`_cc_workdir`)。
+        # 釘的契約沒變:**查詢炸了就回空字串**,不要把例外往上丟 —— 附件掃描的
+        # 允許根目錄解不出來時,正確行為是「沒有允許根目錄」,不是 500。
+        with patch.object(bridge, "_cc_workdir",
                           side_effect=RuntimeError("boom")):
             self.assertEqual(bridge._media_session_cwd("claude_code:x"), "")
 

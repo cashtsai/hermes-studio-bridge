@@ -819,7 +819,7 @@ def _cc_workdir(name: str) -> str:
 def _media_session_cwd(session_id: str) -> str:
     """v2 session id → 它的工作目錄(附件掃描的允許根目錄)。查不到回 ""。
 
-    ⚠️ 這支會讀檔(sessions.conf / 各 provider 的 sessions.json),**只准在
+    ⚠️ 這支會讀檔(cc2 registry / 各 provider 的 sessions.json),**只准在
     worker thread 裡呼叫** —— 放在 event loop 上就是每個 /cards、每次 SSE
     連線都同步讀一次磁碟,而這個 repo 有被 loop 阻塞整台凍結的前科。
     """
@@ -6350,10 +6350,9 @@ def _push_persona_reply(session: str, content: str) -> None:
 
 _TURNEND_PUSH_LAST: dict = {}    # v2 session id → 上次推播 time.time()
 _TURNEND_PUSH_MIN_SECS = float(os.environ.get("TURNEND_PUSH_MIN_SECS", "60"))
-# 沒人在看時,CC follower 以低頻(每 N 圈,圈≈1s)巡 busy 抓「背景收尾」;
-# 預設每 5 圈巡一次(≈5s 一次 tmux capture,只在回合疑似進行中才巡)。
-_TURNEND_BG_POLL_EVERY = max(1, int(float(
-    os.environ.get("TURNEND_BG_POLL_SECS", "5"))))
+# ⚠️ P6:`_TURNEND_BG_POLL_EVERY`(與 env `TURNEND_BG_POLL_SECS`)隨 tmux 的
+# CC follower 一起退役 —— 那個低頻巡是為了「沒人在看時用 capture-pane 抓背景
+# 收尾」,cc2 的回合結束是 SDK 事件推過來的,不必巡。
 
 
 def _turnend_push_enabled() -> bool:
@@ -11826,15 +11825,12 @@ async def _session_workdir_diff(workdir: str, path: str) -> dict:
 @app.get("/ccsessions/{name}/diff")
 async def cc_session_diff(name: str, request: Request, path: str):
     _check_auth(request)
-    row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-    if row:
-        return await _session_workdir_diff(row[1], path)
-    # cc2 後端:diff 只需要 workdir,而 cc2 的 session 也有 —— 邏輯完全共用,
-    # 不需要另一條實作(遷移階段 3)。
-    if _cc_backend(name) == "cc2":
-        sess = cc_sdk.registry().get(name)
-        return await _session_workdir_diff(getattr(sess, "workdir", "") or "", path)
-    raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
+    # diff 只需要 workdir,cc2 的 session 也有 —— 邏輯完全共用,不需要第二條
+    # 實作。(P6 之前這裡會先查 ccsess 設定檔那一列。)
+    if _cc_backend(name) != "cc2":
+        raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
+    sess = cc_sdk.registry().get(name)
+    return await _session_workdir_diff(getattr(sess, "workdir", "") or "", path)
 
 
 @app.get("/codexsessions/{thread_id}/diff")
@@ -18679,13 +18675,9 @@ _CC_HOOK_TTL = 600.0
 _CC_TERMINAL_HOOK_EVENTS = ("Stop", "StopFailure", "Interrupt")
 _CC_TRACKED_HOOK_EVENTS = ("UserPromptSubmit",) + _CC_TERMINAL_HOOK_EVENTS
 
-# 寫進使用者 settings.json 的事件,要先確認這台的 CLI 認得 —— 不認得的 hook
-# 事件名會讓 CC 的 settings schema 檢查整個 hooks 物件報 unrecognized_keys,
-# 連本來好的 UserPromptSubmit/Stop 都可能一起失效。StopFailure / Interrupt 是
-# 在 2.1.337 的事件表上**實測**到的,所以閘門就訂在這個版本:更舊的 CLI 維持
-# 原本兩個 hook(= 現狀,不會回歸),新的才多裝兩道終止訊號。
-_CC_EXTRA_HOOK_MIN_VERSION = (2, 1, 337)
-_CC_CLI_VERSION_CACHE: list = []      # [parsed_tuple_or_None]
+# ⚠️ P6:hook 版本閘門(`_CC_EXTRA_HOOK_MIN_VERSION` / `_CC_CLI_VERSION_CACHE`)
+# 隨原生 spawn 層退役 —— 那是「要不要把 StopFailure/Interrupt 寫進使用者
+# settings.json」的判斷,而寫 hook 設定的那支(`_cc_native_hooks`)已經不在了。
 
 # P0 修復(2026-07-10,root cause #3 — "Escape 打錯 turn"):
 # 每個 session 一個單調遞增的 turn 世代編號,由 UserPromptSubmit hook 事件遞增
@@ -18736,20 +18728,10 @@ def _tmux_missing_note() -> None:
         _log_event("tmux_missing", tmux_bin=TMUX_BIN)
 
 
-def _require_tmux() -> None:
-    """建立/啟動 CC session 前確認 tmux 在。
-
-    乾淨的 Mac 預設沒有 tmux,而原生 CC session 管理整個靠它。以前缺 tmux 時
-    `create_subprocess_exec` 直接丟 FileNotFoundError、沒人接,使用者只看到不透明
-    的失敗。這裡給一個帶「下一步」的明確錯誤 —— app 對沒有對映的錯誤碼會直接顯示
-    這段 hint,所以不必改 app 就會到使用者眼前。"""
-    if not _tmux_installed():
-        _tmux_missing_note()
-        raise http_err(424, "TMUX_MISSING", "tmux is not installed",
-                       "請先安裝 tmux 並確認 bridge 可以執行它。"
-                       "macOS: brew install tmux；Debian/Ubuntu: sudo apt install tmux。")
-
-
+# ⚠️ P6:`_require_tmux()`(建 CC session 前的 424 TMUX_MISSING 前置檢查)
+# 退役 —— cc2 的 session 是 bridge 行程內的 SDK client,沒有 tmux 也能建。
+# 終端機持久化那條仍然需要 tmux,但它走 `_tmux_run` 的 rc=127 降級路徑
+# (見下面那支),不需要在端點入口擋。
 async def _tmux_run(*args, timeout: float = _TMUX_TIMEOUT):
     """Run one tmux command with a kill-on-timeout guard.
     Returns (rc, stdout_str, stderr_str); rc=124 on timeout, rc=127 if tmux is not installed."""
@@ -18787,20 +18769,9 @@ async def _tmux_run(*args, timeout: float = _TMUX_TIMEOUT):
             (err or b"").decode("utf-8", "replace").strip())
 
 
-# TTL cache for capture-pane (issue #8): the home list polls every session on
-# every request — 50 sessions used to mean 50 subprocess spawns per poll.
-_PANE_CACHE_TTL = 5.0
-_PANE_CACHE: dict = {}   # name -> (cached_at_monotonic, pane_text)
-
-
-async def _tmux_capture_cached(name: str) -> str:
-    now = time.monotonic()
-    hit = _PANE_CACHE.get(name)
-    if hit and now - hit[0] < _PANE_CACHE_TTL:
-        return hit[1]
-    _, pane, _ = await _tmux_run("capture-pane", "-p", "-t", name)
-    _PANE_CACHE[name] = (now, pane)
-    return pane
+# ⚠️ P6:capture-pane 的 TTL 快取(`_PANE_CACHE` / `_tmux_capture_cached`,
+# issue #8 當年為「50 條 session = 每輪 50 次 subprocess」加的)整個退役 ——
+# cc2 沒有 pane 可以 capture,列表的鮮度改由 registry + transcript 提供。
 
 
 def _cc_project_dir(workdir: str) -> str:
@@ -18889,32 +18860,12 @@ def _cc_write_resume_pin(name: str, sid: str) -> None:
     os.replace(ptmp, os.path.join(pdir, name))
 
 
-def _cc_write_remote_control_pin(name: str, display_name: str | None = None) -> bool:
-    """Enable Claude App remote-control for a ccsess-managed tmux lane.
-
-    Returns True when the pin changed. A running bare `claude --resume` process
-    still needs a restart before the official app can see the lane.
-    """
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-    if not safe:
-        return False
-    pdir = os.path.expanduser("~/.config/ccsess/remote-control")
-    os.makedirs(pdir, exist_ok=True)
-    path = os.path.join(pdir, safe)
-    value = (display_name or name).strip() or safe
-    old = None
-    try:
-        with open(path, encoding="utf-8") as f:
-            old = f.read().strip()
-    except FileNotFoundError:
-        pass
-    if old == value:
-        return False
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(value + "\n")
-    os.replace(tmp, path)
-    return True
+# ⚠️ P6:`_cc_write_remote_control_pin`(把 ~/.config/ccsess/remote-control/<name>
+# 寫出去,讓官方 Claude App 看得到那條 tmux lane)退役。它寫的是「下次 spawn
+# 的 `claude` 要帶 --remote-control」,而 spawn 那層已經不在 bridge 手上 ——
+# cc2 的 RC 由 cc_sdk 自己的保母(`_rc_holder` / `_spawn_rc`)管。
+# ⚠️ 已知落差:Agent SDK 不吃 `--remote-control`,所以「官方 App 與 Pocket
+# 同看一條」在 cc2 路徑上做不到,那是另一條待辦(RC 接手),不是這一刀弄丟的。
 
 
 def _cc_reseed_pins_from_files() -> int:
@@ -19046,34 +18997,8 @@ async def _cc_pane_session_id(name: str):
     return sid
 
 
-async def _cc_pane_has_remote_control(name: str) -> bool:
-    """Return True when the live Claude process under this pane advertises
-    Claude App remote-control for the expected ccsess name."""
-    try:
-        rc, out, _ = await _tmux_run("list-panes", "-t", name, "-F", "#{pane_pid}")
-        pane_pid = int(out.split()[0]) if rc == 0 and out.strip() else 0
-        if not pane_pid:
-            return False
-        procs = await _ps_snapshot()
-        kids: dict = {}
-        for pid, (ppid, _cmd) in procs.items():
-            kids.setdefault(ppid, []).append(pid)
-        stack, seen = [pane_pid], set()
-        remote_arg = f"--remote-control {name}"
-        remote_eq = f"--remote-control={name}"
-        while stack:
-            pid = stack.pop()
-            if pid in seen:
-                continue
-            seen.add(pid)
-            cmd = procs.get(pid, (0, ""))[1]
-            if "claude" in cmd and (remote_arg in cmd or remote_eq in cmd):
-                return True
-            stack.extend(kids.get(pid, []))
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_pane_has_remote_control", _exc, expected=True)
-        return False
-    return False
+# ⚠️ P6:`_cc_pane_has_remote_control`(爬 pane 行程樹,看活著的 `claude`
+# 有沒有帶 `--remote-control <name>`)退役 —— 沒有 pane 就沒有行程樹可爬。
 
 
 async def _cc_session_jsonl(name: str, workdir: str):
@@ -19092,128 +19017,21 @@ async def _cc_session_jsonl(name: str, workdir: str):
     return _cc_latest_jsonl(workdir)   # 向下相容:找不到行程/parse 失敗/裸 claude
 
 
-def _cc_conf_rows():
-    try:
-        with open(CCSESS_CONF) as f:
-            return host_discovery.parse_conf_rows(f.read())
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_conf_rows", _exc, expected=True)
-        return []
-
-
-# 寫 sessions.conf 前先留一份備份(全機收編 §2.3:這個檔是使用者手寫的
-# 常駐名單,bridge 動它之前一定要有可回滾的副本)。只留最近幾份免得長草。
-_CC_CONF_BACKUP_KEEP = int(os.environ.get("CCSESS_CONF_BACKUP_KEEP", "5") or 5)
-
-
-def _cc_conf_backup() -> str | None:
-    """複製一份 `sessions.conf.bak.<epoch>`;沒有原檔就不用備份。"""
-    try:
-        if not os.path.exists(CCSESS_CONF):
-            return None
-        dst = f"{CCSESS_CONF}.bak.{int(time.time())}"
-        shutil.copy2(CCSESS_CONF, dst)
-        olds = sorted(glob.glob(CCSESS_CONF + ".bak.*"))
-        for old in olds[:-_CC_CONF_BACKUP_KEEP] if _CC_CONF_BACKUP_KEEP > 0 else []:
-            try:
-                os.remove(old)
-            except OSError:
-                pass
-        return dst
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_conf_backup", _exc, expected=True)
-        return None
-
-
-def _cc_conf_mutate(transform) -> None:
-    """Rewrite sessions.conf under the same lock convention as ccsess.
-
-    `transform(lines) -> lines` 是純文字轉換(host_discovery 那幾支),
-    註解與行序原樣保留 —— 這個檔是 ccsess CLI 與使用者共用的。
-    """
-    os.makedirs(os.path.dirname(CCSESS_CONF), exist_ok=True)
-    lock = CCSESS_CONF + ".lock"
-    deadline = time.monotonic() + 5.0
-    while True:
-        try:
-            os.mkdir(lock)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise http_err(502, "CCSESS_CONF_LOCKED",
-                               "ccsess config lock timeout",
-                               "sessions.conf lock timeout")
-            time.sleep(0.1)
-    try:
-        try:
-            with open(CCSESS_CONF, encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except FileNotFoundError:
-            lines = []
-        out = transform(lines)
-        if out is None:
-            return
-        tmp = f"{CCSESS_CONF}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(out).rstrip() + "\n")
-        os.replace(tmp, CCSESS_CONF)
-    finally:
-        try:
-            os.rmdir(lock)
-        except OSError:
-            pass
-
-
-def _cc_conf_upsert(name: str, workdir: str, enabled: str = "1") -> None:
-    """Update sessions.conf with the same lock convention as ccsess.
-
-    Used only for explicit `--resume <sid>` sessions when ccsess' same-workdir
-    guard rejects a fixed lane, and by 全機收編(§2.3). Those launches do not
-    rely on `--continue`, so the original same-workdir footgun does not apply.
-    """
-    if not name:
-        return
-    _cc_conf_mutate(lambda lines: host_discovery.conf_upsert_lines(
-        lines, name, workdir, enabled))
-
-
-# App-owned CC sessions registry. CCSESS_CONF is shared with the ccsess CLI
-# (daemon sessions like "Culture Supply"/"Ops"/"FLiPER" live there too), and its
-# `name|workdir|enabled` format is read by many 3-tuple callers — so instead of
-# adding a 4th field we keep a SEPARATE bridge-managed list of the CC sessions
-# THIS app created (via POST /ccsessions). The approval watcher only pushes for
-# these, so a foreign ccsess session's TUI prompt never reaches the app's審核中心
-# / push. One name per line.
-APP_OWNED_CC = os.path.join(os.path.dirname(CCSESS_CONF), "app-owned.txt")
-# 審核作用域 v2(2026-07-16):舊制「只掃 app 開的 session」在那批 session 死光
-# 後名單清空,watcher 六天零產出 —— 聊天窗選項卡/審核中心/推播整條斷炊。
-# 新制:enabled 的 ccsess 一律在作用域內,除非列進排除檔(一行一名,# 註解)。
-# app-owned 仍保留(app 開的必收,即使之後改預設也不受影響)。
-APPROVALS_EXCLUDE = os.path.join(os.path.dirname(CCSESS_CONF), "approvals-exclude.txt")
-
-
-def _cc_app_owned_names() -> set:
-    try:
-        with open(APP_OWNED_CC) as f:
-            return {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_app_owned_names", _exc, expected=True)
-        return set()
-
-
-def _cc_approvals_excluded() -> set:
-    try:
-        with open(APPROVALS_EXCLUDE) as f:
-            return {ln.strip() for ln in f if ln.strip() and not ln.startswith("#")}
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_approvals_excluded", _exc, expected=True)
-        return set()
-
-
-# ⚠️ P6(2026-12-22):`_cc_approval_scope_names` 刪了 —— 它算的是「哪些
-# session 的 TUI 確認框該被外送成審核」(= enabled 的 ccsess ∪ app 開的
-# − 排除檔)。刮畫面那條管線退役後沒有「要不要外送」這個問題:cc2 的審批是
-# SDK 主動回呼,每一筆都是真的、都要送。
+# ⚠️ P6(2026-12-22):`~/.config/ccsess/sessions.conf` 這一層整個刪了 ——
+# `_cc_conf_rows` / `_cc_conf_backup` / `_cc_conf_mutate` / `_cc_conf_upsert`
+# / `_cc_conf_adopt` / `_cc_conf_release`,以及 `app-owned.txt` 與
+# `approvals-exclude.txt` 兩份名單(`_cc_app_owned_names` /
+# `_cc_approvals_excluded` / `_cc_approval_scope_names`)。
+#
+# 那個檔是 **ccsess CLI 的常駐 session 名單**,也是 tmux 後端唯一的「有哪些
+# CC session」真相。cc2 的真相在 registry(`cc_sdk.registry()`),兩份名單並存
+# 正是 12-21 shan-ops 那起「列表顯示 cc2、輸入路由到死 tmux」的根因。
+#
+# ⚠️ `CCSESS_CONF` 這個常數**還留著**:`POCKET_AGENT_LANES`(Pocket 分頁綁定)
+# 與幾個 pin 目錄都是用它的 dirname 算路徑的。它現在只是「那個資料夾在哪」。
+#
+# app-owned 名單的消失不是遺漏:它的唯一用途是算「哪些 session 的 TUI 確認框
+# 該被外送成審核」,而 cc2 的審批一律由 SDK 主動回呼,沒有要不要外送的問題。
 
 
 def _norm_cc_workdir(path: str) -> str:
@@ -19588,6 +19406,53 @@ def _cc_last_activity(jsonl):
     return (mtime, preview)
 
 
+class _Cc2TranscriptRef:
+    """只為了借用 `cc_sdk.transcript_path` 的路徑算法(它只讀這兩個屬性)。
+
+    為什麼不直接去 registry 拿 session 物件:列表那條拿到的是 `v2_rows()` 的
+    純 dict,再回頭查一次 registry 等於把同一份資料讀兩遍;而路徑算法
+    (`~/.claude/projects/<project key>/<sid>.jsonl`)只有 cc_sdk 知道,
+    在 bridge 這邊抄一份就會有兩份真相。
+    """
+
+    __slots__ = ("sdk_session_id", "workdir")
+
+    def __init__(self, sid: str, workdir: str):
+        self.sdk_session_id = sid
+        self.workdir = workdir
+
+
+def _cc2_transcript_for_meta(meta: dict) -> str:
+    """cc2 v2 列的 meta → 這條 session 的 transcript jsonl 路徑(取不到回 "")。"""
+    sid = (meta or {}).get("sdk_session_id") or ""
+    workdir = (meta or {}).get("workdir") or ""
+    if not sid or not workdir:
+        return ""
+    try:
+        return cc_sdk.transcript_path(_Cc2TranscriptRef(sid, workdir))
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc2_transcript_for_meta", _exc, expected=True)
+        return ""
+
+
+def _cc_usage_for_transcript(jsonl: str):
+    """transcript → app 的 usage 儀表({used,size} ⊕ 累計 token/估算花費)。
+
+    P6 的功能對等件:tmux 那條的列與 status 都帶這顆(P2-F5),cc2 的
+    `v2_rows()` 沒有 —— 但兩邊的 transcript 是同一種 jsonl,所以這裡直接
+    沿用既有的讀取器,不另寫一套。取不到就回 None(app 端整條隱藏,
+    不顯示假的 0%)。
+    """
+    if not jsonl:
+        return None
+    ctx = _cc_context_usage_cached(jsonl)
+    if not ctx:
+        return None
+    cum = _cc_cum_usage_cached(jsonl)
+    # ctx 的 used/size 永遠壓過 cum 的同名欄(即時掃描為準),與 tmux 版同序。
+    return {**cum, **ctx} if cum else ctx
+
+
 _cc_head_cache: dict = {}   # jsonl path -> (sessionId, title)
 
 
@@ -19635,52 +19500,12 @@ def _cc_session_head(jsonl):
 
 
 # CC session 顯示副標題:Claude(桌面 App rename / CLI 自動任務摘要)寫進終端標題,
-# tmux 存成 pane_title;前面帶狀態字元(✳ / braille spinner ⠂⠐ / ✓ …),剝掉取乾淨標題。
-_CC_TITLE_STRIP_RE = re.compile(r"^[\s☀-➿⠀-⣿·•⏺*]+")
-
-# pane_title 的**原始值**快取,TTL 與 _PANE_CACHE 同步(同一張畫面的兩個訊號源,
-# 不同鮮度只會互相打架)。有快取才敢把 title 餵進 cc_detect 的熱路徑:
-# cc_detect 的 `osc_title_working`(braille/半圓 spinner)優先序 1100,是**最穩**
-# 的忙碌訊號(見 cc_detect.DEFAULT_MANIFEST 的註解),但它住在 tmux
-# display-message 裡 —— 不快取就是每次輪詢多一次 subprocess,正是 issue #8
-# 當年為 capture-pane 加快取的理由。
-_CC_TITLE_CACHE: dict = {}   # name -> (cached_at_monotonic, raw_title)
-
-
-async def _tmux_pane_title_cached(name: str) -> str:
-    """tmux pane_title 的**原始值**(含狀態字元前綴),`_PANE_CACHE_TTL` 秒快取。
-
-    `_cc_pane_title` 會把前綴剝掉 —— 而那個前綴正是 cc_detect 要看的 spinner,
-    所以忙碌判讀一律用這支,顯示用才走 `_cc_pane_title`。取不到回 ""(不是
-    None):空字串餵進 cc_detect 等於「這個訊號源沒話說」,其他規則照常跑。
-    """
-    now = time.monotonic()
-    hit = _CC_TITLE_CACHE.get(name)
-    if hit and now - hit[0] < _PANE_CACHE_TTL:
-        return hit[1]
-    try:
-        rc, out, _ = await _tmux_run("display-message", "-t", name, "-p", "#{pane_title}")
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_tmux_pane_title_cached", _exc, expected=True)
-        return ""            # 失敗不進快取 —— 下一圈還能再試
-    title = (out or "").strip() if rc == 0 else ""
-    _CC_TITLE_CACHE[name] = (now, title)
-    return title
-
-
-async def _cc_pane_title_fresh(name: str) -> str:
-    """原始 pane_title,**不吃快取**。用在「舊值會騙人」的地方(例如驗證停止鍵
-    有沒有真的打中:5 秒前的 spinner 前綴會讓一個已經停掉的回合看起來還在跑)。"""
-    _CC_TITLE_CACHE.pop(name, None)
-    return await _tmux_pane_title_cached(name)
-
-
-async def _cc_pane_title(name: str):
-    """這條 CC session 的 Claude 標題(終端 pane_title,剝掉前置狀態字元)。桌面
-    App 的 rename 改的就是這個。給 app 當副標題;取不到/空 → None。絕不 raise。"""
-    raw = await _tmux_pane_title_cached(name)
-    t = _CC_TITLE_STRIP_RE.sub("", raw).strip()
-    return t or None
+# ⚠️ P6:pane_title 整組訊號退役 —— `_CC_TITLE_STRIP_RE` /
+# `_CC_TITLE_CACHE` / `_tmux_pane_title_cached` / `_cc_pane_title_fresh` /
+# `_cc_pane_title`。那是「Claude 在終端標題列畫的 spinner 與標題」:
+# 忙碌判讀吃原始值(cc_detect 的 osc_title_working)、顯示吃剝掉前綴的版本。
+# cc2 沒有終端,忙碌來自 SDK 事件;`claudeTitle` 誠實給 None(見
+# `_cc2_as_cc_row` 的註解),不拿 session 名充當。
 
 
 def _blocks_text(content) -> str:
@@ -19774,169 +19599,17 @@ def _fmt_cc_event(d: dict) -> str:
     return ""
 
 
-# wave 2: CC usage meter + full plan text, both read from the session's
-# transcript jsonl tail (last 256KB — a turn's final assistant event always
-# lands near EOF). mtime-keyed cache so the app's 1.2s status poll doesn't
-# re-scan an unchanged file.
-_CC_CONTEXT_WINDOW = 200_000
-_CC_JSONL_TAIL_BYTES = 262_144
-_CC_JSONL_SCAN_CACHE: dict = {}   # jsonl path -> (jsonl, mtime, usage, plan)
-
-
-def _cc_jsonl_tail_events(jsonl: str):
-    with open(jsonl, "rb") as f:
-        f.seek(0, 2)
-        size = f.tell()
-        start = max(0, size - _CC_JSONL_TAIL_BYTES)
-        f.seek(start)
-        data = f.read().decode("utf-8", "replace")
-    events = []
-    lines = data.splitlines()
-    if start > 0 and lines:
-        lines = lines[1:]
-    for line in lines:
-        if not line.lstrip().startswith("{"):
-            continue
-        try:
-            events.append(json.loads(line))
-        except Exception as _exc:  # noqa: BLE001
-            _log_exc("_cc_jsonl_tail_events", _exc, expected=True)
-            continue
-    return events
-
-
-def _cc_scan_jsonl(jsonl):
-    """→ (usage_dict_or_None, latest_plan_or_None) for the session's live jsonl.
-    收 per-session jsonl(_cc_session_jsonl 解析);快取以 jsonl path 為 key,
-    同 workdir 的兩個 session 不再共用同一筆(身分混淆 bug)。"""
-    if not jsonl:
-        return (None, None)
-    try:
-        mt = os.path.getmtime(jsonl)
-    except OSError:
-        return (None, None)
-    hit = _CC_JSONL_SCAN_CACHE.get(jsonl)
-    if hit and hit[0] == jsonl and hit[1] == mt:
-        return (hit[2], hit[3])
-    usage = plan = None
-    try:
-        for d in reversed(_cc_jsonl_tail_events(jsonl)):
-            if d.get("type") != "assistant":
-                continue
-            msg = d.get("message") or {}
-            if usage is None:
-                u = msg.get("usage") or {}
-                used = sum(int(u.get(k) or 0) for k in
-                           ("input_tokens", "cache_creation_input_tokens",
-                            "cache_read_input_tokens", "output_tokens"))
-                if used:
-                    # The jsonl doesn't state the context window. Default to
-                    # 200k; a session already past that is on a long-context
-                    # model (observed live: 224k used on this box) → report
-                    # the 1M window so the meter never reads >100%.
-                    size = 1_000_000 if used > _CC_CONTEXT_WINDOW else _CC_CONTEXT_WINDOW
-                    usage = {"used": used, "size": size}
-            if plan is None:
-                for b in (msg.get("content") or []):
-                    if (isinstance(b, dict) and b.get("type") == "tool_use"
-                            and b.get("name") == "ExitPlanMode"
-                            and (b.get("input") or {}).get("plan")):
-                        plan = str(b["input"]["plan"])
-                        break
-            if usage is not None and plan is not None:
-                break
-    except Exception as e:  # noqa: BLE001
-        _log_event("cc_jsonl_scan_failed", jsonl=os.path.basename(jsonl or ""),
-                   error=type(e).__name__, error_message=str(e)[:120])
-    _CC_JSONL_SCAN_CACHE[jsonl] = (jsonl, mt, usage, plan)
-    return (usage, plan)
-
-
-def _cc_match_question(qs, current):
-    """多題 AskUserQuestion 對齊:jsonl 整組只有一個 tool_use,要三題全答完才寫
-    tool_result,所以無法從 jsonl 判斷「現在問到第幾題」。唯一反映畫面現況的訊號是
-    即時 pane 選單(current)。用 pane 的選項 label 比對每一題的 options,挑最吻合的
-    那題。pane label 會被終端寬度截斷,故雙向 startswith 比對。比不出來(pane 還沒
-    渲染或都不吻合)回 None,呼叫端落回 qs[0](維持原行為)。"""
-    if not current or len(qs) <= 1:
-        return None
-    pane = [p for p in (str((o or {}).get("label") or "").strip()
-                        for o in (current.get("options") or [])) if p]
-    if not pane:
-        return None
-    def _score(q):
-        labels = [str((op or {}).get("label") or "").strip()
-                  for op in (q.get("options") or []) if op]
-        return sum(1 for p in pane
-                   if any(l and (l.startswith(p) or p.startswith(l)) for l in labels))
-    best = max(qs, key=_score)
-    return best if _score(best) > 0 else None
-
-
-def _cc_pending_ask(jsonl, current=None):
-    """讀 jsonl 尾巴,找「已發出但還沒被回答」的 AskUserQuestion(tool_use 無對應
-    tool_result)→ 回完整結構化 ask(問題全文 + 每個選項 label+description)。
-    多題時用 current(即時 pane 選單)對齊到畫面上正在問的那題,而非永遠第一題。
-
-    這是 _cc_prompt 螢幕擷取的內容取代:終端只渲染截斷的 label(砍到終端寬/一行),
-    jsonl 的 tool_use input 有全文,app 才判斷得了(否則使用者得回 Claude app 看)。
-    偵測靠「tool_use 無 tool_result」比掃畫面錨點可靠(掃畫面在忙/捲動/多個 ask 連發
-    時會漏)。None = 沒有 pending ask。絕不 raise。"""
-    if not jsonl:
-        return None
-    try:
-        events = _cc_jsonl_tail_events(jsonl)
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_pending_ask", _exc, expected=True)
-        return None
-    answered = set()          # 已有 tool_result 的 tool_use_id
-    for d in events:
-        if d.get("type") != "user":
-            continue
-        c = (d.get("message") or {}).get("content")
-        if isinstance(c, list):
-            for b in c:
-                if isinstance(b, dict) and b.get("type") == "tool_result":
-                    tid = b.get("tool_use_id")
-                    if tid:
-                        answered.add(tid)
-    for d in reversed(events):
-        if d.get("type") != "assistant":
-            continue
-        for b in ((d.get("message") or {}).get("content") or []):
-            if (isinstance(b, dict) and b.get("type") == "tool_use"
-                    and b.get("name") == "AskUserQuestion"
-                    and b.get("id") not in answered):
-                qs = (b.get("input") or {}).get("questions") or []
-                if not qs:
-                    continue
-                q0 = _cc_match_question(qs, current) or qs[0]   # 對齊畫面上那題;比不出來落回第一題
-                opts = []
-                for i, op in enumerate(q0.get("options") or []):
-                    if not isinstance(op, dict):
-                        continue
-                    opts.append({"key": str(i + 1),      # 對齊 TUI 選項編號(送鍵用)
-                                 "label": str(op.get("label") or "").strip(),
-                                 "description": str(op.get("description") or "").strip()})
-                if len(opts) < 2:
-                    continue
-                # 不再送 `multi`(= 原 ask 有多題)。它與 `multiselect`(= 這一題
-                # 可複選)只差兩個字、語意完全不同,是現成的誤讀陷阱;而它承載的
-                # 資訊 `q_total > 1` 已經表達得更清楚。
-                # **q_total 在 pane 路徑上是「從 PR #89 起」才有的** —— #89 之前
-                # 整個 repo 只有這條 jsonl 路徑會產出 q_total,所以本 PR 必須排在
-                # #89 **之後**合併,否則 pane 路徑會變成沒有任何多題訊號。
-                # 這條 jsonl 路徑本身實測從不命中(掃全部 transcript:288 次
-                # AskUserQuestion、0 筆懸空 tool_use,CC 是答完才 flush),
-                # app 端宣告了 `multi` 但沒有任何渲染端消費 → 兩端皆死,直接拿掉。
-                return {"kind": "menu", "semantic": "question",
-                        "title": str(q0.get("question") or "").strip(),
-                        "header": str(q0.get("header") or "").strip() or None,
-                        "options": opts,
-                        "multiselect": bool(q0.get("multiSelect")),
-                        "q_index": qs.index(q0), "q_total": len(qs)}
-    return None
-
+# ⚠️ P6:transcript 尾巴的「即時 usage + 完整 plan 全文 + pending ask」整組
+# 退役 —— `_CC_CONTEXT_WINDOW` / `_CC_JSONL_TAIL_BYTES` / `_CC_JSONL_SCAN_CACHE`
+# / `_cc_jsonl_tail_events` / `_cc_scan_jsonl` / `_cc_match_question` /
+# `_cc_pending_ask`。
+#
+# 它們服務的是 tmux 那條的 `_cc_status_core`:畫面只渲染截斷的選項 label,
+# 所以得回頭掃 jsonl 把 AskUserQuestion 的全文撈出來。cc2 的 ask 是 SDK
+# 直接給的結構化事件,沒有「從畫面反推全文」這件事。
+#
+# usage 儀表沒有跟著消失:`_cc_context_usage_cached` + `_cc_cum_usage_cached`
+# 還在,P6 把它們接上了 cc2 的列與 status(見 `_cc_usage_for_transcript`)。
 
 # ── 遷移階段 1:`/ccsessions` 併入 cc2 列(2026-10-30)─────────────────────
 #
@@ -20152,16 +19825,20 @@ def _cc2_as_cc_row(row: dict) -> dict:
     meta = row.get("meta") or {}
     st = row.get("status") or "idle"
     name = str(row.get("id") or "").split(":", 1)[-1]
-    return {
+    # transcript 補位:cc2 的 last_event_at / subtitle 是純記憶體,bridge 一重啟
+    # 就全空 —— 但 transcript 還在。P6 之前 tmux 那條的 updatedAt/preview 本來
+    # 就是從 transcript 讀的,所以這裡沿用同一個讀取器補位(記憶體有值時以記憶
+    # 體為準,它比較新)。mtime 0.0 視同沒有,不要送 0 給 app 的排序。
+    jsonl = _cc2_transcript_for_meta(meta)
+    t_mtime, t_preview = _cc_last_activity(jsonl) if jsonl else (0.0, "")
+    out = {
         "name": name,
         "workdir": meta.get("workdir") or "",
         "status": "archived" if st == "archived" else "running",
         "busy": st == "running",
         "awaiting": st == "waiting_approval",
-        # cc2 的 last_event_at 是純記憶體,重啟後是 None —— 照實給,
-        # 不假造時間(app 的排序會把它墊底,那是誠實的結果)。
-        "updatedAt": row.get("last_event_at"),
-        "preview": row.get("subtitle") or None,
+        "updatedAt": row.get("last_event_at") or (t_mtime or None),
+        "preview": row.get("subtitle") or (t_preview or None),
         "sessionId": meta.get("sdk_session_id"),
         "sessionTitle": row.get("title") or None,
         # claudeTitle 來自 tmux 的 pane_title,cc2 沒有 pane → 誠實給 None
@@ -20170,6 +19847,11 @@ def _cc2_as_cc_row(row: dict) -> dict:
         # 讓診斷分得出這條是哪個後端。app 不認得這個鍵也無妨(未知欄位容忍)。
         "backend": "cc2",
     }
+    # P2-F5 的 context/花費儀表:有才放這個 key(沒有時 app 整條隱藏)。
+    usage = _cc_usage_for_transcript(jsonl)
+    if usage:
+        out["usage"] = usage
+    return out
 
 
 @app.get("/ccsessions")
@@ -20214,460 +19896,32 @@ async def cc_session_rename(name: str, request: Request):
     return await v2_cc2_rename(name, request)
 
 
-def _resolve_ccsess() -> str | None:
-    """找既有的 `ccsess`。找不到回 None → 呼叫端走原生實作。
-
-    解析順序(由明示到慣例):
-      1. `CCSESS_BIN` env —— 自己指定的優先,指到不存在的檔就當沒有。
-      2. `~/.local/bin/ccsess` —— 維護者機器上的那支。
-      3. `PATH` 上的 `ccsess`。
-    """
-    env = os.environ.get("CCSESS_BIN")
-    if env:
-        p = os.path.expanduser(env)
-        return p if os.access(p, os.X_OK) else None
-    legacy = os.path.expanduser("~/.local/bin/ccsess")
-    if os.access(legacy, os.X_OK):
-        return legacy
-    return shutil.which("ccsess")
-
-
-# ── 原生 CC session 管理(不依賴 ccsess)──────────────────────────────────
+# ⚠️ P6(2026-12-22):**原生 spawn 層**整個刪了 —— `_cc_spawn_flags`、
+# `_cc_cli_version`、`_cc_hook_events_to_install`、`_cc_native_hooks`、
+# `_cc_native_claude_cmd`、`_cc_native_trust_unblock`、`_cc_native_launch`、
+# `_cc_native`、`_resolve_ccsess`、`_run_ccsess`,以及 `_CC_PANE_SHELL` /
+# `_CC_MAX_APPEND_PROMPT` 那幾個只服務它的常數。
 #
-# 為什麼存在:bridge 建立 Claude Code session 一律 shell out 到
-# `~/.local/bin/ccsess` —— 一支 1216 行的 zsh,**只存在維護者的機器上**
-# (不在 repo、不在安裝腳本、不在 DMG)。照官網流程裝完的人從手機建 session
-# 一律 502。
+# 那一層做的是「在 tmux 裡起一個 `claude` 行程」:組 launch flags、寫
+# `settings.json` 的 hooks、繞過首次信任提示、必要時退回維護者的 `ccsess` CLI。
+# cc2 的 session 是 **bridge 行程內的 SDK client**,沒有行程要 spawn、
+# 沒有 pane 要開。
 #
-# 曾經考慮把那支腳本收進公開 repo,查下去發現不必:
+# ⚠️ 一個**保留**的鄰居,別一起掃掉:`_pretrust_claude_dir` ——
+# `cc_session_create` 與 `app_delegation_create` 都還在用(新 workdir 的首次信任)。
 #
-#  · `sessions.conf` 的讀寫 bridge **本來就有自己的一套**
-#    (`_cc_conf_rows` / `_cc_conf_upsert` / `_cc_conf_backup`)——
-#    `register` 這個動詞呼叫出去做,等於同一份名單有兩個寫者。
-#  · 那支腳本的厚度是**維護者個人多 session 艦隊**用的(park/wake、壓縮接力包、
-#    開機自癒、auth 卡住發 TG 通知)。bridge 只用到六個動詞,每一個都是
-#    「寫 conf」或「兩行 tmux」。
-#  · 它最關鍵的兩段邏輯(spawn flags 映射、hooks 寫入)**本來就是 Python**,
-#    只是內嵌在 zsh 裡。搬進 bridge 是回家,不是重寫。
+# pin 那幾支(`_cc_pin_name` / `_cc_write_model_pin` / `_cc_read_pin`,以及
+# `_CC_MODEL_PIN_DIR` / `_CC_REMOTE_PIN_DIR` / `_CC_STRICT_MCP_DIR` /
+# `_CC_ARCHIVE_DIR` 這組常數)**也刪了** —— 查證過:真正還在讀 model pin 的是
+# `_cc_read_spawn_config`,它自己拼路徑(`~/.config/ccsess/model/<name>`),
+# 不經過這些 wrapper;cc2 的 RC 與 spawn 設定走 cc_sdk 自己的
+# `~/.config/ccsess/spawn/<name>.json` 與 `CCSESS_SECRET_DIR`。
+# 換句話說,刪掉的是沒人呼叫的那層殼,不是那組檔案。
 #
-# 所以策略是**優先用既有的 ccsess,沒有就走這裡**(見 `_run_ccsess`):
-# 維護者的機器行為零變化,其他人也能用,而且沒有任何私人腳本進公開 repo。
-
-_CC_PANE_SHELL = os.environ.get("CCSESS_PANE_SHELL", "/bin/bash")
-_CC_HOOK_URL = os.environ.get(
-    "CCSESS_HOOK_URL", "http://127.0.0.1:8081/ccsessions/_hook")
-_CC_MODEL_PIN_DIR = os.path.expanduser("~/.config/ccsess/model")
-_CC_REMOTE_PIN_DIR = os.path.expanduser("~/.config/ccsess/remote-control")
-_CC_STRICT_MCP_DIR = os.path.expanduser("~/.config/ccsess/strict-mcp")
-_CC_ARCHIVE_DIR = os.path.expanduser("~/.local/share/ccsess/archive")
-
-# `claude --help` 實測(2.1.207)。permission-mode 比 bridge 自己的白名單多一個
-# `dontAsk` —— 對 CLI 有效的值就不該在這裡被擋掉。
-_CC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
-_CC_PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions",
-                        "manual", "dontAsk", "plan")
-_CC_MAX_APPEND_PROMPT = 8000      # send-keys 是逐字打進 pane,超長 prompt 不走這條
-
-
-def _cc_pin_name(name: str) -> str:
-    """pin 檔名的消毒規則,必須與 `_cc_write_remote_control_pin` 一致。"""
-    return re.sub(r"[^A-Za-z0-9._-]", "_", name or "")
-
-
-def _cc_write_model_pin(name: str, model: str) -> None:
-    """落 model pin(= 現用/下次 spawn 要帶的模型)。
-
-    live `/model` 切換成功後要更新它,否則 status 讀到的還是 spawn 時的舊值
-    (2026-11-02:app 設定面板模型 picker 不亮的另一半)—— 而且順帶讓
-    session 重啟後沿用使用者選的模型,不彈回 spawn 預設。寫失敗留痕不炸:
-    pin 只是個優化,掉了下次切換會補回。"""
-    try:
-        os.makedirs(_CC_MODEL_PIN_DIR, exist_ok=True)
-        with open(os.path.join(_CC_MODEL_PIN_DIR, _cc_pin_name(name)),
-                  "w", encoding="utf-8") as f:
-            f.write((model or "").strip() + "\n")
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_write_model_pin", _exc, expected=True)
-
-
-def _cc_read_pin(directory: str, name: str) -> str:
-    """讀一個 pin 檔;沒設定就回空字串。
-
-    「檔案不存在」是**預期**的(大多數 session 沒有 model/remote pin),安靜
-    跳過;其他錯(權限、編碼、壞掉的符號連結)要留痕 —— 那種失敗會讓 session
-    少掉一個旗標而完全看不出原因。repo 的 `test_robustness_pack` 守門就是在
-    擋「吞掉例外又不留痕」,它抓到了這裡的第一版寫法。
-    """
-    path = os.path.join(directory, _cc_pin_name(name))
-    try:
-        with open(path, encoding="utf-8") as f:
-            return f.read().strip()
-    except FileNotFoundError:
-        return ""
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_read_pin", _exc, expected=True)
-        return ""
-
-
-def _cc_spawn_flags(name: str, model_done: bool) -> list[str]:
-    """把 bridge 自己寫的 spawn pin(JSON)映射成 claude 的 argv。
-
-    規則逐條照搬 ccsess 的 `spawn_pin_flags`,包含它的寬容姿態:
-    **任何看不懂的值都只跳過那一項,絕不擋住啟動** —— 一個打錯的 effort
-    不該讓使用者連 session 都開不起來。
-    """
-    path = os.path.join(CCSESS_SPAWN_DIR, name + ".json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            cfg = json.load(f)
-    except FileNotFoundError:
-        return []
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_spawn_flags.load", _exc, expected=True)
-        return []
-    if not isinstance(cfg, dict):
-        _log_event("cc_spawn_flags_ignored", session=name, why="not_an_object")
-        return []
-
-    def text(key):
-        v = cfg.get(key)
-        return v.strip() or None if isinstance(v, str) else None
-
-    argv: list[str] = []
-    if not model_done:
-        m = text("model")
-        if m:
-            argv += ["--model", m]
-
-    e = cfg.get("effort")
-    if e is not None:
-        e = str(e).strip()
-        if e in _CC_EFFORTS:
-            argv += ["--effort", e]
-        else:
-            _log_event("cc_spawn_flag_skipped", session=name, field="effort", value=e)
-
-    pm = cfg.get("permission_mode")
-    if pm is not None:
-        pm = str(pm).strip()
-        if pm in _CC_PERMISSION_MODES:
-            argv += ["--permission-mode", pm]
-        else:
-            _log_event("cc_spawn_flag_skipped", session=name,
-                       field="permission_mode", value=pm)
-
-    # --max-budget-usd / --fallback-model 官方註明只在 --print 生效;實測互動
-    # TUI 會接受而不報錯,所以照傳,讓 pin 的意圖完整保留給支援它的版本。
-    b = cfg.get("max_budget_usd")
-    if b is not None:
-        if isinstance(b, bool) or not isinstance(b, (int, float)) \
-                or not math.isfinite(b) or b <= 0:
-            _log_event("cc_spawn_flag_skipped", session=name, field="max_budget_usd")
-        else:
-            argv += ["--max-budget-usd",
-                     ("%.4f" % float(b)).rstrip("0").rstrip(".") or "0"]
-
-    fb = text("fallback_model")
-    if fb:
-        argv += ["--fallback-model", fb]
-
-    ap = cfg.get("append_system_prompt")
-    if isinstance(ap, str) and ap.strip():
-        if len(ap) > _CC_MAX_APPEND_PROMPT:
-            _log_event("cc_spawn_flag_skipped", session=name,
-                       field="append_system_prompt", length=len(ap))
-        else:
-            argv += ["--append-system-prompt", ap]
-    return argv
-
-
-_CC_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)")
-
-
-def _cc_cli_version() -> tuple | None:
-    """這台 `claude` 的版本 tuple(例:(2, 1, 337));解不出來回 None。
-    一個行程只解一次 —— CLI 不會在行程生命週期內換版。
-
-    官方安裝器把 `claude` 做成指向 `~/.local/share/claude/versions/<version>`
-    的 symlink,版本就在路徑裡 —— 一次 realpath 就夠。
-
-    **刻意不 fork `claude --version` 當退路**,兩個理由:
-      ‧ `_cc_native_hooks` 是同步函式、跑在 event loop 上,實測一次 fork 要
-        0.25 秒(fix/debt-eventloop-remnants 那條線正在清這類阻塞);
-      ‧ 裸 `subprocess.*` 是本 repo 棘輪(scripts/ratchet)擋死的新債。
-    解不出來的安裝佈局(例如 npm global)就回 None,呼叫端保守走舊的兩個
-    hook —— 少一道終止訊號,但第一刀與第二刀都不依賴它,行為等於修前。
-    """
-    if _CC_CLI_VERSION_CACHE:
-        return _CC_CLI_VERSION_CACHE[0]
-    parsed = None
-    try:
-        m = _CC_VERSION_RE.match(os.path.basename(os.path.realpath(CLAUDE_BIN)))
-        parsed = tuple(int(g) for g in m.groups()) if m else None
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_cc_cli_version", _exc, expected=True)
-        parsed = None
-    _CC_CLI_VERSION_CACHE.append(parsed)
-    return parsed
-
-
-def _cc_hook_events_to_install() -> tuple:
-    """要寫進使用者 settings.json 的 hook 事件名。
-
-    `StopFailure` / `Interrupt` 只在確認 CLI 認得時才裝 —— 理由見
-    `_CC_EXTRA_HOOK_MIN_VERSION` 的註解(不認得的事件名會讓整個 hooks 物件
-    的 schema 檢查掛掉,連本來好的那兩個一起賠進去)。版本問不到就保守走舊的。
-    """
-    ver = _cc_cli_version()
-    if ver and ver >= _CC_EXTRA_HOOK_MIN_VERSION:
-        return _CC_TRACKED_HOOK_EVENTS
-    return ("UserPromptSubmit", "Stop")
-
-
-def _cc_native_hooks(workdir: str) -> None:
-    """把回合追蹤用的 hook 併進 `<workdir>/.claude/settings.json`。
-
-    這不是選配:app 的回合追蹤、審核流程都靠 `/ccsessions/_hook` 收事件。
-    少了它 session 開得起來,但「現在跑到哪」會永遠停住 —— 又一種安靜的壞。
-
-    裝哪些事件見 `_cc_hook_events_to_install`:起手 UserPromptSubmit + Stop,
-    CLI 夠新再補 StopFailure(API 錯誤結束的那一輪**取代** Stop 發)與
-    Interrupt —— 只裝 Stop 會對這兩類結束瞎掉,那正是 2026-12-06 機主回報
-    「回覆中卡十分鐘」的 hook 側根因。
-
-    合併而不是覆寫:那個檔案是**使用者的**,裡面可能有他自己的 hook 與設定。
-    壞 JSON 一律不動(寧可沒有 hook,也不要把人家的設定檔寫壞)。
-    """
-    wd = workdir if os.path.isdir(workdir) else os.path.expanduser("~")
-    path = os.path.join(wd, ".claude", "settings.json")
-    cmd = (f"curl -s --max-time 2 -X POST {_CC_HOOK_URL} "
-           "-H 'Content-Type: application/json' -d @- >/dev/null 2>&1 || true")
-    data: dict = {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            loaded = json.load(f)
-        if not isinstance(loaded, dict):
-            _log_event("cc_hooks_skipped", path=path, why="root_not_object")
-            return
-        data = loaded
-    except FileNotFoundError:
-        pass
-    except Exception as _exc:  # noqa: BLE001 — 壞 JSON:不碰
-        _log_exc("cc_native_hooks.read", _exc, expected=True)
-        return
-
-    hooks = data.setdefault("hooks", {})
-    if not isinstance(hooks, dict):
-        _log_event("cc_hooks_skipped", path=path, why="hooks_not_object")
-        return
-    entry = {"hooks": [{"type": "command", "command": cmd}]}
-    changed = False
-    for event in _cc_hook_events_to_install():
-        lst = hooks.setdefault(event, [])
-        if not isinstance(lst, list):
-            _log_event("cc_hooks_skipped", path=path, why=f"{event}_not_list")
-            return
-        # 已經有一條指向同一個 URL 的就不重複加(重跑 ensure 不該越疊越多)。
-        if any(_CC_HOOK_URL in json.dumps(h, ensure_ascii=False) for h in lst):
-            continue
-        lst.append(entry)
-        changed = True
-    if not changed:
-        return
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)          # 換檔而不是就地改寫:中途失敗不留半截
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("cc_native_hooks.write", _exc, expected=True)
-
-
-def _cc_native_claude_cmd(workdir: str, name: str) -> str:
-    """組出要 send-keys 進 pane 的那一行 claude 啟動指令。"""
-    _cc_native_hooks(workdir)
-    argv: list[str] = [CLAUDE_BIN]
-
-    model = _cc_read_pin(_CC_MODEL_PIN_DIR, name)
-    if model:
-        argv += ["--model", model]
-    if os.path.exists(os.path.join(_CC_STRICT_MCP_DIR, _cc_pin_name(name))):
-        argv.append("--strict-mcp-config")
-    remote = _cc_read_pin(_CC_REMOTE_PIN_DIR, name)
-    if remote:
-        log_dir = os.path.expanduser("~/.local/share/ccsess/logs")
-        os.makedirs(log_dir, exist_ok=True)
-        argv += ["--remote-control", remote,
-                 "--debug-file", os.path.join(log_dir,
-                                              f"remote-control-{_cc_pin_name(name)}.log")]
-    argv += _cc_spawn_flags(name, model_done=bool(model))
-
-    line = " ".join(shlex.quote(a) for a in argv)
-
-    # BYO API key:值只在 pane 裡就地 `$(cat ...)` 展開成該程序的環境變數 ——
-    # 不進 argv(ps 看不到)、不進 log、scrollback 也只看得到路徑。
-    secret = os.path.join(CCSESS_SECRET_DIR, name)
-    if os.path.isfile(secret) and os.path.getsize(secret) > 0:
-        line = f'ANTHROPIC_API_KEY="$(cat {shlex.quote(secret)})" ' + line
-        _log_event("cc_spawn_byo_key", session=name)
-    return line
-
-
-async def _cc_native_trust_unblock(name: str, workdir: str) -> None:
-    """Claude Code 在新 workdir 第一次啟動會卡在「Yes, I trust this folder」。
-
-    對 bridge 來說那看起來像 session 死掉:程序活著,但歷史與輸入都不前進。
-    只對**使用者自己登記過的 workdir**(就是這條 session 的 dir)自動確認,
-    不對任意路徑按 —— 自動回答「我信任這個資料夾」是安全決定,範圍只能窄。
-    """
-    for _ in range(30):
-        await asyncio.sleep(1)
-        rc, pane, _ = await _tmux_run("capture-pane", "-p", "-t", f"={name}:")
-        if rc != 0:
-            return
-        if "trust" in pane.lower() and "folder" in pane.lower():
-            await _tmux_run("send-keys", "-t", f"={name}:", "Enter")
-            _log_event("cc_trust_prompt_confirmed", session=name, workdir=workdir)
-            return
-        if pane.strip():
-            # 畫面已經有別的東西(TUI 起來了)→ 沒有信任提示要處理。
-            return
-
-
-async def _cc_native_launch(name: str, workdir: str) -> None:
-    _require_tmux()
-    wd = workdir if os.path.isdir(workdir) else os.path.expanduser("~")
-    rc, _, err = await _tmux_run("new-session", "-d", "-s", name, "-c", wd,
-                                 _CC_PANE_SHELL, "--noprofile", "--norc")
-    if rc != 0:
-        raise http_err(502, "TMUX_FAILED", "tmux new-session failed", err[:300])
-    # 用 send-keys 啟動而不是把 claude 當 pane 指令:claude 退出時 pane 會回到
-    # shell,自癒才看得出「session 在、但 claude 死了」。
-    cmd = _cc_native_claude_cmd(wd, name)
-    rc, _, err = await _tmux_run("send-keys", "-t", f"={name}:", cmd, "Enter")
-    if rc != 0:
-        raise http_err(502, "TMUX_FAILED", "tmux send-keys failed", err[:300])
-    _log_event("cc_native_launched", session=name, workdir=wd)
-    asyncio.create_task(_cc_native_trust_unblock(name, wd))
-
-
-async def _cc_native(verb: str, *rest) -> str:
-    """ccsess 的原生替身。只實作 bridge 真正用到的那幾個動詞。"""
-    if verb in ("new", "register"):
-        name = rest[0] if rest else ""
-        workdir = rest[1] if len(rest) > 1 else os.path.expanduser("~")
-        if not name:
-            raise http_err(400, "BAD_REQUEST", "session name required", "")
-        # 同 workdir 防呆:兩條 CC session 共用一個目錄會因為 `claude --continue`
-        # 按 workdir 接續而**互搶同一條對話歷史**(2026-07-12 實害)。
-        for n, wd, _en in _cc_conf_rows():
-            if n != name and wd and os.path.abspath(wd) == os.path.abspath(workdir):
-                raise http_err(409, "WORKDIR_TAKEN",
-                               f"workdir already used by session '{n}'",
-                               "同一個目錄給兩條 session 會互搶對話歷史;"
-                               "換個目錄,或先封存舊的那條。")
-        # 先確認 tmux 在,**再**動設定檔:否則缺 tmux 時名單已登記、session 卻起不來,
-        # 之後每次 ensure 都在失敗重試。
-        if verb == "new":
-            _require_tmux()
-        _cc_conf_backup()
-        _cc_conf_upsert(name, workdir, "1")
-        if len(rest) > 2 and rest[2]:
-            _cc_write_model_pin(name, str(rest[2]))
-        if verb == "new":
-            await _cc_native_launch(name, workdir)
-        return ""
-
-    if verb == "enable":
-        name = rest[0]
-        row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-        if not row:
-            raise http_err(404, "SESSION_NOT_FOUND", f"no such session '{name}'", "")
-        _cc_conf_backup()
-        _cc_conf_upsert(name, row[1], "1")
-        return ""
-
-    if verb == "ensure":
-        started = []
-        for n, wd, en in _cc_conf_rows():
-            if en != "1":
-                continue
-            rc, _, _ = await _tmux_run("has-session", "-t", f"={n}")
-            if rc == 0:
-                continue
-            try:
-                await _cc_native_launch(n, wd)
-                started.append(n)
-            except Exception as _exc:  # noqa: BLE001 — 一條起不來不該擋住其他條
-                _log_exc("cc_native_ensure", _exc, expected=True)
-        return "\n".join(started)
-
-    if verb == "archive":
-        name = rest[0]
-        # 先存 scrollback 再殺 —— 反過來就什麼都留不下。
-        try:
-            os.makedirs(_CC_ARCHIVE_DIR, exist_ok=True)
-            rc, pane, _ = await _tmux_run("capture-pane", "-p", "-S", "-10000",
-                                          "-t", f"={name}:")
-            if rc == 0 and pane:
-                stamp = time.strftime("%Y%m%d-%H%M%S")
-                with open(os.path.join(_CC_ARCHIVE_DIR,
-                                       f"{_cc_pin_name(name)}-{stamp}.log"),
-                          "w", encoding="utf-8") as f:
-                    f.write(pane)
-        except Exception as _exc:  # noqa: BLE001 — 存不下也要能封存
-            _log_exc("cc_native_archive.scrollback", _exc, expected=True)
-        await _tmux_run("kill-session", "-t", f"={name}")
-        row = next((r for r in _cc_conf_rows() if r[0] == name), None)
-        if row:
-            _cc_conf_backup()
-            _cc_conf_upsert(name, row[1], "0")
-        return ""
-
-    if verb == "login":
-        name = rest[0]
-        rc, _, _ = await _tmux_run("has-session", "-t", f"={name}")
-        if rc != 0:
-            raise http_err(409, "SESSION_NOT_RUNNING",
-                           "session not running",
-                           "這條 session 沒在跑,先啟動它再登入。")
-        await _tmux_run("send-keys", "-t", f"={name}:", "/login", "Enter")
-        return "login sent"
-
-    raise http_err(501, "CCSESS_VERB_UNSUPPORTED",
-                   f"native ccsess does not implement '{verb}'",
-                   f"原生實作只支援 new/register/enable/ensure/archive/login;"
-                   f"需要 '{verb}' 的話請安裝 ccsess 並用 CCSESS_BIN 指定。")
-
-
-async def _run_ccsess(*args):
-    """跑 ccsess 的一個動詞 —— 有那支腳本就用它,沒有就走原生實作。
-
-    順序是刻意的:**維護者機器上的 `~/.local/bin/ccsess` 優先**。那支腳本
-    累積了很多現場硬化(park/wake、壓縮接力包、auth 卡住通知),他的工作流
-    依賴它,不該因為 bridge 多了原生路徑就被換掉。其他人沒有那支腳本,走
-    原生,只做 app 真正需要的六個動詞。
-    """
-    exe = _resolve_ccsess()
-    if not exe:
-        return await _cc_native(*args)
-    p = await asyncio.create_subprocess_exec(
-        exe, *args,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    try:
-        out, err = await asyncio.wait_for(p.communicate(), 30)
-    except asyncio.TimeoutError:
-        try:
-            p.kill()
-        except ProcessLookupError:
-            pass
-        _log_event("ccsess_timeout", args=" ".join(str(a) for a in args[:3]))
-        raise http_err(502, "TMUX_FAILED", "ccsess timed out", "ccsess timed out (30s)")
-    if p.returncode != 0:
-        detail = (err or out or b"ccsess failed").decode("utf-8", "replace")[:300]
-        raise http_err(502, "TMUX_FAILED", "ccsess failed", detail)
-    return (out or b"").decode("utf-8", "replace")
+# ⚠️ 已知落差(照實記):`_cc_native_hooks` 是唯一會把 `/ccsessions/_hook` 的
+# hook 設定寫進 workdir 的地方。它隨這一刀走,所以**新 workdir 不會自動裝
+# hook** —— 不過這個落差在 P6 之前就存在了(cc2 的建立路徑本來就沒呼叫它),
+# 不是這一刀造成的。hook 端點本身還在線上。
 
 
 @app.post("/ccsessions/{name}/archive")
@@ -20988,14 +20242,16 @@ async def cc_set_app_owned(request: Request):
             s = s.split(":", 1)[1]
         if s and s not in seen:
             seen.add(s); clean.append(s)
-    try:
-        os.makedirs(os.path.dirname(APP_OWNED_CC), exist_ok=True)
-        with open(APP_OWNED_CC, "w") as f:
-            f.write("".join(x + "\n" for x in clean))
-    except Exception as e:  # noqa: BLE001
-        raise http_err(500, "WRITE_FAILED", f"could not write app-owned list: {e}")
-    _log_event("cc_app_owned_set", count=len(clean))
-    return {"ok": True, "count": len(clean), "names": clean}
+    # ⚠️ P6(2026-12-22):這份名單不再落盤。它唯一的用途是算「哪些 session 的
+    # TUI 確認框該被外送成審核」(`_cc_approval_scope_names`),而 cc2 的審批
+    # 一律由 SDK 主動回呼 —— 每一筆都是真的、都要送,沒有作用域這回事。
+    #
+    # **路由刻意保留**:舊版 app 開 CC session 時會打這支,收 404 會在畫面上
+    # 冒出錯誤。但也**不假裝存了** —— 回應明寫 `stored: False`,不要讓下一個
+    # 查為什麼名單是空的人以為是寫檔失敗。
+    _log_event("cc_app_owned_set_noop", count=len(clean))
+    return {"ok": True, "count": len(clean), "names": clean, "stored": False,
+            "note": "app-owned 名單在 P6 退役;cc2 的審批一律外送"}
 
 
 _CC_STREAM_TAIL_WINDOWS = (262_144, 4_194_304, 16_777_216)
@@ -21558,11 +20814,9 @@ def _cc_hook_commit(name: str, event: str, body: dict, hook_sid: str,
     return state
 
 
-# 延後 busy 輪詢的參數:hook 回 200 後 claude 才會開跑,spinner 通常在
-# ~0.5-2.5s 內出現;拉 8s 窗口涵蓋慢機器。測試會把這兩個值 patch 小。
-_CC_HOOK_BUSY_POLL_ATTEMPTS = 20
-_CC_HOOK_BUSY_POLL_DELAY = 0.4
-_CC_HOOK_BG_TASKS: set = set()   # 防 GC;done_callback 自清
+# ⚠️ P6:延後 busy 輪詢的那組(`_CC_HOOK_BUSY_POLL_ATTEMPTS` /
+# `_CC_HOOK_BUSY_POLL_DELAY` / `_CC_HOOK_BG_TASKS`)退役 —— 它們等的是
+# 「hook 回 200 之後 pane 上的 spinner 什麼時候出現」,而 pane 沒了。
 
 
 # ⚠️ P6(2026-12-22):`_cc_live_permission_prompt` / `_cc_live_onboarding_prompt`
@@ -25007,6 +24261,15 @@ def _cc2_status_compat(name: str) -> dict:
            "mode": _cc2_mode_app_vocab(sess.permission_mode),
            "permission_mode": sess.permission_mode,
            "model": sess.model or None}
+    # P2-F5:status 也帶 usage(tmux 版的 _cc_status_core 本來就帶;app 的卡片
+    # 用這條刷即時的 context 儀表)。取不到就不給這個 key。
+    try:
+        usage = _cc_usage_for_transcript(cc_sdk.transcript_path(sess))
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_cc2_status_compat.usage", _exc, expected=True)
+        usage = None
+    if usage:
+        out["usage"] = usage
     return out
 
 
@@ -39162,18 +38425,13 @@ def _registry_legacy_row(sid: str, provider: str, name: str) -> dict:
 
 
 async def _registry_legacy_rows(known_ids: set) -> list:
-    """盤點旁路 session:ccsess 設定檔、dispatch 子行程、codex 可見 threads
-    (app-server 掛了就略過,不讓治理視圖跟著掛)。"""
+    """盤點旁路 session:cc2 沒戶政的、dispatch 子行程、codex 可見 threads
+    (app-server 掛了就略過,不讓治理視圖跟著掛)。
+
+    ⚠️ P6(2026-12-22):原本第一段是掃 ccsess 設定檔裡 enabled 的那些列。
+    設定檔那一層退役,這段跟著走 —— 同樣的東西現在由下面 cc2 那段收。
+    """
     out = []
-    try:
-        for name, _workdir, enabled in _cc_conf_rows():
-            if enabled != "1":
-                continue
-            sid = f"claude_code:{name}"
-            if sid not in known_ids:
-                out.append(_registry_legacy_row(sid, "claude_code", name))
-    except Exception as _exc:  # noqa: BLE001
-        _log_exc("_registry_legacy_rows#cc", _exc, expected=True)
     # cc2(2026-10-30 補):建立路徑現在會 `_registry_register`,但**既有的**
     # cc2 session 不會 —— 這次改動之前建的、以及走 `_resume`/adopt-by-cwd
     # 那兩條路進來的,都沒有戶政。那正是這支「盤點旁路」要收的東西。
@@ -39408,7 +38666,11 @@ async def _proc_env_has_api_key(pids, names) -> dict:
 
 
 async def _discovery_cc_items() -> list:
-    """cc:掃全機 tmux pane,比對 `~/.config/ccsess/sessions.conf`。
+    """cc:掃全機 tmux pane,找出在跑 `claude` 的那些。
+
+    ⚠️ P6(2026-12-22):這支**沒有**跟著 tmux 後端一起刪。它盤的是「這台機器
+    上還有誰在跑 claude」—— 包括使用者自己在終端機開的。那是 inventory,與
+    bridge 用哪個後端驅動 CC 無關,拿掉等於讓人看不見自己機器上的東西。
 
     `pane_current_command` 實測回的是版本字串(如 `2.1.207`)而不是
     `claude`,**不能**拿來認 agent —— 一律回頭掃 pane pid 的行程樹 cmdline
@@ -39430,8 +38692,12 @@ async def _discovery_cc_items() -> list:
     api_flags = await _proc_env_has_api_key(
         [v["pid"] for v in claude_by_pane.values()],
         host_discovery.API_KEY_ENV_BY_PROVIDER[host_discovery.CC_PROVIDER])
+    # ⚠️ P6(2026-12-22):`cc_discovery_items` 的 `conf_rows` 參數也刪了 ——
+    # 它原本用來標「這個 pane 已經在 ccsess 名單裡 → managed」。設定檔那層
+    # 退役後掃到的 pane 一律是「未登記」,這是誠實的:bridge 確實不再管理
+    # 任何 tmux 裡的 claude(見 `v2_discovery_adopt` 對收編語意的註解)。
     return host_discovery.cc_discovery_items(
-        panes, _cc_conf_rows(), claude_by_pane,
+        panes, claude_by_pane,
         api_key_by_pid=api_flags if api_flags else None)
 
 
@@ -39924,53 +39190,25 @@ async def v2_discovery(request: Request, refresh: int = 0, provider: str = ""):
                                          if i.get("state") == host_discovery.STATE_DISCOVERED)}}
 
 
-def _cc_conf_adopt(name: str, workdir: str) -> bool:
-    """把這個 pane 寫進 ccsess 常駐名單(冪等)。回「有沒有真的動到檔案」。
-
-    **只動設定檔**:不 respawn、不 kill、不送任何按鍵。pane 上跑到一半的
-    turn 完全不受影響 —— 收編就只是把它列進名單而已。
-
-    已在名單的同名 session **不覆蓋 workdir**(那是既有 lane 的權威設定,
-    使用者可能刻意設成別的目錄),只在 enabled=0 時把它打開。
-    """
-    if not name:
-        return False
-    existing = {n: (wd, en) for n, wd, en in _cc_conf_rows()}
-    if name in existing:
-        wd, enabled = existing[name]
-        if enabled == "1":
-            return False              # 已經在管了,不寫、不備份
-        _cc_conf_backup()
-        _cc_conf_upsert(name, wd, "1")
-        return True
-    _cc_conf_backup()
-    _cc_conf_upsert(name, workdir or "", "1")
-    return True
-
-
-def _cc_conf_release(name: str) -> bool:
-    """釋放時的選配動作:把該行整條從名單移除(先備份)。預設不做。"""
-    if not name or not any(n == name for n, _wd, _en in _cc_conf_rows()):
-        return False
-    _cc_conf_backup()
-    removed = {"hit": False}
-
-    def _tx(lines):
-        out, hit = host_discovery.conf_remove_lines(lines, name)
-        removed["hit"] = hit
-        return out if hit else None
-
-    _cc_conf_mutate(_tx)
-    return removed["hit"]
+# ⚠️ P6(2026-12-22):`_cc_conf_adopt` / `_cc_conf_release` 刪了 —— 它們是
+# 「收編 = 往 ccsess 名單寫一行(先備份)」的那一半。設定檔那層退役後,收編
+# 對 cc 只剩記帳(見下面端點的註解)。
 
 
 @app.post("/app/v2/discovery/{sid:path}/adopt")
 async def v2_discovery_adopt(sid: str, request: Request):
     """收編:body `{purpose?, class?}`。
 
-    收編 = **記帳**,不是重啟。cc 只多寫一行 ccsess 名單(先備份),
-    cx/hermes/openclaw 純登記(它們本來就打得到)。收編後這條就有
-    purpose/class/TTL、進得了家譜、受治理 —— 但進行中的工作一秒都不會斷。
+    收編 = **記帳**,不是重啟。收編後這條就有 purpose/class/TTL、進得了家譜、
+    受治理 —— 但進行中的工作一秒都不會斷。
+
+    ⚠️ P6(2026-12-22)語意變窄了,值得講清楚:以前 cc 的收編**還會多寫一行
+    ccsess 名單**,那一行是讓 bridge 之後驅動得了那條 tmux session 的東西。
+    設定檔那層退役後,收編對 cc 就只剩**記帳**:那條 tmux 裡的 claude 會出現
+    在治理視圖、算進家譜與配額,但 Pocket **驅動不了它**(SDK 接不上一個別人
+    開的行程)。要真的在 Pocket 裡接手那段對話,走
+    `POST /cchistory/{sid}/resume` —— 它會用同一份 transcript 開一條 cc2。
+    ⚠️ 不要為了「讓收編看起來完整」而去重生一個 tmux:那正是 12-21 殭屍案。
 
     未知 id → 404;已收編 → 200 冪等。
     """
@@ -39988,10 +39226,7 @@ async def v2_discovery_adopt(sid: str, request: Request):
     prev = REGISTRY.get(sid)
     already = bool(prev and prev.get("registered")
                    and prev.get("state") != "archived")
-    conf_updated = False
-    if item.get("provider") == host_discovery.CC_PROVIDER:
-        conf_updated = _cc_conf_adopt(item.get("name") or "",
-                                      item.get("workdir") or "")
+    conf_updated = False      # P6:設定檔那層沒了,恆 False(欄位保留給舊 app)
     row = REGISTRY.adopt(
         sid, provider=item.get("provider") or "", name=item.get("name") or sid,
         purpose=body.get("purpose") or "", cls=cls,
@@ -40011,9 +39246,8 @@ async def v2_discovery_adopt(sid: str, request: Request):
 async def v2_discovery_release(sid: str, request: Request):
     """收編的逆操作:registry 取消登記(registered=0 → reaper 永不碰它)。
 
-    body `{remove_from_conf?}`:cc 預設**保留** ccsess 名單(釋放治理不等
-    於要它別再自癒);帶 true 才連名單那行一起移除(先備份)。
     一樣不 kill、不重啟 —— 釋放只是不管它了,不是收掉它。
+    (`remove_from_conf` 這個 body 欄位在 P6 之後沒有對應動作,見下方註解。)
     """
     _check_auth(request)
     body = await _json_body(request)
@@ -40023,11 +39257,9 @@ async def v2_discovery_release(sid: str, request: Request):
         raise http_err(404, "DISCOVERY_ID_UNKNOWN",
                        "發現面與 registry 都沒有這個 session",
                        f"unknown discovery id: {sid}")
+    # P6(2026-12-22):`remove_from_conf` 已無對應動作(ccsess 名單退役),
+    # 收到也不報錯 —— 舊 app 還會送這個欄位。回應裡恆 False。
     conf_removed = False
-    want_remove = str(body.get("remove_from_conf", "")).strip().lower() \
-        in ("1", "true", "yes", "on")
-    if sid.startswith(host_discovery.CC_PROVIDER + ":") and want_remove:
-        conf_removed = _cc_conf_release(sid.split(":", 1)[1])
     released = REGISTRY.release(sid)
     _DISCOVERY_CACHE["ts"] = 0.0
     _log_event("discovery_released", session=sid,

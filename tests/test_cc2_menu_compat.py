@@ -48,9 +48,8 @@ class CC2MenuCompatTest(unittest.TestCase):
         cc_sdk.reset_registry_for_tests()
         self.reg = cc_sdk.registry()
         self.sess = self.reg.ensure("m1", workdir="/tmp")
-        # 讓 _cc_backend 把 m1 判成 cc2(列表規則:先 tmux,找不到才 cc2)
+        # P6:名單那層沒了,`_cc_backend` 只看 cc2 registry —— m1 在裡面就是 cc2。
         self._patches = [
-            patch.object(bridge, "_cc_conf_rows", return_value=[]),
             patch.object(bridge, "CC_LIST_INCLUDES_CC2", True),
         ]
         for p in self._patches:
@@ -159,12 +158,14 @@ class CC2MenuCompatTest(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(self.sess.permission_mode, "acceptEdits")
 
-    def test_config_read_tmux_name_stays_404(self):
-        """tmux CC 的 graceful absence 不准被打破(app 據 404 藏設定區)。"""
-        with patch.object(bridge, "_cc_conf_rows",
-                          return_value=[("t1", "/tmp", "1")]):
-            r = self.http.get("/app/v2/sessions/claude_code:t1/config",
-                              headers=self.auth)
+    def test_config_read_unknown_name_stays_404(self):
+        """不認得的名字要維持 graceful absence(app 據 404 藏設定區)。
+
+        ⚠️ P6:這條原本測的是「tmux 名字」—— 設定檔那層退役後,同一個
+        404 契約落在「registry 裡沒有這條」。不要改成 500 或空 body:
+        app 是靠 404 決定要不要畫設定區的。"""
+        r = self.http.get("/app/v2/sessions/claude_code:t1/config",
+                          headers=self.auth)
         self.assertEqual(r.status_code, 404)
 
 

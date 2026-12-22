@@ -334,10 +334,18 @@ class TestRegistryApi(unittest.IsolatedAsyncioTestCase):
         async def _no_threads(_n=20):
             return []
 
+        # ⚠️ P6(2026-12-22):「旁路 CC session」的來源從 ccsess 設定檔改成
+        # **沒有戶政的 cc2 session**(設定檔那層退役)。釘的契約沒變:治理視圖
+        # 要看得到它、而且 registered 必須是 false。
+        class _Reg:
+            def v2_rows(self, include_archived=False):
+                return [{"id": "cc2:legacy-cc", "title": "legacy-cc",
+                         "status": "idle", "meta": {"workdir": "/tmp/x"}}]
+
         with patch.object(bridge, "REGISTRY", reg), \
                 patch.object(bridge, "_check_auth", return_value=None), \
-                patch.object(bridge, "_cc_conf_rows",
-                             return_value=[("legacy-cc", "/tmp/x", "1")]), \
+                patch.object(bridge.cc_sdk, "enabled", lambda: True), \
+                patch.object(bridge.cc_sdk, "registry", lambda: _Reg()), \
                 patch.object(bridge, "_codex_v2_visible_threads", _no_threads), \
                 patch.dict(bridge.SUBSESSIONS, {}, clear=True):
             res = await bridge.v2_registry_list(FakeRequest())
@@ -347,7 +355,7 @@ class TestRegistryApi(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(by_id["hermes:p"]["expires_ts"])      # persistent
         self.assertIsNotNone(by_id["codex:kid"]["expires_ts"])  # task 有到期
         # 旁路 cc session:看得到、registered:false
-        self.assertFalse(by_id["claude_code:legacy-cc"]["registered"])
+        self.assertFalse(by_id["cc2:legacy-cc"]["registered"])
         self.assertEqual(res["defaults"],
                          {"task_ttl": 100, "ephemeral_ttl": 50,
                           "max_children": 3})

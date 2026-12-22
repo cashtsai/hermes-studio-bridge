@@ -28,7 +28,7 @@ HERMES_PROVIDER = "hermes"
 DISPATCH_PROVIDER = "dispatch"
 OPENCLAW_PROVIDER = "openclaw"
 
-STATE_MANAGED = "managed"          # 已在治理內(ccsess 名單 / registry 登記)
+STATE_MANAGED = "managed"          # 已在治理內(registry 登記;P6 後 cc 不再有這態)
 STATE_DISCOVERED = "discovered"    # 看得到、還沒收編;reaper 永不碰
 
 # BYO-key 偵測用的 env 名(§2.2)。**只看有沒有這個名字,不看值**。
@@ -180,72 +180,30 @@ def env_blob_has_key(blob: str, names) -> bool:
     return False
 
 
-# ── ccsess sessions.conf 的純文字轉換 ────────────────────────────────────
-# 格式:`name|workdir|enabled`,`#` 開頭是註解。這個檔是 ccsess CLI 與
-# bridge 共用的,**註解與行序一律原樣保留**(使用者手寫的說明不能被機器吃掉)。
-
-def parse_conf_rows(text: str) -> list[tuple[str, str, str]]:
-    rows = []
-    for line in (text or "").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("|")
-        if len(parts) >= 3:
-            rows.append((parts[0], parts[1], parts[2].strip()))
-    return rows
-
-
-def conf_upsert_lines(lines: list[str], name: str, workdir: str,
-                      enabled: str = "1") -> list[str]:
-    """收編寫入:同名就地覆寫,沒有就附在最後。註解/空行/其他行不動。"""
-    out, found = [], False
-    for line in lines or []:
-        if not line or line.startswith("#"):
-            out.append(line)
-            continue
-        parts = line.split("|")
-        if parts and parts[0] == name:
-            out.append(f"{name}|{workdir}|{enabled}")
-            found = True
-        else:
-            out.append(line)
-    if not found:
-        out.append(f"{name}|{workdir}|{enabled}")
-    return out
-
-
-def conf_remove_lines(lines: list[str], name: str) -> tuple[list[str], bool]:
-    """釋放(選配):把該 session 的行整條移除。回 (新行列, 有沒有動到)。"""
-    out, removed = [], False
-    for line in lines or []:
-        if line and not line.startswith("#"):
-            parts = line.split("|")
-            if parts and parts[0] == name:
-                removed = True
-                continue
-        out.append(line)
-    return out, removed
-
+# ⚠️ P6(2026-12-22):`sessions.conf` 的純文字轉換(`parse_conf_rows` /
+# `conf_upsert_lines` / `conf_remove_lines`)整組刪除 —— 那份名單是 ccsess CLI
+# 與 bridge 共用的 tmux lane 清單,tmux CC 後端退役後沒有任何寫者/讀者。
+# 保留註解與行序的那套小心翼翼,也跟著沒有對象了。
 
 # ── 四路發現面 → 統一 item 形狀 ──────────────────────────────────────────
 # item:{id, provider, name, workdir?, state, registry_state?, busy?, model?,
 #       has_api_key?, source?, since_ts?}
 
-def cc_discovery_items(panes: list[dict], conf_rows, claude_by_pane: dict,
+def cc_discovery_items(panes: list[dict], claude_by_pane: dict,
                        *, api_key_by_pid: dict | None = None) -> list[dict]:
-    """cc 發現面:全機 tmux pane × ccsess 名單。
+    """cc 發現面:這台機器上跑在 tmux 裡的 `claude` 行程。
 
-    - `managed`:在 `sessions.conf` 且 enabled=1(ccsess 會 ensure/自癒它)。
-    - `discovered`:使用者自己 `tmux new` 開的 claude,或名單裡 enabled=0
-      的封存 lane 卻還活著 —— 兩種都看得到、都可以一鍵收編。
-    - **硬限制**:不在 tmux 裡的 claude 沒有 pane 可控,發現不到也控制不了
-      (設計如此,不是 bug)。
+    ⚠️ P6(2026-12-22):`conf_rows` 參數拿掉了。它原本的用途是把
+    `sessions.conf` 裡 enabled=1 的 lane 標成 `managed`(= ccsess 會 ensure
+    /自癒它);tmux CC 後端退役後**沒有任何東西在 ensure 它們**,所以每一條
+    都只能是 `discovered` —— 看得到、可以登記進治理名單,但 bridge 驅動不了。
+    把參數留著只會讓呼叫端以為還有 managed 這個可能。
+
+    - **硬限制**:不在 tmux 裡的 claude 沒有 pane,發現不到(設計如此)。
 
     `claude_by_pane`:{pane_pid: {"pid":…, "cmdline":…}},由 bridge 側掃
     ps 行程樹填(pane_current_command 是版本字串,不能用)。
     """
-    conf = {name: (wd, en) for name, wd, en in (conf_rows or [])}
     by_session: dict[str, tuple] = {}
     for pane in panes or []:
         sess = pane.get("session") or ""
@@ -260,21 +218,17 @@ def cc_discovery_items(panes: list[dict], conf_rows, claude_by_pane: dict,
     items = []
     for sess in sorted(by_session):
         pane, info = by_session[sess]
-        in_conf = sess in conf
-        if info is None and not in_conf:
+        if info is None:
             continue                     # 純 shell 的 tmux session,不是 agent
-        conf_wd, enabled = conf.get(sess, ("", ""))
-        managed = in_conf and enabled == "1"
-        source = "ccsess" if managed else ("ccsess-disabled" if in_conf else "tmux")
         item = {
             "id": f"{CC_PROVIDER}:{sess}",
             "provider": CC_PROVIDER,
             "name": sess,
-            # 收編要寫進名單的就是這個 workdir:名單有就用名單的(權威),
-            # 沒有才用 pane 當下的路徑(使用者 cd 過就會偏,已知限制)。
-            "workdir": conf_wd or pane.get("path") or "",
-            "state": STATE_MANAGED if managed else STATE_DISCOVERED,
-            "source": source,
+            # workdir 只能用 pane 當下的路徑(使用者 cd 過就會偏,已知限制)——
+            # P6 之前還有一份「名單裡登記的 workdir」可以當權威,現在沒有了。
+            "workdir": pane.get("path") or "",
+            "state": STATE_DISCOVERED,
+            "source": "tmux",
             "since_ts": pane.get("created_ts"),
             "alive": info is not None,
             "tmux_session": sess,

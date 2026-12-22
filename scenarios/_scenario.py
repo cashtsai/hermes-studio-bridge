@@ -140,11 +140,11 @@ class FakeTmux:
         b = bridge()
         self._saved = b.TMUX_BIN
         b.TMUX_BIN = self.bin
-        b._PANE_CACHE.clear()
 
     def stop(self) -> None:
+        # P6:`_PANE_CACHE`(capture-pane 的 TTL 快取)隨 tmux CC 後端退役,
+        # 沒有快取要清 —— 假 tmux 只剩終端機持久化那條路徑在用。
         bridge().TMUX_BIN = self._saved
-        bridge()._PANE_CACHE.clear()
 
     # ── 狀態 ──
     def add_session(self, name: str, *, transcript=None, survey: bool = False) -> None:

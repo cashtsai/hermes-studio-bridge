@@ -7,7 +7,7 @@
      ({"key": "approve"},正是 cc 路徑在送的那種)會一路掉到 Codex 分支,
      拿 cc2 的 session 名當 thread id 去呼 `decide_thread_approval`。
   ② `POST /app/v2/sessions/cc2:x/compact` 對 cc2 回 409,指路去
-     `/ccsessions/{name}/compress` —— 那支要求 name 在 `_cc_conf_rows` 裡,
+     `/ccsessions/{name}/compress` —— 那支以前要求 name 在 ccsess 設定檔裡,
      拿 cc2 名字打一定 404。app 現有的壓縮鈕對 cc2 是死鈕。
   ③ `/health?agents=1` 不算 cc2 的 in-flight 回合,安全重啟腳本會據此
      誤判可以重啟,安靜殺掉在跑的回合。
@@ -47,30 +47,21 @@ class CC2RouteTest(unittest.TestCase):
         self.reg = cc_sdk.registry()
         self.sess = self.reg.ensure("r1", workdir="/tmp")
 
-    # ── ⓪ 停放的 tmux 名不得搶 cc2 路由(12-21 shan-ops 案)──
+    # ── ⓪ `claude_code:{name}` 一律解析到 cc2(12-21 shan-ops 案的終局)──
 
-    def test_parked_conf_row_does_not_shadow_cc2_route(self):
-        """conf 裡 enabled=0 的名字必須路由到 cc2,與列表去重規則一致。"""
-        from unittest.mock import patch
-        with (patch.object(bridge, "_cc_conf_rows",
-                           return_value=[("r1", "/tmp", "0")]),
-              patch.object(bridge, "CC_LIST_INCLUDES_CC2", True)):
-            src = bridge._v2_card_source("claude_code:r1")
-        self.assertEqual(src[0], "cc2")
-        self.assertEqual(src[1], "r1")
+    def test_claude_code_prefix_always_resolves_to_cc2(self):
+        """⚠️ P6(2026-12-22):ccsess 設定檔那層整個不在了,所以這條從
+        「停放的 tmux 名不得搶路由」收斂成「只有一個命名空間」。
 
-    def test_enabled_conf_row_no_longer_shadows_cc2(self):
-        """⚠️ P6(2026-12-22):conf 列**完全不再**參與路由。
-
-        原本這條釘的是反面(「enabled=1 的 tmux 列仍然勝出」)。tmux 後端退役後
-        `claude_code:{name}` 一律解析到 cc2 —— 連 enabled=1 的殘留列也不該再
-        搶路由,否則清不乾淨的設定檔會把活著的 cc2 session 導進一條死路。"""
-        from unittest.mock import patch
-        with patch.object(bridge, "_cc_conf_rows",
-                          return_value=[("r1", "/tmp", "1")]):
-            src = bridge._v2_card_source("claude_code:r1")
-        self.assertEqual(src[0], "cc2")
-        self.assertEqual(src[1], "r1")
+        12-21 的 shan-ops 案是:設定檔裡一列殘留(enabled=0)把一條活著的 cc2
+        session 的卡片路由搶走 —— 列得出來、打開 404。當時的修法是在去重規則
+        上對齊;P6 之後連那份名單都沒有,`claude_code:{name}` 與 `cc2:{name}`
+        指的必然是同一條。這條釘的就是這個相容前綴**沒有被一起刪掉**:app 舊
+        版本送的仍然是 `claude_code:`。"""
+        for sid in ("claude_code:r1", "cc2:r1"):
+            src = bridge._v2_card_source(sid)
+            self.assertEqual(src[0], "cc2", sid)
+            self.assertEqual(src[1], "r1", sid)
 
     # ── ① approve 不准掉進 Codex 分支 ──
 

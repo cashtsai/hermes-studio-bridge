@@ -70,7 +70,6 @@ class RosterSummaryScheduleTest(unittest.TestCase):
                           ("_delegated_codex_thread_ids", set()),
                           ("_codex_v2_visible_threads", []),
                           ("_hermes_pending_by_session", {}),
-                          ("_cc_conf_rows", []),
                           ("_registry_call_safe", None)]:
             self.enterContext(patch.object(bridge, name, return_value=val))
         for mod, key in [(bridge.GEMINI, "configured"),

@@ -42,7 +42,7 @@ def main():
             stores[sid].upsert_card(b.carddigest.make_card(
                 role + cid, cid, role, "text", {"text": text, **({"client_id": cid} if role == "user" else {})}))
 
-        async def cc(name, body):
+        async def cc(name, session_id, body):
             assert name == "qa-cc"
             msg, cid = body.get("content") or body["text"], body["client_id"]
             card(tids[0], cid, "user", msg)
@@ -60,11 +60,13 @@ def main():
         replacements = {
             "_DEVICE_TOKENS_PATH": os.path.join(home, "test-devices.json"),
             "PERSONAS": {}, "_registry_call_safe": lambda *a, **k: None,
-            "_cc_conf_rows": lambda: [("qa-cc", home, "1")], "_v2_cc_state": AsyncMock(return_value=("idle", {})),
+            # P6:CC 列從 ccsess 設定檔改成 cc2 registry;狀態從 `_v2_cc_state`
+            # 改成同步的 `_cc2_state`。
+            "_cc2_state": lambda _n: "idle",
             "_codex_v2_visible_threads": AsyncMock(return_value=[{}]), "_CODEX_V2_STALE": False,
             "_codex_enrich_summary": lambda _: {"thread_id":"qa-cx","name":"qa-cx","workdir":home},
-            "_cx_client_for_thread": lambda _: client, "_cc_capture_pane_fresh": AsyncMock(return_value="> "),
-            "_cc_input_core_locked": cc, "_cx_feed_input_accepted": lambda tid, cid, msg, *a, **k: card(tids[1], cid, "user", msg),
+            "_cx_client_for_thread": lambda _: client,
+            "_cc2_input_core": cc, "_cx_feed_input_accepted": lambda tid, cid, msg, *a, **k: card(tids[1], cid, "user", msg),
             "_v2_card_store": AsyncMock(side_effect=lambda sid: stores[sid]),
             "_delegation_v2_sessions": AsyncMock(return_value=[]), "_delegated_codex_thread_ids": lambda: set(),
             "_hermes_pending_by_session": lambda: {}, "_pair_tunnel_url": lambda: None,
@@ -73,7 +75,7 @@ def main():
             for name in ("_codex_v2_visible_threads", "_codex_enrich_summary", "_cx_client_for_thread",
                          "_cx_feed_input_accepted", "_v2_card_store", "_CODEX_V2_STALE"):
                 replacements.pop(name)
-            replacements["_cc_conf_rows"] = lambda: []
+            replacements.pop("_cc2_state", None)
         for name, val in replacements.items():
             replace(b, name, val)
         for obj, name in ((b.GEMINI, "configured"), (b.OPENCLAW, "configured"), (b.cc_sdk, "enabled")):
