@@ -46103,6 +46103,18 @@ async def _start_housekeeping():
 
 
 @app.on_event("startup")
+async def _start_cc2_rc_nanny():
+    # cc2 RC 保母:每 60s 把「閒置且無人持有」的 session 補回官方 app。
+    # 為什麼存在/護欄細節見 cc_sdk.rc_nanny_sweep docstring(12-22 三類事故)。
+    # cc2 停用就不掛;保母本身可用 POCKET_CC2_RC_NANNY=0 單獨關。
+    if not cc_sdk.enabled():
+        return
+    task = asyncio.create_task(cc_sdk.rc_nanny_loop())
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+@app.on_event("startup")
 async def _start_openclaw_pump():
     # S4:openclaw 常駐事件泵。未配置 → 只記一次 log,泵便宜輪空
     # (30s 一次 configured() 檢查),配置後(env 或 PUT config)自動接上。
