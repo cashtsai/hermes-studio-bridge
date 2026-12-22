@@ -211,8 +211,11 @@ def report() -> int:
         "ratchet.product_py_sources": len(
             [p for p in _git_tracked(root)
              if p.endswith(".py") and not p.startswith(("tests/", "scenarios/"))]),
+        # 與 scripts/ratchet/baseline_inventory.py 的 `_is_js` 同一套判準
+        # (第三方 .min.js 不入語料)—— 兩邊不一致的話這份稽核表會騙人。
         "ratchet.js_sources": len([p for p in _git_tracked(root)
-                                   if p.endswith((".js", ".cjs", ".mjs"))]),
+                                   if p.endswith((".js", ".cjs", ".mjs"))
+                                   and not p.endswith(".min.js")]),
     }
 
     print(f"{'語料':<44} {'現值':>6} {'下限':>6} {'建議':>6}  餘裕")

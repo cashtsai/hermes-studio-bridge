@@ -33,12 +33,76 @@
     <button id="awaiting" class="awaiting hidden" title="有 session 在等你放行">
       <span id="awaiting-n">0</span> 件待審核
     </button>
-    <span id="usage" class="usage hidden" title="今日用量／花費"></span>
+    <button type="button" id="usage" class="usage hidden" title="今日用量／花費（點開看拆分）" aria-haspopup="dialog"></button>
     <button id="theme-btn" class="icon-btn theme-btn" title="切換主題（Pocket／White／Dark，同 App）">◑</button>
     <div id="conn" class="conn" title="連線狀態"><span class="dot"></span><span id="conn-text">連線中…</span></div>
+    <button type="button" id="devices-open" class="icon-btn hidden" title="已配對的裝置與憑證" aria-haspopup="dialog" aria-label="已配對的裝置與憑證">🔑</button>
     <button type="button" id="logout" class="btn-ghost">登出這台電腦</button>
   </header>
   <div id="ops-notices" aria-live="polite" aria-relevant="additions"></div>
+
+  <!-- 用量拆分(工單 #30 P1-3):依 session／依模型／近 7 日。點頂部的用量片進來。 -->
+  <!-- 移到資料夾(工單 #30 P2-1)。資料夾是 console 自己的分組,**不是**主機上的
+       目錄 —— 它只是「把常一起看的會話放在一起」,workdir 只拿來猜新 session 該
+       落在哪一格。 -->
+  <!-- Prompt 模板管理(工單 #30 P2-3) -->
+  <dialog id="tpl-manage" class="usage-panel" aria-labelledby="tpl-manage-title">
+    <header class="usage-head">
+      <h2 id="tpl-manage-title">Prompt 模板</h2>
+      <button id="tpl-manage-close" class="icon-btn" type="button" title="關閉" aria-label="關閉">×</button>
+    </header>
+    <div id="tpl-manage-body" class="usage-body"></div>
+  </dialog>
+
+  <dialog id="folder-pick" class="usage-panel" aria-labelledby="folder-pick-title">
+    <header class="usage-head">
+      <h2 id="folder-pick-title">移到資料夾</h2>
+      <button id="folder-pick-close" class="icon-btn" type="button" title="關閉" aria-label="關閉">×</button>
+    </header>
+    <div id="folder-pick-body" class="usage-body"></div>
+  </dialog>
+
+  <!-- 已配對裝置／憑證(工單 #30 P3-1)。撤銷是不可逆的,所以面板裡要看得到
+       「這一列是誰、什麼時候配的、最後一次用是什麼時候」才敢按。 -->
+  <!-- 語音輸入的事前同意(工單 #30 P3-2 追補,2026-12-23)。瀏覽器內建的
+       辨識是把音訊送到廠商伺服器做的 —— 這件事不該只寫在按鈕的 title 上,
+       第一次按下去之前要明白地問一次。 -->
+  <dialog id="voice-consent" class="usage-panel" aria-labelledby="voice-consent-title">
+    <header class="usage-head">
+      <h2 id="voice-consent-title">語音輸入會把你說的話送出這台電腦</h2>
+    </header>
+    <div class="usage-body voice-consent-body">
+      <p>Console 不會自己做語音辨識。按下麥克風之後，<strong>瀏覽器會把麥克風收到的音訊送到它自己的辨識服務</strong>（Chrome 是 Google 的伺服器）轉成文字，再交回這個頁面。</p>
+      <ul>
+        <li>辨識<strong>不是</strong>在這台電腦上做的，也不經過你的 bridge。</li>
+        <li>Console 是這台機器的鑰匙 —— <strong>別對著它唸密碼、token 或配對碼</strong>。</li>
+        <li id="voice-consent-revoke-note">隨時可以在「已配對的裝置與憑證」面板裡取消同意。</li>
+      </ul>
+      <p class="dev-note">不同意也完全不影響其他功能，只是麥克風那顆鈕不會動作。</p>
+      <div class="dev-confirm-acts">
+        <button type="button" id="voice-consent-ok" class="btn btn-primary">我了解，開始聆聽</button>
+        <button type="button" id="voice-consent-cancel" class="btn-ghost">不要用語音輸入</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="devices-panel" class="usage-panel" aria-labelledby="devices-title">
+    <header class="usage-head">
+      <h2 id="devices-title">已配對的裝置與憑證</h2>
+      <button id="devices-refresh" class="icon-btn" type="button" title="重新整理" aria-label="重新整理裝置清單">↻</button>
+      <button id="devices-close" class="icon-btn" type="button" title="關閉" aria-label="關閉">×</button>
+    </header>
+    <div id="devices-body" class="usage-body"></div>
+  </dialog>
+
+  <dialog id="usage-panel" class="usage-panel" aria-labelledby="usage-title">
+    <header class="usage-head">
+      <h2 id="usage-title">用量拆分</h2>
+      <button id="usage-refresh" class="icon-btn" type="button" title="重新整理" aria-label="重新整理用量">↻</button>
+      <button id="usage-close" class="icon-btn" type="button" title="關閉" aria-label="關閉">×</button>
+    </header>
+    <div id="usage-body" class="usage-body"></div>
+  </dialog>
   <section id="approval-hub" hidden aria-labelledby="hub-title">
     <header><h2 id="hub-title">待審清單</h2>
       <button id="hub-refresh" class="icon-btn" title="重新整理待審清單" aria-label="重新整理待審清單">↻</button>
@@ -69,8 +133,20 @@
           <button type="button" class="sf-chip" data-filter="attn">需要我</button>
           <button type="button" class="sf-chip" data-filter="unread">未讀</button>
         </div>
+        <div id="sess-groups" class="sess-filters" role="tablist" aria-label="清單分組">
+          <button type="button" class="sf-chip active" data-group="provider">依工具</button>
+          <button type="button" class="sf-chip" data-group="folder">依資料夾</button>
+        </div>
       </div>
       <div id="session-list"><div class="empty">載入中…</div></div>
+      <!-- 已封存:預設收合、展開才去拉(封存清單不該在每次開頁時付一次網路) -->
+      <details id="archived-box" class="archived-box">
+        <summary class="archived-summary">已封存<span id="archived-count" class="archived-count"></span></summary>
+        <div class="archived-tools">
+          <button id="archived-refresh" class="icon-btn" type="button" title="重新整理封存清單" aria-label="重新整理封存清單">↻</button>
+        </div>
+        <div id="archived-list" class="archived-list"></div>
+      </details>
     </aside>
 
     <!-- 右:卡片流 -->
@@ -88,6 +164,7 @@
           <button id="all-work" class="btn-ghost" type="button">全部工作</button>
         </div>
         <div id="home-results" class="hidden"></div>
+        <div id="home-content" class="pal-content hidden" role="region" aria-label="對話內容命中"></div>
         <label id="personal-work" hidden><input type="checkbox" id="remember-work"> 在這台電腦記住上次工作</label>
       </section>
       <div id="stream-head" class="stream-head hidden">
@@ -133,6 +210,15 @@
         <button type="button" id="forget-delivery" class="btn-ghost">結束追蹤</button>
       </div>
       <div id="atts" class="atts hidden"></div>
+      <!-- 語音輸入(工單 #30 P3-2)。**預設隱藏**,只有瀏覽器真的有
+           SpeechRecognition 才由 app.js 打開 —— 按了沒反應比沒有這顆鈕更糟。 -->
+      <div id="voice-bar" class="voice-bar hidden" role="status" aria-live="polite">
+        <span class="voice-dot" aria-hidden="true"></span>
+        <span id="voice-state" class="voice-state"></span>
+        <span id="voice-interim" class="voice-interim"></span>
+        <button type="button" id="voice-lang" class="btn-ghost voice-lang" title="切換辨識語言"></button>
+        <button type="button" id="voice-stop" class="btn-ghost">停止</button>
+      </div>
       <div id="quote-bar" class="quote-bar hidden">
         <div id="quote-text" class="quote-text"></div>
         <button id="quote-clear" class="btn-ghost" type="button" title="移除引用">✕</button>
@@ -140,6 +226,10 @@
       <form id="composer" class="composer hidden">
         <input id="file-pick" type="file" multiple class="hidden-input">
         <button id="attach" class="btn-ghost" type="button" title="附加檔案（也可拖放或貼上）">📎</button>
+        <button id="mic" class="btn-ghost hidden" type="button" title="語音輸入" aria-label="語音輸入" aria-pressed="false">🎙</button>
+      <!-- Prompt 快捷庫(工單 #30 P2-3):輸入框打 "/" 叫出來。定位在 composer
+           之上,所以它蓋住的是卡片流的最底一點點,不是輸入框本身。 -->
+      <div id="tpl-menu" class="tpl-menu hidden" role="listbox" aria-label="Prompt 模板"></div>
         <textarea id="input" rows="1" placeholder="送到這條 session…" aria-label="對話訊息" aria-keyshortcuts="Enter Shift+Enter"></textarea>
         <button id="send" class="btn btn-primary" type="submit">送出</button>
       </form>
@@ -213,6 +303,7 @@
     <div class="pal-box">
       <input id="pal-q" class="pal-q" placeholder="切換 session…（↑↓ 選，Enter 開，Esc 關）" autocomplete="off">
       <div id="pal-list" class="pal-list"></div>
+      <div id="pal-content" class="pal-content" role="region" aria-label="對話內容命中"></div>
     </div>
   </div>
 

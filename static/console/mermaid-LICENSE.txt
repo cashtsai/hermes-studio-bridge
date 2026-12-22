@@ -1,0 +1,49 @@
+mermaid v11.4.1(UMD / esbuild 單檔 bundle)
+取得來源:https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js
+下載日期:2026-12-22
+SHA-256:a43bc1afd446f9c4cc66ac5dd45d02e8d65e26fc5344ec0ef787f88d6ddb6f9e
+大小:2,571,900 bytes
+
+為什麼收進 repo 而不是掛 CDN(工單 #30 P3-3):
+  · Console 經 relay 服務,CSP 的 script-src 鎖 'self' —— 掛 CDN 會被擋。
+  · Console 可能在離線/內網環境開(同一個理由讓 JetBrainsMono、highlight.js
+    也收進來了)。
+
+為什麼是「這一支」檔名(踩過的坑,別再踩一次):
+  · cdnjs 從 11.x 起**只有 13.0.0 在根目錄放 mermaid.min.js**,11.4.1 底下
+    既沒有 mermaid.min.js 也沒有 mermaid.esm.min.mjs —— 直接抓會拿到 18 bytes
+    的 "resource not found"(HTTP 200!),靜悄悄變成一個壞掉的 JS 檔。
+    所以這份改從 jsdelivr 的 npm 套件 dist/ 取。
+  · 這支是 esbuild 的 IIFE bundle,結尾自己掛 globalThis.mermaid,**沒有任何
+    動態 import()、沒有 ./chunks/ 外部分片**(已靜態 grep 驗證)。ESM 版
+    (mermaid.esm.min.mjs)會去抓分片檔,子目錄在 relay 範圍下取不到,不能用。
+
+這是**未修改**的上游 minified 檔。因為體積大(2.5 MB),app.js 只在畫面上
+真的出現 ```mermaid 區塊時才動態注入 <script>(lazy load),注入失敗就原樣
+退回純文字區塊。
+
+要升級:換成新版官方 UMD min 檔、更新上面的版本與 SHA-256、確認新檔仍然
+沒有動態 import/外部分片、跑 tests/test_console_diagram.py。
+
+─────────────────────────────────────────────────────────────────────
+The MIT License (MIT)
+
+Copyright (c) 2014 - 2022 Knut Sveidqvist
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

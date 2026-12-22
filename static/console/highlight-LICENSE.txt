@@ -1,0 +1,44 @@
+highlight.js v11.11.1 (git: 08cb242e7d)
+取得來源:https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js
+下載日期:2026-12-22
+SHA-256:c4a399dd6f488bc97a3546e3476747b3e714c99c57b9473154c6fb8d259b9381
+
+為什麼收進 repo 而不是掛 CDN(工單 #30 P1-4):
+  · Console 經 relay 服務,CSP 的 script-src 鎖 'self' —— 掛 CDN 本來就會被擋。
+  · Console 可能在離線/內網環境開(同一個理由讓 JetBrainsMono 也收進來了)。
+  · 主題跟著 console 自己的三個主題走(見 style.css 的 .hljs-* 區),所以
+    **沒有**一併收 highlight.js 的 theme CSS —— 收了反而會與三主題打架。
+
+這是**未修改**的上游 minified 檔。要升級:換成新版的官方 min 檔、更新上面的
+版本與 SHA-256、跑 tests/test_console_highlight.py(它會驗語言覆蓋與
+「沒有 CDN 連結」)。
+
+─────────────────────────────────────────────────────────────────────
+BSD 3-Clause License
+
+Copyright (c) 2006, Ivan Sagalaev.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the copyright holder nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY
+OF SUCH DAMAGE.

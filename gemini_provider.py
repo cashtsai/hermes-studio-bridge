@@ -239,14 +239,18 @@ def _save_sessions(d: dict) -> None:
     os.replace(tmp, _SESSIONS_FILE)
 
 
-def list_sessions() -> list[dict]:
+def list_sessions(archived_only: bool = False) -> list[dict]:
     """名錄 → [{id,acp_sid,title,cwd,created,last}],last 新→舊。
     `id` 是 bridge 自己的 key(v2 id 的 rest 段);`acp_sid` 是 gemini 端
     session id —— 解耦的原因:CLI 更新/狀態清掉時 ACP session 會蒸發,
     bridge 這邊換一顆 acp_sid 續命,歷史(逐字稿/卡)照舊。
 
-    封存的不列(對齊 cc2:封存=不列出來,對話不刪;`set_archived` 可復原)。"""
-    rows = [r for r in _load_sessions().values() if not r.get("archived")]
+    預設**封存不列**(對齊 cc2:封存=不列出來,對話不刪;`set_archived` 可
+    復原)。`archived_only=True` 則只列封存的 —— Console 的「已封存」區要靠
+    它才列得出來(工單 #30 P1-2,2026-12-22)。
+    """
+    rows = [r for r in _load_sessions().values()
+            if bool(r.get("archived")) == archived_only]
     rows.sort(key=lambda r: float(r.get("last") or 0), reverse=True)
     return rows
 

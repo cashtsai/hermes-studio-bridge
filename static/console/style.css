@@ -103,6 +103,14 @@
      ⚠️ 這幾個以前是掛 @media (prefers-color-scheme) —— 那會跟著「系統」深淺走,
      使用者選了 pocket 淺色但系統是深色時就整組錯配。改成跟著 data-theme。 */
   --diff-add:#2f7a5e; --diff-del:#b03b32; --diff-hunk:#3f6ea8;
+  /* ── 語法上色(P1-4)。七個角色,**不是** highlight.js 的上游主題:
+     收上游 theme CSS 會與三個主題打架(它自帶背景與字色)。這裡只給前景色,
+     背景沿用 code 框本來的 --panel-2,所以切主題時程式碼框整塊一起走。
+     對比度以各主題的 code 框底色為準,全部 ≥4.5:1(註解放寬到 ≥3.5:1 ——
+     它本來就該退到背景裡,但仍要讀得到)。 ── */
+  --code-key:#9a2a86; --code-str:#2f7a4f; --code-num:#9b5a16;
+  --code-com:#857c6e; --code-fn:#2b5fa8;  --code-type:#1f6f72;
+  --code-meta:#6b4ea8;
 }
 :root[data-theme="white"]{
   --color-canvas:#F5F5F7; --color-surface:#FFFFFF; --color-surface-sunken:#E9E9EC;
@@ -116,6 +124,10 @@
   --color-success:#1d7a4a; --color-danger:#b42318;
   --color-info:#1f6aa1;    --color-warning:oklch(48% .1 85);
   --color-danger-foreground:#FFFFFF;
+  /* white 的 code 框底是 #E9E9EC(中性淺灰),比奶油底冷 → 同色相稍微加深 */
+  --code-key:#8f2580; --code-str:#2a7049; --code-num:#8f5213;
+  --code-com:#73737a; --code-fn:#25569b;  --code-type:#1b6467;
+  --code-meta:#6246a0;
 }
 :root[data-theme="dark"]{
   --color-canvas:#131317; --color-surface:#1E1E25; --color-surface-sunken:#0E0E12;
@@ -131,6 +143,10 @@
   --color-info:#7cc0ec;    --color-warning:oklch(82% .14 85);
   --color-danger-foreground:#2A1210; /* 淡紅實底上的深字(toast 等) */
   --diff-add:#5bb68f; --diff-del:#e2726a; --diff-hunk:#7aa6e8;
+  /* dark 的 code 框底是 #0E0E12(最深的一階)→ 全部換成 300 級亮色 */
+  --code-key:#e695d8; --code-str:#8bd5a5; --code-num:#e8b473;
+  --code-com:#7c7c86; --code-fn:#8fbcf0;  --code-type:#6fd0cf;
+  --code-meta:#bda7ef;
   /* v0.3 深色層級策略:表面越高越亮(surface→raised→hover)為主,陰影只當輔助。 */
   --shadow-1:0 1px 2px oklch(0% 0 0 / .35),0 1px 6px oklch(0% 0 0 / .28);
   --shadow-2:0 2px 8px oklch(0% 0 0 / .45),0 14px 40px oklch(0% 0 0 / .55);
@@ -400,7 +416,10 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);
 .cards-older:hover{color:var(--text);background:var(--surface-hover);}
 #earlier-cards{margin-inline-start:auto;font-size:13px;}
 .composer{display:flex;gap:8px;padding:12px max(16px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
-  border-top:1px solid var(--line);background:var(--panel);flex:none;}
+  border-top:1px solid var(--line);background:var(--panel);flex:none;
+  /* P2-3:Prompt 選單是它的 absolute 子元素(bottom:100% = 浮在輸入列上方)。
+     沒有這個定位脈絡的話選單會跑去貼整個視窗底,蓋掉輸入框本身。 */
+  position:relative;}
 #input{flex:1;min-width:0;resize:none;background:var(--panel-2);color:var(--text);border:1px solid var(--line);
   border-radius:var(--field-radius);padding:10px 12px;font-family:var(--sans);font-size:16px;line-height:1.5;max-height:160px;}
 #input:focus{outline:none;border-color:var(--accent-2);}
@@ -640,7 +659,12 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 .rail-item{display:flex;gap:7px;align-items:baseline;padding:5px 8px;
            border-radius:var(--field-radius);cursor:pointer;font-size:13px;line-height:1.6;}
 .rail-item:hover{background:var(--surface-hover);}
-.usage{font-size:13px;line-height:1.6;opacity:.72;font-variant-numeric:tabular-nums;white-space:nowrap;}
+/* 這片從 <span> 變成 <button>(P1-3:點開看拆分)—— 外觀刻意不變,
+   但要有按鈕該有的游標與焦點環,否則看得出來能點的只有滑鼠使用者。 */
+.usage{font-size:13px;line-height:1.6;opacity:.72;font-variant-numeric:tabular-nums;white-space:nowrap;
+  border:0;background:transparent;color:inherit;font-family:inherit;padding:2px 6px;
+  border-radius:var(--btn-radius);cursor:pointer;}
+.usage:hover,.usage:focus-visible{opacity:1;background:var(--surface-hover);}
 
 /* ═══════════ 排版收尾(2026-10-19)═══════════
    目標:在淺色(pocket)主題下讀起來清楚,且三個主題都成立。
@@ -873,3 +897,260 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
   font-size:12px;line-height:1.5;opacity:.72;white-space:pre-wrap;
   overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;
   -webkit-box-orient:vertical;word-break:break-word;}
+
+/* ── P1-1 對話內容搜尋(工單 #30)──────────────────────────────────
+   ⌘K 面板與首頁搜尋框的「對話內容」區。刻意與會話命中分成兩節:兩種記憶
+   方式(記得名字 / 記得說過的話)在視覺上要分得開,否則使用者會以為搜尋
+   只回了一種。高亮用 --color-amber 族,**不用 accent** —— accent 在 console
+   是「執行中/選取」的語意燈,拿來當搜尋高亮會讓人誤讀成狀態。 */
+.pal-section{margin:0;padding:8px 10px 4px;font-size:12px;line-height:1.5;
+  font-weight:700;letter-spacing:.06em;color:var(--faint);text-transform:uppercase;}
+.pal-content{max-height:38vh;overflow:auto;padding:6px;
+  border-top:1px solid var(--line);}
+#home-content{max-height:none;overflow:visible;border-top:0;padding:0;margin-top:16px;}
+.content-hit{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;
+  align-items:start;width:100%;text-align:start;padding:9px 10px;border:0;
+  border-radius:var(--field-radius);background:transparent;color:inherit;
+  font:inherit;cursor:pointer;}
+.content-hit:hover,.content-hit:focus-visible{background:var(--surface-hover);}
+.content-hit strong{display:block;font-size:14px;line-height:1.5;}
+/* 片段要能換行讀完,但最多三行 —— 面板不是閱讀器,點進去才是。 */
+.content-snip{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;
+  line-clamp:3;overflow:hidden;margin-top:3px;font-size:13px;line-height:1.6;
+  color:var(--dim);font-weight:400;white-space:pre-wrap;overflow-wrap:anywhere;}
+.content-snip mark{background:color-mix(in oklab,var(--amber) 42%,transparent);
+  color:inherit;border-radius:3px;padding:0 1px;}
+.content-meta{display:flex;flex-direction:column;align-items:flex-end;gap:2px;
+  font-size:12px;line-height:1.5;color:var(--faint);white-space:nowrap;}
+.content-meta small{font-variant-numeric:tabular-nums;}
+.pill-note{background:var(--panel-2);color:var(--dim);font-size:11px;
+  font-weight:400;vertical-align:middle;}
+.content-gaps{margin:4px 10px 8px;font-size:12px;line-height:1.6;color:var(--warning);}
+
+/* 捲到命中訊息時的短暫標記 —— 動的是外框不是背景:背景色在三個主題裡都已經
+   被回合/角色用掉了,再疊一層會讓人分不清「被標到」與「被選取」。 */
+.turn.card-hit{outline:2px solid var(--amber);outline-offset:4px;border-radius:6px;
+  transition:outline-color var(--duration-slow) var(--ease-standard);}
+@media (prefers-reduced-motion:reduce){
+  .turn.card-hit{transition:none;}
+}
+
+/* ── P1-2 已封存清單(工單 #30)────────────────────────────────────
+   側欄底部,預設收合。用原生 <details> 而不是自刻開合:鍵盤操作、螢幕閱讀器
+   的展開狀態、prefers-reduced-motion 都由瀏覽器處理好了,自刻只會少做。 */
+.archived-box{flex:none;border-top:1px solid var(--line);background:var(--panel);}
+.archived-summary{display:flex;align-items:center;gap:6px;padding:10px 16px;
+  font-size:13px;line-height:1.6;color:var(--dim);cursor:pointer;user-select:none;}
+.archived-summary:hover{background:var(--surface-hover);}
+.archived-summary:focus-visible{background:var(--surface-hover);}
+.archived-count{color:var(--faint);font-variant-numeric:tabular-nums;}
+.archived-tools{display:flex;justify-content:flex-end;padding:0 10px;}
+.archived-list{max-height:30vh;overflow:auto;padding:0 8px 8px;}
+.archived-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;
+  align-items:center;padding:7px 8px;border-radius:var(--field-radius);}
+.archived-row:hover{background:var(--surface-hover);}
+.archived-text{display:flex;flex-direction:column;min-width:0;}
+.archived-text strong{font-size:13px;line-height:1.5;color:var(--text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.archived-text small{font-size:12px;line-height:1.5;color:var(--faint);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.archived-note{margin:6px 8px;font-size:12px;line-height:1.6;color:var(--dim);}
+.archived-bad{color:var(--danger);}
+.archived-gaps{color:var(--faint);}
+
+/* ── P1-3 用量拆分面板(工單 #30)──────────────────────────────────
+   趨勢圖是純 CSS 長條,沒有圖表庫:7 根柱子不值得一個 100 KB 的相依,而且
+   console 可能離線跑。柱子用 --accent-2(連結藍)而不是 accent(紅)——
+   accent 在 console 是「執行中/需要你」的語意燈,用量不是狀態。 */
+.usage-panel{width:min(620px,94vw);max-height:84dvh;padding:0;border:1px solid var(--line);
+  border-radius:var(--dialog-radius);background:var(--panel);color:var(--text);
+  box-shadow:var(--shadow-4);overflow:hidden;}
+.usage-panel::backdrop{background:rgba(0,0,0,.42);}
+.usage-head{display:flex;align-items:center;gap:8px;padding:12px 16px;
+  border-bottom:1px solid var(--line);}
+.usage-head h2{flex:1;margin:0;font-size:15px;line-height:1.5;}
+.usage-body{padding:4px 16px 16px;overflow:auto;max-height:calc(84dvh - 52px);}
+.usage-body section{margin-top:16px;}
+.usage-body h3{margin:0 0 8px;font-size:12px;line-height:1.5;font-weight:700;
+  letter-spacing:.06em;color:var(--faint);text-transform:uppercase;}
+.usage-empty{margin:0;font-size:13px;line-height:1.6;color:var(--dim);}
+.usage-bars{display:flex;align-items:flex-end;gap:6px;height:96px;}
+.usage-bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;
+  align-items:center;gap:4px;height:100%;min-width:0;}
+.usage-bar span{display:block;width:100%;min-height:2px;border-radius:4px 4px 0 0;
+  background:var(--accent-2);}
+/* 沒量的那天畫一條基線而不是什麼都不畫 —— 空白會讓人以為那天被漏掉了。 */
+.usage-bar-empty span{height:2px!important;background:var(--line);}
+.usage-bar small{font-size:11px;line-height:1.4;color:var(--faint);
+  font-variant-numeric:tabular-nums;}
+.usage-table{width:100%;border-collapse:collapse;font-size:13px;line-height:1.6;}
+.usage-table th{font-weight:400;text-align:start;padding:5px 8px 5px 0;
+  max-width:16em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.usage-table td{padding:5px 0 5px 8px;}
+.usage-meter{width:34%;}
+.usage-meter span{display:block;height:7px;border-radius:9999px;background:var(--accent-2);}
+.usage-num{text-align:end;color:var(--dim);font-variant-numeric:tabular-nums;
+  white-space:nowrap;}
+.usage-gaps{margin:18px 0 0;padding-top:10px;border-top:1px solid var(--line);
+  font-size:12px;line-height:1.7;color:var(--faint);}
+
+/* ── P1-4 highlight.js 類別 → console 語意色(工單 #30)──────────────
+   刻意**不收** highlight.js 的上游 theme CSS:那些主題自帶背景與字色,會與
+   console 的三個主題打架。這裡只把 `.hljs-*` 對到上面每個主題各自定義的
+   `--code-*`,所以切主題時程式碼框整塊跟著走,不會出現「深色主題配淺色
+   程式碼框」這種錯配。
+   `.hljs` 自己不設 background/color —— 框的底與基礎字色本來就是 .md-pre 的,
+   上色只是在既有文字上加前景色。 */
+.hljs{background:transparent;color:inherit;}
+.hljs-comment,.hljs-quote{color:var(--code-com);font-style:italic;}
+.hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-section,
+.hljs-doctag,.hljs-name,.hljs-strong{color:var(--code-key);}
+.hljs-string,.hljs-regexp,.hljs-addition,.hljs-attribute,
+.hljs-meta .hljs-string{color:var(--code-str);}
+.hljs-number,.hljs-symbol,.hljs-bullet,.hljs-link,
+.hljs-selector-attr,.hljs-selector-pseudo{color:var(--code-num);}
+.hljs-title,.hljs-title.function_,.hljs-built_in{color:var(--code-fn);}
+.hljs-type,.hljs-class,.hljs-title.class_,.hljs-params,
+.hljs-template-variable,.hljs-variable{color:var(--code-type);}
+.hljs-meta,.hljs-meta .hljs-keyword,.hljs-tag,.hljs-attr,
+.hljs-selector-id,.hljs-selector-class{color:var(--code-meta);}
+/* diff 區塊沿用檔案狀態那組色(--diff-*),與 changes.js 畫的差異視圖同色
+   —— 同一件事在兩個地方用兩種顏色,讀的人要在腦裡轉一次。 */
+.hljs-addition{color:var(--diff-add);}
+.hljs-deletion{color:var(--diff-del);}
+.hljs-emphasis{font-style:italic;}
+.hljs-strong{font-weight:700;}
+
+/* ── P2-1 資料夾分組(工單 #30)────────────────────────────────────
+   群組標頭與列完全沿用「依工具」那套(.prov-group/.prov-head/.session-row)——
+   換的只是群組的身分,不是版面。新畫一套的話,兩個檢視會慢慢長歪。 */
+.folder-del{margin-inline-start:6px;border:0;background:transparent;color:var(--faint);
+  font-size:15px;line-height:1;padding:2px 5px;border-radius:var(--btn-radius);cursor:pointer;}
+.folder-del:hover,.folder-del:focus-visible{background:var(--surface-hover);color:var(--danger);}
+.folder-list{display:flex;flex-direction:column;gap:2px;margin:10px 0 14px;}
+.folder-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;
+  width:100%;text-align:start;padding:9px 10px;border:1px solid transparent;
+  border-radius:var(--field-radius);background:transparent;color:inherit;
+  font:inherit;cursor:pointer;}
+.folder-row:hover,.folder-row:focus-visible{background:var(--surface-hover);}
+/* 目前所在的資料夾用邊框標,不用底色:底色在這個對話框裡已經是 hover 的語意,
+   兩個疊在一起會分不清「我正在指的」與「它現在在的」。 */
+.folder-row.on{border-color:var(--accent);}
+.folder-name{font-size:14px;line-height:1.5;}
+.folder-row small{font-size:12px;line-height:1.5;color:var(--faint);
+  overflow-wrap:anywhere;}
+
+/* ── P2-3 Prompt 快捷庫(工單 #30)────────────────────────────────────
+   選單浮在 composer 之上,所以它蓋住的是卡片流的最底一點點,不是輸入框本身
+   —— 使用者打 "/" 之後還看得見自己打了什麼。 */
+.tpl-menu{position:absolute;left:12px;right:12px;bottom:100%;margin-bottom:6px;
+  max-height:46vh;overflow:auto;z-index:30;
+  background:var(--panel);border:1px solid var(--line);
+  border-radius:var(--dialog-radius);box-shadow:var(--shadow-2);padding:6px;}
+.tpl-row{display:flex;flex-direction:column;align-items:flex-start;gap:2px;
+  width:100%;text-align:start;padding:8px 10px;border:0;border-radius:var(--field-radius);
+  background:transparent;color:inherit;font:inherit;cursor:pointer;}
+.tpl-row:hover{background:var(--surface-hover);}
+/* 鍵盤選取用 accentSurface(與 ⌘K 面板的 .pal-item.sel 同一個語彙),
+   滑鼠 hover 用 surface-hover —— 兩者要分得開,不然 ↑↓ 選到哪看不出來。 */
+.tpl-row.sel{background:var(--surface-selected);}
+.tpl-row strong{font-size:14px;line-height:1.5;}
+.tpl-row small{font-size:12px;line-height:1.5;color:var(--dim);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;}
+.tpl-empty{margin:8px 10px;font-size:13px;line-height:1.6;color:var(--dim);}
+.tpl-manage-link{display:block;width:100%;margin-top:4px;padding:8px 10px;
+  border:0;border-top:1px solid var(--line);background:transparent;
+  color:var(--accent-2);font:inherit;font-size:13px;text-align:start;cursor:pointer;}
+.tpl-manage-link:hover,.tpl-manage-link:focus-visible{background:var(--surface-hover);}
+.tpl-manage-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;
+  align-items:center;padding:7px 8px;border-radius:var(--field-radius);}
+.tpl-manage-row:hover{background:var(--surface-hover);}
+.tpl-form{display:flex;flex-direction:column;gap:8px;margin-top:16px;
+  padding-top:14px;border-top:1px solid var(--line);}
+.tpl-form input,.tpl-form textarea{padding:8px;border:1px solid var(--line);
+  border-radius:var(--field-radius);background:var(--panel-2);color:var(--text);
+  font:inherit;}
+.tpl-form textarea{font-family:var(--mono);font-size:13px;line-height:1.7;resize:vertical;}
+
+/* ── P3-1 已配對裝置／憑證(工單 #30)──────────────────────────────
+   自己那一列刻意**長得不一樣**(左側一道 accent 條 + 不同底):撤銷是不可逆
+   的,而「哪一列是我自己」是這個面板上唯一一個按錯就會把自己鎖在外面的
+   資訊,不能只靠一枚小標籤。
+   顏色全部引語意 token —— 這塊沒有任何新的寫死色。 */
+.dev-note{margin:0 0 12px;font-size:12px;line-height:1.7;color:var(--faint);}
+.dev-row{display:flex;align-items:flex-start;gap:12px;padding:12px 0;
+  border-top:1px solid var(--line);}
+.dev-row:first-of-type{border-top:0;}
+.dev-row-me{padding-inline:10px;border-radius:var(--field-radius);
+  background:var(--surface-sunken);box-shadow:inset 3px 0 0 var(--accent);
+  border-top-color:transparent;}
+.dev-main{flex:1;min-width:0;}
+.dev-name{display:flex;align-items:center;flex-wrap:wrap;gap:6px;
+  font-size:14px;line-height:1.5;font-weight:600;}
+.dev-tag{padding:1px 7px;border-radius:9999px;font-size:11px;line-height:1.6;
+  font-weight:500;color:var(--dim);background:color-mix(in srgb,var(--dim) 14%,transparent);}
+.dev-tag-me{color:var(--accent);background:color-mix(in srgb,var(--accent) 16%,transparent);}
+.dev-meta{margin-top:3px;font-size:12px;line-height:1.7;color:var(--dim);}
+.dev-dot{padding:0 6px;color:var(--faint);}
+.dev-id{margin-top:2px;font-family:var(--mono);font-size:11px;line-height:1.6;
+  color:var(--faint);}
+.dev-act{flex:none;max-width:min(280px,52%);}
+.dev-revoke{white-space:nowrap;}
+/* 二次確認攤開在列上,不另開一個對話框:後果要與「那一列是誰」同框可見。 */
+.dev-confirm{font-size:12px;line-height:1.7;color:var(--text);}
+.dev-confirm p{margin:0 0 8px;}
+.dev-confirm strong{color:var(--danger);}
+.dev-confirm-acts{display:flex;flex-wrap:wrap;gap:8px;}
+
+/* ── P3-2 語音輸入(工單 #30)────────────────────────────────────────
+   錄音中一定要在畫面上看得出來(紅點 + 常駐的語音列),不能只有按鈕變色 ——
+   「以為已經停了但其實還在聽」在一台控制整台電腦的面板上不是小事。
+   閃爍遵守 prefers-reduced-motion:關掉動畫後改用不透明度把點留在那裡,
+   而不是整個消失(狀態不能只靠動畫表達)。 */
+.voice-bar{display:flex;align-items:center;gap:8px;margin:0 12px 6px;
+  padding:6px 10px;border-radius:var(--field-radius);
+  border:1px solid color-mix(in srgb,var(--danger) 36%,var(--line));
+  background:color-mix(in srgb,var(--danger) 7%,var(--surface));}
+.voice-dot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--danger);
+  animation:voice-pulse 1.3s var(--ease-standard) infinite;}
+@keyframes voice-pulse{0%,100%{opacity:1;}50%{opacity:.25;}}
+@media (prefers-reduced-motion:reduce){.voice-dot{animation:none;opacity:.9;}}
+.voice-state{flex:none;font-size:12px;line-height:1.5;font-weight:600;color:var(--text);}
+.voice-interim{flex:1;min-width:0;font-size:12px;line-height:1.5;color:var(--dim);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.voice-lang{flex:none;padding:2px 8px;font-size:11px;line-height:1.6;font-weight:700;
+  letter-spacing:.04em;}
+.voice-bar #voice-stop{flex:none;padding:2px 8px;font-size:12px;line-height:1.6;}
+/* 錄音中的麥克風鈕:底色跟著語音列走,讓兩者看起來是同一件事。 */
+.mic-on{color:var(--danger);background:color-mix(in srgb,var(--danger) 14%,transparent);}
+
+/* ── P3-3 圖表與數學式(工單 #30)──────────────────────────────────
+   圖畫出來之後原始碼**收起來但不丟掉**(.md-code-folded),右上角那顆
+   「原始碼」把它叫回來 —— 圖畫錯的時候,能看到原始碼才找得出哪裡錯。 */
+.md-diagram{position:relative;margin:8px 0;padding:12px 10px;overflow-x:auto;
+  border:1px solid var(--line);border-radius:var(--field-radius);
+  background:var(--surface);}
+.md-diagram svg{display:block;max-width:100%;height:auto;margin:0 auto;}
+.md-diagram-src{position:absolute;top:6px;inset-inline-end:6px;padding:1px 8px;
+  border:1px solid var(--line);border-radius:9999px;font-size:11px;line-height:1.6;
+  color:var(--dim);background:var(--panel);cursor:pointer;opacity:.55;
+  transition:opacity var(--duration-base) var(--ease-standard);}
+.md-diagram:hover .md-diagram-src,.md-diagram-src:focus-visible{opacity:1;}
+.md-code-folded{display:none;}
+/* 數學式:行內的跟著行高走;顯示模式的自己一行,而且**自己可以橫捲** ——
+   長公式撐爆版面會讓整個卡片流橫捲,那是最難回復的一種版面壞掉。 */
+.md-math{font-size:1em;}
+.md-math-block{display:block;margin:10px 0;overflow-x:auto;overflow-y:hidden;}
+.md-math-block .katex-display{margin:0;}
+
+/* ── 語音輸入的事前同意框(工單 #30 P3-2 追補)──────────────────────
+   這個框的工作是「把後果講清楚」,所以它的清單要像條款一樣讀得下去:
+   行高放寬、重點用語意色,不要擠成一團讓人直接按過去。 */
+.voice-consent-body p{margin:0 0 10px;font-size:13px;line-height:1.75;}
+.voice-consent-body ul{margin:0 0 12px;padding-inline-start:20px;
+  font-size:13px;line-height:1.75;}
+.voice-consent-body li{margin:0 0 4px;}
+.voice-consent-body strong{color:var(--amber);}
+.voice-consent-body .dev-note{margin-bottom:14px;}
+/* 同意列不是一台裝置,不要讓它看起來像可以撤銷的憑證。 */
+.dev-voice{border-top:1px solid var(--line);margin-top:4px;}

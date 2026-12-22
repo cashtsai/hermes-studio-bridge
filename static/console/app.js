@@ -318,6 +318,7 @@ async function loadSessions(resetOrder = false) {
       } else if (canUse("follow") && !state.stopStream) subscribeCards(state.current, state.view);
     }
     renderSessions();
+    autoAssignFolders();   // 新 session 落進 workdir 對得上的資料夾
     renderHome();
     renderAwaiting();
     renderApproval();
@@ -376,22 +377,208 @@ function stickyRank(s, now) {
   return raw;
 }
 
-// 釘選:存 localStorage,置頂於所屬 provider 群組。手機沒有「釘選」概念,這是
-// 桌面大螢幕的便利——常盯的那幾條固定在上面,不被其他列推走。
+// 釘選:置頂於所屬 provider 群組。手機沒有「釘選」概念,這是桌面大螢幕的
+// 便利——常盯的那幾條固定在上面,不被其他列推走。
+//
+// ⚠️ 2026-12-22(工單 #30 P2-2):真相從 localStorage **搬到伺服器**
+//(`/app/v2/console/prefs`)。以前換一台電腦、換個瀏覽器、清一次快取就全沒了。
+//
+// localStorage **留著當本機快取**,不是備份:
+//   ‧ 開頁的第一幀就要畫對 —— 等伺服器回來才畫會看到釘選列「跳一下」。
+//   ‧ 遠端(relay/console-remote)授權**讀不到也寫不到** prefs 端點
+//     (`_console_remote_allowed` 的白名單不含它,這是刻意的:借來的瀏覽器
+//     不該改主機的偏好)。那種情況下 localStorage 就是唯一的真相,功能照舊
+//     只是不跨裝置 —— 比整個不能釘好。
 const PIN_KEY = "pocket-console-pins";
 let pinnedIds = null;
+let prefsReady = false;        // 伺服器那份是否已經接手
 function pins() {
   if (pinnedIds) return pinnedIds;
   try { pinnedIds = new Set(JSON.parse(localStorage.getItem(PIN_KEY)) || []); }
   catch (_) { pinnedIds = new Set(); }
   return pinnedIds;
 }
+function cachePins() {
+  try { localStorage.setItem(PIN_KEY, JSON.stringify(Array.from(pins()))); }
+  catch (_) {}
+}
 function isPinned(id) { return pins().has(id); }
 function togglePin(id) {
   const p = pins();
   if (p.has(id)) p.delete(id); else p.add(id);
-  try { localStorage.setItem(PIN_KEY, JSON.stringify(Array.from(p))); } catch (_) {}
+  cachePins();
+  renderSessions();            // 先畫,不等網路 —— 釘選要「按下去就動」
+  void savePrefs({pins: Array.from(p)});
+}
+
+// ── 伺服器端偏好(P2-1 資料夾 / P2-2 釘選 / P2-3 Prompt 模板)──────────
+// 一份檔、一支讀、一支寫。三個各開一套的下場是三份幾乎一樣的讀寫程式碼。
+const prefs = {folders: [], assignments: {}, templates: [], limits: {}};
+async function loadPrefs() {
+  try {
+    const d = await apiJSON("/app/v2/console/prefs", {cache: "no-store"});
+    prefs.folders = Array.isArray(d.folders) ? d.folders : [];
+    prefs.assignments = (d.assignments && typeof d.assignments === "object") ? d.assignments : {};
+    prefs.templates = Array.isArray(d.templates) ? d.templates : [];
+    prefs.limits = d.limits || {};
+    // 伺服器那份是真相 —— 但只在**真的拿到**之後才接手。拿不到就繼續用
+    // 本機快取那份,不要把使用者既有的釘選清成空的。
+    pinnedIds = new Set(Array.isArray(d.pins) ? d.pins : []);
+    prefsReady = true;
+    cachePins();
+    renderSessions();
+    autoAssignFolders();   // 開頁時清單可能已經先到了,這裡補跑一次
+  } catch (err) {
+    // 403 = 遠端授權讀不到 prefs(預期中,見上面的註解);其餘才算意外。
+    if (err.status !== 401 && err.status !== 403) reportConsoleError("loadPrefs", err);
+  }
+}
+async function savePrefs(patch) {
+  if (!prefsReady) return;     // 沒接手過就不要往上寫,免得拿本機快取蓋掉主機
+  try {
+    await apiJSON("/app/v2/console/prefs", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(patch),
+    });
+  } catch (err) {
+    if (err.status === 401 || err.status === 403) return;
+    // 寫失敗要講 —— 使用者以為釘好了、換台電腦卻沒有,比當場報錯更難查。
+    toast("偏好存到主機失敗（這台電腦上仍然有效）", true);
+    reportConsoleError("savePrefs", err);
+  }
+}
+
+
+// ── P2-1 資料夾/專案分組(工單 #30,2026-12-22)────────────────────────
+//
+// 資料夾是 **console 自己的分組**,不是主機上的目錄:它只回答「把常一起看的
+// 會話放在一起」。`workdir` 只拿來**猜**新 session 該落在哪一格 —— 所以
+// bridge 那邊刻意不驗證這條路徑存不存在(驗了就等於拿偏好檔去探測主機檔案
+// 系統,而那支端點的授權等級不該有那個能力)。
+//
+// 分組方式本身(依工具/依資料夾)存 localStorage 而**不是**伺服器:那是
+// 「這個螢幕現在想怎麼看」,不是跨裝置的資產。釘選/資料夾/模板才是資產。
+const GROUP_KEY = "pocket-console-group";
+const FOLDER_UNASSIGNED = "folder:";
+function groupMode() {
+  try { return localStorage.getItem(GROUP_KEY) === "folder" ? "folder" : "provider"; }
+  catch (_) { return "provider"; }
+}
+function setGroupMode(mode) {
+  try { localStorage.setItem(GROUP_KEY, mode); } catch (_) {}
+  $("sess-groups").querySelectorAll(".sf-chip").forEach((n) =>
+    n.classList.toggle("active", n.dataset.group === mode));
+  const el = $("session-list");
+  el._provGroups = null; el.innerHTML = "";   // 換分組 = 換群組身分,整組重建
   renderSessions();
+}
+function folderOf(s) {
+  return prefs.assignments[s.id] ? "folder:" + prefs.assignments[s.id] : FOLDER_UNASSIGNED;
+}
+function folderName(id) {
+  return prefs.folders.find(f => f.id === id)?.name || "";
+}
+
+// 新 session 自動落到對的資料夾(交辦單:「資料夾預設值由新 session 繼承」)。
+// 比對 workdir **正規化後**的字串:同一個專案在不同列上可能一個帶結尾斜線、
+// 一個不帶,不正規化就會各自落在不同格(而且使用者看不出為什麼)。
+function normDir(p) { return String(p || "").replace(/\/+$/, "").toLowerCase(); }
+function autoAssignFolders() {
+  if (!prefsReady || !prefs.folders.length) return;
+  const byDir = new Map(prefs.folders.filter(f => f.workdir)
+    .map(f => [normDir(f.workdir), f.id]));
+  if (!byDir.size) return;
+  const patch = {};
+  for (const s of state.sessions) {
+    if (prefs.assignments[s.id]) continue;        // 使用者手動放過的不碰
+    const fid = byDir.get(normDir(s.meta?.workdir));
+    if (fid) patch[s.id] = fid;
+  }
+  if (!Object.keys(patch).length) return;
+  Object.assign(prefs.assignments, patch);
+  void savePrefs({assignments: prefs.assignments});
+  renderSessions();
+}
+
+function assignFolder(sessionId, folderId) {
+  if (folderId) prefs.assignments[sessionId] = folderId;
+  else delete prefs.assignments[sessionId];
+  void savePrefs({assignments: prefs.assignments});
+  if (groupMode() === "folder") {
+    const el = $("session-list");
+    el._provGroups = null; el.innerHTML = "";    // 列換了群組 → 重建
+  }
+  renderSessions();
+}
+
+async function createFolder(name, workdir) {
+  const clean = String(name || "").trim();
+  if (!clean) return null;
+  const max = prefs.limits.folders || 100;
+  if (prefs.folders.length >= max) { toast("資料夾已達上限 " + max + " 個", true); return null; }
+  // id 用時間戳 + 亂數:名稱可以改、可以重複,id 不行。拿名稱當 id 的話
+  // 改個名字就等於把裡面的 session 全丟出去(assignments 指向舊名)。
+  const id = "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  prefs.folders.push(workdir ? {id, name: clean, workdir} : {id, name: clean});
+  await savePrefs({folders: prefs.folders});
+  return id;
+}
+async function removeFolder(folderId) {
+  prefs.folders = prefs.folders.filter(f => f.id !== folderId);
+  for (const [sid, fid] of Object.entries(prefs.assignments))
+    if (fid === folderId) delete prefs.assignments[sid];
+  // 兩個鍵一起送 —— 分開送的話中間那一瞬間 assignments 會指向已不存在的
+  // 資料夾,而伺服器會把那些分派整批丟掉(它的清洗規則正是如此)。
+  await savePrefs({folders: prefs.folders, assignments: prefs.assignments});
+  const el = $("session-list");
+  el._provGroups = null; el.innerHTML = "";
+  renderSessions();
+}
+
+function openFolderPick(s) {
+  if (!s) return;
+  const dlg = $("folder-pick"), body = $("folder-pick-body");
+  if (!dlg) return;
+  const current = prefs.assignments[s.id] || "";
+  body.replaceChildren();
+  const head = document.createElement("p");
+  head.className = "usage-empty";
+  head.textContent = "「" + (s.title || s.id) + "」要放進哪個資料夾？";
+  body.append(head);
+  const list = document.createElement("div");
+  list.className = "folder-list";
+  const row = (fid, label, note) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "folder-row" + (fid === current ? " on" : "");
+    b.innerHTML = '<span class="folder-name">' + esc(label) + '</span>' +
+      (note ? '<small>' + esc(note) + '</small>' : '');
+    b.addEventListener("click", () => { assignFolder(s.id, fid); dlg.close(); });
+    return b;
+  };
+  list.append(row("", "未分類", current ? "從目前的資料夾移出" : ""));
+  for (const f of prefs.folders) list.append(row(f.id, f.name, f.workdir || ""));
+  body.append(list);
+  const add = document.createElement("button");
+  add.type = "button"; add.className = "btn-ghost";
+  add.textContent = "＋ 新增資料夾並放進去";
+  add.addEventListener("click", async () => {
+    const name = prompt("資料夾名稱");
+    if (!name) return;
+    // 預設用這條 session 的 workdir —— 同一個專案的下一條新 session 就會
+    // 自己落進來(這正是交辦單要的「預設值由新 session 繼承」)。
+    const fid = await createFolder(name, s.meta?.workdir || "");
+    if (fid) { assignFolder(s.id, fid); dlg.close(); }
+  });
+  body.append(add);
+  if (prefs.folders.length) {
+    const manage = document.createElement("p");
+    manage.className = "usage-gaps";
+    manage.textContent = "ⓘ 要刪資料夾:在「依資料夾」檢視下，群組標頭右側有刪除鈕。" +
+      "刪資料夾不會刪對話，只是把它們放回「未分類」。";
+    body.append(manage);
+  }
+  if (!dlg.open) dlg.showModal();
 }
 
 // 清單篩選/搜尋:all=全部、attn=需要我(actionable/needs_input=rank 0)、unread=未讀。
@@ -428,6 +615,12 @@ const PROVIDER_NAV = {
   opencode: { code: "OP", name: "OpenCode" },
 };
 function providerIdentity(provider) {
+  // 群組鍵在「依資料夾」檢視下是 `folder:<id>`(或 `folder:` = 未分類)——
+  // 群組標頭的渲染與 reconciler 完全共用,所以身分也從同一個入口出。
+  if (String(provider || "").startsWith("folder:")) {
+    const id = String(provider).slice(7);
+    return { code: id ? "▣" : "—", name: id ? (folderName(id) || "（已刪除）") : "未分類" };
+  }
   const key = provider === "cc2" ? "claude_code" : provider;
   return Object.hasOwn(PROVIDER_NAV, key) ? PROVIDER_NAV[key]
     : { code: "?", name: String(provider || "未知來源") };
@@ -474,6 +667,14 @@ function bindSessionListClicks(el) {
         c.classList.toggle("active", (c.dataset.filter || "all") === "all"));
       renderSessions(); return;
     }
+    const del = ev.target.closest(".folder-del");  // 群組標頭上的刪資料夾鈕
+    if (del && el.contains(del)) {
+      ev.preventDefault(); ev.stopPropagation();
+      const fid = del.dataset.folder;
+      if (confirm("刪除資料夾「" + (folderName(fid) || fid) + "」？\n" +
+                  "對話不會被刪除，只會回到「未分類」。")) void removeFolder(fid);
+      return;
+    }
     const pin = ev.target.closest(".sess-pin");   // 釘選鈕也是 .session-row 的兄弟,先攔
     if (pin && el.contains(pin)) { ev.preventDefault(); ev.stopPropagation(); togglePin(pin.dataset.id); return; }
     const btn = ev.target.closest(".sess");   // ops 選單鈕是 .session-row 的兄弟,不在 .sess 內 → 不會誤觸
@@ -513,12 +714,22 @@ function renderSessions() {
   // FLIP 前置:記住每列現在的位置,重畫後只對「真的移動了」的列補一段位移動畫。
   const oldTops = new Map(Array.from(el.querySelectorAll(".session-row"),
     (n) => [n.dataset.id, n.getBoundingClientRect().top]));
-  const byProv = filtering ? new Map()
+  const folders = groupMode() === "folder";
+  // 固定的空群組只在「依工具」檢視下預置(四個常駐工具,空的也要看得到)。
+  // 依資料夾時不預置空資料夾 —— 一個沒有任何會話的資料夾在清單上只是噪音,
+  // 它仍然存在(指派對話框裡找得到),只是不佔一格。
+  const byProv = filtering || folders ? new Map()
     : new Map(["hermes", "claude_code", "codex", "gemini"].map(p => [p, []]));
   for (const s of visible) {
-    const p = s.provider === "cc2" ? "claude_code" : s.provider;
+    const p = folders ? folderOf(s)
+      : (s.provider === "cc2" ? "claude_code" : s.provider);
     if (!byProv.has(p)) byProv.set(p, []);
     byProv.get(p).push(s);
+  }
+  if (folders) {
+    // 未分類排最後 —— 它是「還沒整理的那堆」,不該擋在整理好的前面。
+    const rest = byProv.get(FOLDER_UNASSIGNED);
+    if (rest) { byProv.delete(FOLDER_UNASSIGNED); byProv.set(FOLDER_UNASSIGNED, rest); }
   }
   const now = Date.now();
   for (const rows of byProv.values()) sortSessions(rows, now);
@@ -577,10 +788,16 @@ function reconcileSessionList(el, byProv) {
     // 群組標頭(降級態)
     const dim = state.degraded.includes(prov) || (prov === "claude_code" && state.degraded.includes("cc2"));
     const provider = providerIdentity(prov);
+    // 依資料夾檢視時,真的資料夾(不是「未分類」)標頭帶一顆刪除鈕。
+    // 刪資料夾**不刪對話** —— 文案要講,否則沒人敢按。
+    const folderId = prov.startsWith("folder:") ? prov.slice(7) : "";
     const headHTML = '<span class="prov-code" aria-hidden="true">' + esc(provider.code) +
       '</span><span class="prov-name">' + esc(provider.name) + '</span>' +
       '<span class="prov-count" aria-label="' + rows.length + ' 個對話">' + rows.length + '</span>' +
-      (dim ? '<span class="prov-warning" role="img" aria-label="連線異常，清單可能不完整" title="連線異常，清單可能不完整">⚠</span>' : "");
+      (dim ? '<span class="prov-warning" role="img" aria-label="連線異常，清單可能不完整" title="連線異常，清單可能不完整">⚠</span>' : "") +
+      (folderId ? '<button type="button" class="folder-del" data-folder="' + esc(folderId) +
+        '" title="刪除這個資料夾（不會刪對話，裡面的會話會回到「未分類」）"' +
+        ' aria-label="刪除資料夾">×</button>' : "");
     const headCls = "prov-head" + (dim ? " degraded" : "");
     if (g._head.className !== headCls) g._head.className = headCls;
     if (g._head._sig !== headHTML) { g._head.innerHTML = headHTML; g._head._sig = headHTML; }
@@ -736,8 +953,11 @@ function renderHome() {
   if (q) {
     rows("home-results", state.sessions.filter(s => workMatches(s, q)),
       ready && !partial ? "沒有符合的工作" : "尚無符合的可用資料");
+    contentSearchQuery(q, () => renderHome());
+    $("home-content").classList.toggle("hidden", !renderContentHits("home-content"));
     return;
   }
+  $("home-content").classList.add("hidden");
   const recent = state.sessions.filter(s => activityTime(s.last_event_at))
     .sort((a,b) => activityTime(b.last_event_at) - activityTime(a.last_event_at));
   rows("recent-list", recent.slice(0, 5), ready && !partial ? "尚無可確認的活動時間" : "尚無最近活動資料");
@@ -897,6 +1117,7 @@ async function loadCardSnapshot(id, view, delay = 1000) {
     if (snap.status && snap.status.phase) updateStatusChip(snap.status.phase, snap.status);
     confirmEcho(id, state.cards);
     state.snapshotView = view;
+    consumeCardJump();        // 從搜尋命中點進來的:捲到那則訊息
     window.PocketSessionOps?.scheduleRead();
     if (canUse("follow")) subscribeCards(id, view);
     else setStreamHealth("對話快照");
@@ -1519,6 +1740,64 @@ function proseHtml(c, text) {
   return md.renderText(text);
 }
 
+
+// ─────────── P1-4:程式碼語法上色(工單 #30,2026-12-22)───────────
+//
+// highlight.js **收進 repo**(static/console/highlight.min.js,BSD-3-Clause,
+// 來源與 SHA 見 highlight-LICENSE.txt),不掛 CDN:
+//   ‧ Console 經 relay 服務,CSP 的 script-src 鎖 'self' —— CDN 本來就被擋。
+//   ‧ Console 可能在離線/內網開(同一個理由讓 JetBrainsMono 也收進來了)。
+//
+// **惰性載入**:127 KB 不該在每次開頁時付,只有真的出現程式碼區塊才去拉。
+// 失敗就安靜留在純文字 —— md.js 吐的本來就是 esc 過的可讀文字,上色是加分項
+// 不是顯示前提,所以這裡刻意不報錯、不擋畫面。
+//
+// 主題不收 highlight.js 的 theme CSS,改在 style.css 把 .hljs-* 對到 console
+// 自己的語意 token —— 收上游主題反而會與三個主題打架。
+let hljsLoad = null;
+function loadHighlighter() {
+  if (window.hljs) return Promise.resolve(window.hljs);
+  if (hljsLoad) return hljsLoad;
+  hljsLoad = new Promise((resolve) => {
+    const tag = document.createElement("script");
+    tag.src = "/console/static/highlight.min.js";
+    tag.async = true;
+    tag.addEventListener("load", () => resolve(window.hljs || null));
+    // 載不到(離線第一次 / 檔案被擋)→ 回 null,不是 reject:呼叫端不該為了
+    // 「上色失敗」寫一條錯誤處理路徑,它本來就該什麼都不做。
+    tag.addEventListener("error", () => resolve(null));
+    document.head.appendChild(tag);
+  });
+  return hljsLoad;
+}
+
+// 掃 root 底下還沒上色的程式碼區塊並上色。重入安全:上過色的帶
+// `data-hl` 標記,renderCards 的 keyed diff 重用節點時不會重複上色
+//(重複上色會把 hljs 自己產生的 <span> 當成原始碼再解析一次)。
+async function highlightCode(root) {
+  const pending = (root || document).querySelectorAll(
+    'pre.md-pre > code[class^="language-"]:not([data-hl])');
+  if (!pending.length) return;
+  const hljs = await loadHighlighter();
+  if (!hljs) return;
+  for (const el of pending) {
+    if (el.dataset.hl) continue;          // await 期間可能已被別輪處理掉
+    el.dataset.hl = "1";
+    const lang = (el.className.match(/language-([\w+#.-]+)/) || [])[1];
+    // 不認得的語言(例如 ```mermaid)→ 留純文字。hljs 的 auto-detect 在
+    // 短片段上常猜錯,猜錯的上色比沒上色更誤導,所以**不開** auto。
+    if (!lang || !hljs.getLanguage(lang)) continue;
+    try {
+      el.innerHTML = hljs.highlight(el.textContent, {language: lang,
+                                                     ignoreIllegals: true}).value;
+      el.classList.add("hljs");
+    } catch (err) {
+      reportConsoleError("highlightCode", err);   // 上色炸了不准吃掉原文
+      el.textContent = el.textContent;            // 保底:原文原樣留著
+    }
+  }
+}
+
 function fmtBytes(n) {
   if (!Number.isFinite(n) || n <= 0) return "";
   if (n < 1024) return n + " B";
@@ -1693,6 +1972,7 @@ function applyTheme(id) {
   }
   const btn = $("theme-btn");
   if (btn) btn.title = "主題:" + THEME_LABEL[t] + "（點擊切換，同 App 的三個主題）";
+  remermaidForTheme();    // 已畫出來的 mermaid 圖跟著換主題(P3-3)
 }
 
 function cycleTheme() {
@@ -1810,6 +2090,9 @@ function renderCards(prepending = false) {
       // 串流 delta 走尾塊快修;結構變了(新卡、分段、visual)才整回合重建。
       if (!patchStreamingTail(turn, node)) renderTurnContent(turn, node);
       node._cards = turn.cards;
+      // 內容重建了 → 數學式要重算。記號掛在 .turn 的 dataset 上,而 innerHTML
+      // 重建只換掉子節點、不會動 dataset,不清就等於這個回合從此沒有數學式。
+      delete node.dataset.math;
     }
     if (node !== cursor) el.insertBefore(node, cursor);
     cursor = node.nextElementSibling;
@@ -1830,6 +2113,9 @@ function renderCards(prepending = false) {
   else if (prepending) el.scrollTop = oldTop + el.scrollHeight - oldHeight;
   cardScroll.top = el.scrollTop; // Our anchor correction is not a reader gesture.
   hydrateCardMedia();
+  void highlightCode($("cards"));   // 程式碼上色:惰性、失敗就留純文字
+  void renderDiagrams($("cards"));  // ```mermaid → SVG(P3-3):惰性、失敗就留原始碼
+  void renderMath($("cards"));      // $…$ → KaTeX(P3-3):惰性、失敗就留原文
   window.PocketSessionOps?.scheduleRead();
 }
 
@@ -2123,6 +2409,16 @@ function setConn(ok, text) {
   $("conn").className = "conn " + (ok ? "ok" : "bad");
   $("conn-text").textContent = text;
 }
+// 顯示用的截斷:按 **code point**,而且被截到了就留省略號。
+// 為什麼不直接 `.slice(0, n)` —— 那是按 UTF-16 code unit 切,emoji 與
+// surrogate pair 會被切成半個字(畫面出現 ``);而沒有省略號的話,使用者
+// 看不出來是「被截斷」還是「本來就這麼短」。`tail` 給檔名之類不該帶省略號的
+// 場合用。
+function clipText(value, max, tail = "…") {
+  const cps = Array.from(String(value == null ? "" : value));
+  return cps.length > max ? cps.slice(0, Math.max(0, max - tail.length)).join("") + tail
+    : cps.join("");
+}
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function toast(msg, error = false) {
@@ -2179,6 +2475,12 @@ function wire() {
   $("cards").addEventListener("click", (e) => {
     const report = e.target.closest("[data-report-ref]");
     if (report) { void window.PocketReports?.open(state.current, report.dataset.reportRef); return; }
+    const srcBtn = e.target.closest(".md-diagram-src");
+    if (srcBtn) {          // 圖表的「原始碼」:折疊的是原本那個 .md-code 區塊
+      const box = srcBtn.closest(".md-diagram")?.nextElementSibling;
+      if (box?.classList.contains("md-code")) box.classList.toggle("md-code-folded");
+      return;
+    }
     const copy = e.target.closest(".md-copy");
     if (copy) {
       const code = copy.closest(".md-code")?.querySelector("code");
@@ -2228,6 +2530,12 @@ function wire() {
       c.classList.toggle("active", c === chip));
     renderSessions();
   });
+  $("sess-groups")?.addEventListener("click", (e) => {
+    const chip = e.target.closest(".sf-chip");
+    if (chip) setGroupMode(chip.dataset.group === "folder" ? "folder" : "provider");
+  });
+  setGroupMode(groupMode());        // 還原上次的分組方式(chip 的 active 也要對)
+  $("folder-pick-close")?.addEventListener("click", () => $("folder-pick").close());
   $("sc-close").addEventListener("click", hideShortcuts);
   $("shortcuts").addEventListener("click", (e) => { if (e.target.id === "shortcuts") hideShortcuts(); });
   $("awaiting").addEventListener("click", jumpToAwaiting);
@@ -2263,6 +2571,7 @@ function wire() {
       if (!d.pending) { d.notice = ""; $("delivery").classList.add("hidden"); }
     }
     autosize();
+    if (tplOpen) tplRender();        // 打字即時過濾;移出那一行就自己收起來
   });
   $("check-delivery").addEventListener("click", checkDelivery);
   $("retry-delivery").addEventListener("click", retryDelivery);
@@ -2272,12 +2581,263 @@ function wire() {
       finishInput(id, d, "");
   });
   $("input").addEventListener("keydown", (e) => {
+    // 模板選單開著時先吃掉導航鍵 —— 不先攔的話 Enter 會直接把 "/" 送出去。
+    if (tplOpen && !imeKey(e)) {
+      if (e.key === "Escape") { e.preventDefault(); tplClose(); return; }
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (tplRows.length) {
+          tplIndex = (tplIndex + (e.key === "ArrowDown" ? 1 : tplRows.length - 1)) % tplRows.length;
+          tplRender();
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey && tplRows[tplIndex]) {
+        e.preventDefault(); tplApply(tplRows[tplIndex]); return;
+      }
+    }
+    // Tab 在佔位符之間跳。找不到下一個就讓 Tab 照常移動焦點 —— 把 Tab 永遠
+    // 吃掉等於讓鍵盤使用者被困在輸入框裡。
+    if (!tplOpen && e.key === "Tab" && !e.shiftKey && tplNextPlaceholder()) {
+      e.preventDefault(); return;
+    }
     if (!imeKey(e) && !e.shiftKey && !e.altKey && e.key === "Enter") {
-      e.preventDefault(); if (!e.repeat) sendInput($("input").value);
+      e.preventDefault(); if (!e.repeat) sendInput($("input").value); return;
+    }
+    // "/" 只有在**行首**才叫選單 —— 不然每個路徑、每個日期都會彈一次。
+    if (!imeKey(e) && e.key === "/" && !tplOpen) {
+      const el = $("input");
+      const before = el.value.slice(0, el.selectionStart);
+      if (!before || before.endsWith("\n")) {
+        tplIndex = 0;
+        setTimeout(tplRender, 0);    // 等這個 "/" 真的進到 value 裡再算
+      }
     }
   });
+  $("input").addEventListener("blur", () => setTimeout(tplClose, 120));
+  $("tpl-manage-close")?.addEventListener("click", () => $("tpl-manage").close());
 }
 
+
+
+// ── P2-3 Prompt 快捷庫(工單 #30,2026-12-22)────────────────────────────
+//
+// 輸入框打 `/` 叫出模板選單。`{{變數}}` 是佔位符,插入後游標落在**第一個**上
+// 並選取它 —— 直接打字就蓋掉,Tab 跳下一個。
+//
+// 兩個刻意的限制:
+//   ‧ 只有「`/` 是這一行的第一個字」才叫選單。不然每個路徑(`/Users/you/…`)、
+//     每個日期(`12/22`)都會彈一次。
+//   ‧ 佔位符的語意**完全在前端**。bridge 原樣存著不解讀 —— 它不該懂也不該
+//     改寫使用者的模板內容。
+const PLACEHOLDER_RE = /\{\{[^{}\n]{1,40}\}\}/;
+let tplOpen = false, tplIndex = 0, tplRows = [];
+
+function tplClose() {
+  if (!tplOpen) return;
+  tplOpen = false; tplRows = [];
+  $("tpl-menu").classList.add("hidden");
+  $("tpl-menu").replaceChildren();
+}
+// 游標所在那一行在 `/` 之後打的字 —— 拿來即時過濾。
+function tplQuery() {
+  const el = $("input");
+  const upto = el.value.slice(0, el.selectionStart);
+  const m = /(?:^|\n)\/([^\n]*)$/.exec(upto);
+  return m ? m[1] : null;
+}
+function tplRender() {
+  const q = tplQuery();
+  if (q === null) { tplClose(); return; }
+  const needle = foldSearchText(q);
+  tplRows = prefs.templates.filter(t =>
+    !needle || foldSearchText(t.title).includes(needle) ||
+    foldSearchText(t.body).includes(needle));
+  tplIndex = Math.min(tplIndex, Math.max(0, tplRows.length - 1));
+  const menu = $("tpl-menu");
+  menu.replaceChildren();
+  if (!prefs.templates.length) {
+    const p = document.createElement("p");
+    p.className = "tpl-empty";
+    p.textContent = prefsReady ? "還沒有模板。" : "模板讀取中…";
+    menu.append(p);
+  } else if (!tplRows.length) {
+    const p = document.createElement("p");
+    p.className = "tpl-empty";
+    p.textContent = "沒有符合「" + q + "」的模板。";
+    menu.append(p);
+  }
+  tplRows.forEach((t, i) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.role = "option";
+    b.className = "tpl-row" + (i === tplIndex ? " sel" : "");
+    b.setAttribute("aria-selected", i === tplIndex ? "true" : "false");
+    const title = document.createElement("strong");
+    title.textContent = t.title;
+    const prev = document.createElement("small");
+    prev.textContent = clipText(t.body.replace(/\s+/g, " "), 90);
+    b.append(title, prev);
+    b.addEventListener("mousedown", (e) => {   // mousedown:click 之前焦點就會跑掉
+      e.preventDefault(); tplApply(t);
+    });
+    menu.append(b);
+  });
+  const manage = document.createElement("button");
+  manage.type = "button"; manage.className = "tpl-manage-link";
+  manage.textContent = prefs.templates.length ? "管理模板…" : "＋ 新增第一個模板";
+  manage.addEventListener("mousedown", (e) => { e.preventDefault(); tplClose(); openTplManage(); });
+  menu.append(manage);
+  menu.classList.remove("hidden");
+  tplOpen = true;
+}
+function tplApply(t) {
+  const el = $("input");
+  // 把觸發這次選單的那段(`/` 到游標)換成模板本體 —— 不是整個輸入框:
+  // 使用者可能已經打了前文,`/` 只是在句中另起一行叫出來的。
+  const before = el.value.slice(0, el.selectionStart);
+  const at = Math.max(before.lastIndexOf("\n/"), before.startsWith("/") ? 0 : -1);
+  const head = at <= 0 ? "" : before.slice(0, at + 1);
+  const tail = el.value.slice(el.selectionStart);
+  el.value = head + t.body + tail;
+  tplClose();
+  // 游標落在第一個 {{變數}} 上並**選取**它 —— 直接打字就蓋掉。
+  const m = PLACEHOLDER_RE.exec(t.body);
+  const base = head.length;
+  if (m) el.setSelectionRange(base + m.index, base + m.index + m[0].length);
+  else el.setSelectionRange(base + t.body.length, base + t.body.length);
+  el.focus();
+  autosize();
+  if (state.current) draftFor(state.current).text = el.value;
+}
+// Tab 跳下一個佔位符(從游標之後找;找不到就讓 Tab 照常跳焦點)。
+function tplNextPlaceholder() {
+  const el = $("input");
+  const from = el.selectionEnd;
+  const m = PLACEHOLDER_RE.exec(el.value.slice(from));
+  if (!m) return false;
+  el.setSelectionRange(from + m.index, from + m.index + m[0].length);
+  return true;
+}
+
+function openTplManage() {
+  const dlg = $("tpl-manage"), body = $("tpl-manage-body");
+  if (!dlg) return;
+  const draw = () => {
+    body.replaceChildren();
+    if (!prefsReady) {
+      const p = document.createElement("p");
+      p.className = "usage-empty";
+      p.textContent = "這台電腦目前是借用（遠端）授權，模板存不到主機。";
+      body.append(p);
+    }
+    const list = document.createElement("div");
+    list.className = "folder-list";
+    for (const t of prefs.templates) {
+      const row = document.createElement("div");
+      row.className = "tpl-manage-row";
+      const text = document.createElement("span");
+      text.className = "archived-text";
+      const name = document.createElement("strong");
+      name.textContent = t.title;
+      const prev = document.createElement("small");
+      prev.textContent = clipText(t.body.replace(/\s+/g, " "), 120);
+      text.append(name, prev);
+      const del = document.createElement("button");
+      del.type = "button"; del.className = "icon-btn";
+      del.textContent = "×"; del.title = "刪除這個模板";
+      del.setAttribute("aria-label", "刪除模板 " + t.title);
+      del.addEventListener("click", async () => {
+        prefs.templates = prefs.templates.filter(x => x.id !== t.id);
+        await savePrefs({templates: prefs.templates});
+        draw();
+      });
+      row.append(text, del);
+      list.append(row);
+    }
+    if (!prefs.templates.length) {
+      const p = document.createElement("p");
+      p.className = "usage-empty";
+      p.textContent = "還沒有模板。在輸入框打 / 就能叫出它們。";
+      list.append(p);
+    }
+    body.append(list);
+
+    const form = document.createElement("form");
+    form.className = "tpl-form";
+    const title = document.createElement("input");
+    title.placeholder = "模板名稱"; title.required = true;
+    title.maxLength = 60;
+    const text = document.createElement("textarea");
+    text.placeholder = "內容。用 {{變數}} 當佔位符，插入後游標會落在第一個上面。";
+    text.rows = 4; text.required = true;
+    text.maxLength = prefs.limits.template_body || 4000;
+    const add = document.createElement("button");
+    add.type = "submit"; add.className = "btn btn-primary"; add.textContent = "新增模板";
+    form.append(title, text, add);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const max = prefs.limits.templates || 100;
+      if (prefs.templates.length >= max) { toast("模板已達上限 " + max + " 個", true); return; }
+      // id 與資料夾同理:名稱可以改、可以重複,id 不行。
+      prefs.templates.push({id: "t" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+                            title: title.value.trim(), body: text.value});
+      await savePrefs({templates: prefs.templates});
+      draw();
+    });
+    body.append(form);
+  };
+  draw();
+  if (!dlg.open) dlg.showModal();
+}
+
+// ── P2-4 對話匯出 Markdown(工單 #30)──────────────────────────────────
+//
+// 純前端:材料就是 `state.cards`(已經在手上的那份),不打任何新端點。
+// ⚠️ 誠實面:匯出的是**已載入的範圍**,不是整條歷史 —— 卡片庫有上限、而且
+// 使用者可能還沒往上翻。所以檔案開頭就寫明匯出了幾則、以及「更早的訊息要先
+// 往上翻再匯出」。不寫的話,使用者會以為手上這份是完整備份。
+function exportMarkdown(s) {
+  const cards = orderedCards();
+  if (!cards.length) { toast("這條對話還沒有可匯出的訊息", true); return; }
+  const stamp = new Date();
+  const pad = n => String(n).padStart(2, "0");
+  const lines = [
+    "# " + (s?.title || state.current),
+    "",
+    "- 會話 ID：`" + state.current + "`",
+    "- 主機：" + (state.host || "（未知）"),
+    "- 匯出時間：" + stamp.getFullYear() + "-" + pad(stamp.getMonth() + 1) + "-" +
+      pad(stamp.getDate()) + " " + pad(stamp.getHours()) + ":" + pad(stamp.getMinutes()),
+    "- 範圍：已載入的 " + cards.length + " 則訊息" +
+      (olderCursor ? "（**更早的訊息還沒載入** —— 想要完整歷史，請先在對話頂端" +
+        "按「顯示更早的訊息」把它們讀進來，再匯出一次）" : "（已到對話開頭）"),
+    "",
+    "---",
+    "",
+  ];
+  for (const c of cards) {
+    const who = c.role === "user" ? "我" : (s?.title || "Agent");
+    const when = c.ts ? new Date(activityTime(c.ts)).toLocaleString() : "";
+    lines.push("## " + who + (when ? "　·　" + when : ""));
+    lines.push("");
+    const text = cardText(c);
+    lines.push(text && text.trim() ? text : "_（這則沒有可匯出的文字內容，例如純附件或視覺卡）_");
+    lines.push("");
+  }
+  // 檔名不帶省略號(`…` 在某些檔案系統上是雜訊),但仍按 code point 切。
+  const safe = clipText(String(s?.title || state.current)
+    .replace(/[^\w\u4e00-\u9fff-]+/g, "-").replace(/^-+|-+$/g, ""), 60, "") || "session";
+  const name = safe + "-" + stamp.getFullYear() + pad(stamp.getMonth() + 1) +
+    pad(stamp.getDate()) + ".md";
+  const blob = new Blob([lines.join("\n")], {type: "text/markdown;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  // 不立刻 revoke:部分瀏覽器會在下載真的開始前就把 URL 收掉,檔案變成 0 byte。
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  toast("已匯出 " + cards.length + " 則訊息");
+}
 
 // ───────────────────────── P1:深連結(可加書籤)─────────────────────────
 // #session=<id> —— 把常用的工作釘成書籤,開筆電直接進去;重新整理也不會掉回首頁。
@@ -2401,7 +2961,7 @@ function openPalette() {
   const p = $("palette");
   if (p.classList.contains("hidden")) paletteFocus = document.activeElement;
   p.classList.remove("hidden");
-  const q = $("pal-q"); q.value = ""; renderPalette(""); q.focus();
+  const q = $("pal-q"); q.value = ""; contentSearchReset(); renderPalette(""); q.focus();
 }
 function closePalette(restore = true) {
   if ($("palette").classList.contains("hidden")) return;
@@ -2412,11 +2972,179 @@ function closePalette(restore = true) {
 function renderPalette(q) {
   const needle = q.trim().toLowerCase();
   const hits = state.sessions.filter(s => workMatches(s, needle));
-  $("pal-list").innerHTML = hits.length
+  $("pal-list").innerHTML = (needle ? '<h3 class="pal-section">會話</h3>' : '') + (hits.length
     ? hits.map(workRow).join("")
-    : '<div class="empty">沒有符合的 session</div>';
+    : '<div class="empty">沒有符合的 session</div>');
+  // 內容搜尋是**附加**的一區,不取代上面的會話命中 —— 兩種記憶方式
+  //(記得名字 / 記得說過的話)都要能找到東西。
+  contentSearchQuery(needle, () => renderContentHits("pal-content", () => closePalette(false)));
+  renderContentHits("pal-content", () => closePalette(false));
   $("pal-list").querySelectorAll(".work-row").forEach((n) =>
     n.addEventListener("click", () => { closePalette(false); openSession(n.dataset.id); }));
+}
+
+// ─────────── P1-1:對話「內容」搜尋(工單 #30,2026-12-22)───────────
+//
+// ⌘K 面板與首頁搜尋框原本只比 `workMatches`(標題/ID/專案路徑)—— 但使用者
+// 記得的往往是「我那天叫它改哪個檔」,不是會話叫什麼名字。內容搜尋走後端
+// `GET /app/v2/search`:transcript 動輒幾十 MB,而且前端手上本來就沒有卡片庫
+// 上限以外的那段歷史,**只能在 server 端搜**。
+//
+// 兩個刻意的設計:
+//   ‧ 防抖 + 單飛(每次新查詢作廢上一發)—— 每打一個字就打一次後端,會讓
+//     8 秒預算的掃描互相排隊,打字越快結果越慢。
+//   ‧ 後端回的 `gaps` / `truncated` 一定畫出來 —— 結果不完整卻畫得像完整,
+//     使用者會把「沒搜到」當成「沒有這件事」。
+const CONTENT_SEARCH_DEBOUNCE = 320, CONTENT_SEARCH_MIN = 2;
+const contentSearch = { q: "", status: "idle", hits: [], gaps: [], truncated: false,
+                        terms: [], seq: 0, timer: null, abort: null };
+
+function contentSearchReset() {
+  clearTimeout(contentSearch.timer);
+  contentSearch.abort?.abort();
+  Object.assign(contentSearch, { q: "", status: "idle", hits: [], gaps: [],
+                                 truncated: false, terms: [], timer: null, abort: null });
+}
+
+// 查詢字串 → 後端查一輪。`render` 是查完要重畫哪個面(面板/首頁各自傳自己的)。
+function contentSearchQuery(q, render) {
+  const needle = String(q || "").trim();
+  clearTimeout(contentSearch.timer);
+  if (needle.length < CONTENT_SEARCH_MIN) {
+    contentSearch.abort?.abort();
+    Object.assign(contentSearch, { q: needle, status: "idle", hits: [], gaps: [],
+                                   truncated: false, terms: [], abort: null });
+    return;
+  }
+  if (needle === contentSearch.q && contentSearch.status !== "error") return;
+  contentSearch.q = needle;
+  contentSearch.status = "loading";
+  contentSearch.timer = setTimeout(async () => {
+    const seq = ++contentSearch.seq;
+    contentSearch.abort?.abort();
+    const abort = contentSearch.abort = new AbortController();
+    try {
+      const body = await apiJSON("/app/v2/search?limit=20&q=" + encodeURIComponent(needle),
+        { cache: "no-store", signal: AbortSignal.any([abort.signal, AbortSignal.timeout(20000)]) });
+      if (seq !== contentSearch.seq) return;          // 被後來的查詢取代
+      contentSearch.hits = Array.isArray(body.hits) ? body.hits : [];
+      contentSearch.terms = Array.isArray(body.terms) ? body.terms : [];
+      contentSearch.gaps = Array.isArray(body.gaps) ? body.gaps : [];
+      contentSearch.truncated = !!body.truncated;
+      contentSearch.status = "ready";
+    } catch (err) {
+      if (seq !== contentSearch.seq || abort.signal.aborted) return;
+      contentSearch.status = "error";
+      contentSearch.hits = []; contentSearch.gaps = []; contentSearch.truncated = false;
+      // 400 = 字太短(後端自己的門檻),不是故障,不必嚇人。
+      if (err.status !== 400) reportConsoleError("contentSearch", err);
+    }
+    if (seq === contentSearch.seq) render();
+  }, CONTENT_SEARCH_DEBOUNCE);
+}
+
+// 片段高亮。摺疊後的索引**不能**拿回原文切(NFKD 會改變長度),所以這裡只做
+// 原文的大小寫不敏感比對 —— 與後端 `_search_snippet` 的錨定方式一致;對不上
+// 就不畫 mark,寧可少一層高亮也不要切壞字。
+function highlightSnippet(text, terms) {
+  const raw = String(text == null ? "" : text);
+  const safe = (terms || []).filter(Boolean).map(t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!safe.length) return esc(raw);
+  let re;
+  try { re = new RegExp("(" + safe.join("|") + ")", "gi"); }
+  catch (_) { return esc(raw); }
+  return raw.split(re).map((part, i) =>
+    i % 2 ? '<mark>' + esc(part) + '</mark>' : esc(part)).join("");
+}
+
+const CONTENT_SOURCE_NOTE = {
+  cards: "", transcript: "更早的歷史",
+};
+function contentHitRow(hit, index) {
+  const s = state.sessions.find(x => x.id === hit.session_id);
+  const when = activityTime(hit.ts);
+  const note = CONTENT_SOURCE_NOTE[hit.source] || "";
+  return '<button type="button" class="content-hit" data-hit="' + index + '">' +
+    '<span class="work-text"><strong>' + esc(s?.title || hit.session_id) +
+    (note ? ' <span class="pill pill-note">' + esc(note) + '</span>' : '') + '</strong>' +
+    '<small class="content-snip">' + highlightSnippet(hit.snippet, contentSearch.terms) + '</small>' +
+    '</span><span class="content-meta">' + esc(hit.role === "user" ? "我" : "回覆") +
+    (when ? '<small>' + esc(activityFormat.format(when)) + '</small>' : '') + '</span></button>';
+}
+
+// 內容命中區塊 → 指定容器。回傳有沒有畫出東西(呼叫端決定要不要顯示容器)。
+function renderContentHits(containerId, onPick) {
+  const el = $(containerId);
+  if (!el) return false;
+  if (contentSearch.status === "idle") { el.innerHTML = ""; return false; }
+  const head = '<h3 class="pal-section">對話內容</h3>';
+  if (contentSearch.status === "loading") {
+    el.innerHTML = head + '<p class="work-empty working" role="status">搜尋對話內容…</p>';
+    return true;
+  }
+  if (contentSearch.status === "error") {
+    el.innerHTML = head + '<p class="work-empty">對話內容搜尋失敗（會話名稱的結果仍在上面）。</p>';
+    return true;
+  }
+  const notes = [];
+  if (contentSearch.truncated) notes.push("命中太多，只顯示最新的一批");
+  for (const g of contentSearch.gaps) notes.push(g);
+  el.innerHTML = head + (contentSearch.hits.length
+      ? contentSearch.hits.map(contentHitRow).join("")
+      : '<p class="work-empty">對話內容裡沒有符合的訊息。</p>') +
+    (notes.length ? '<p class="content-gaps">⚠️ ' + esc(notes.join("；")) + '</p>' : '');
+  el.querySelectorAll(".content-hit").forEach((n) => n.addEventListener("click", () => {
+    const hit = contentSearch.hits[Number(n.dataset.hit)];
+    if (hit) { onPick?.(); openContentHit(hit); }
+  }));
+  return true;
+}
+
+// 命中 → 開那條會話並捲到那則訊息。
+let pendingCardJump = null;
+function openContentHit(hit) {
+  pendingCardJump = hit.card_id ? { id: hit.card_id, session: hit.session_id } : null;
+  openSession(hit.session_id);
+  if (!hit.card_id) {
+    // transcript 命中沒有卡片 —— 不要假裝捲得到。講清楚它在哪裡。
+    toast("這則訊息在更早的歷史裡，請用卡片上方的「顯示更早的訊息」往上翻");
+  }
+}
+
+// 快照載完後消化跳轉。找不到就誠實說找不到,不要靜靜地停在底部。
+function consumeCardJump() {
+  const jump = pendingCardJump;
+  if (!jump) return;
+  pendingCardJump = null;
+  if (jump.session !== state.current) return;
+  if (!scrollToCard(jump.id)) toast("那則訊息不在已載入的範圍內，請往上翻");
+}
+
+function scrollToCard(cardId) {
+  const el = $("cards");
+  const findNode = () => Array.from(el.children).find(
+    (n) => Array.isArray(n._cards) && n._cards.some((c) => c.id === cardId));
+  let node = findNode();
+  if (!node) {
+    const ordered = orderedCards();
+    if (!ordered.some((c) => c.id === cardId)) return false;
+    const turn = groupTurns(ordered).find((t) => t.cards.some((c) => c.id === cardId));
+    if (!turn) return false;
+    // 視窗錨移到那個回合。先把 follow 關掉並對齊 cardScroll.top,否則
+    // `renderCards` 開頭的 trackCardScroll 會因為「人在底部」把起點又推回尾端,
+    // 把剛剛移進來的舊卡再踢出 DOM。
+    cardScroll.follow = false;
+    cardScroll.top = el.scrollTop;
+    cardRenderFirstId = turn.cards[0].id;
+    renderCards();
+    node = findNode();
+  }
+  if (!node) return false;
+  cardScroll.follow = false;
+  node.scrollIntoView({ block: "center" });
+  node.classList.add("card-hit");
+  setTimeout(() => node.classList.remove("card-hit"), 2400);
+  return true;
 }
 
 // ───────────────────────── P1:開新工作 ─────────────────────────
@@ -2495,20 +3223,95 @@ function renderAtts() {
 
 
 // ───────────────────────── P2:用量／成本 ─────────────────────────
-// 遠端工作最容易失去「燒了多少」的感覺。接既有 /app/v1/usage。
-// 拿不到就整個不顯示(老 bridge / 功能未開)—— 不要在頂部留一塊壞掉的東西。
+// 遠端工作最容易失去「燒了多少」的感覺。
+//
+// ⚠️ 2026-12-22(工單 #30 P1-3)查證:這塊以前**永遠不顯示**。它讀
+// `/app/v1/usage` 的 `d.cost_usd` / `d.tokens` / `d.today.*`,但那支回的是
+// `{codex:{…}, claude:{…}}` —— 沒有一個欄位對得上,於是 parts 恆空、恆 hidden。
+// 「看起來只是沒資料」與「接錯欄位」在畫面上長得一模一樣,所以這段註解留著。
+// 現在改讀 `/app/v2/usage/breakdown`,順便讓這片可以點開看拆分。
+const usagePanel = {status:"idle", data:null, error:"", seq:0};
+function usageTokens(n) {
+  const t = Number(n) || 0;
+  if (t >= 1e6) return (t / 1e6).toFixed(1) + "M";
+  if (t >= 1e3) return (t / 1e3).toFixed(1) + "k";
+  return String(t);
+}
 async function loadUsage() {
+  const seq = ++usagePanel.seq;
   try {
-    const d = await apiJSON("/app/v1/usage");
+    const d = await apiJSON("/app/v2/usage/breakdown", {cache:"no-store"});
+    if (seq !== usagePanel.seq) return;
+    usagePanel.data = d; usagePanel.status = "ready"; usagePanel.error = "";
+    const today = d.today || {};
     const parts = [];
-    const cost = d.cost_usd ?? d.costUSD ?? (d.today && d.today.cost_usd);
-    const tok = d.tokens ?? (d.today && d.today.tokens);
-    if (typeof tok === "number") parts.push(tok >= 1000 ? (tok / 1000).toFixed(1) + "k tok" : tok + " tok");
-    if (typeof cost === "number") parts.push("$" + cost.toFixed(2));
+    if (today.tokens) parts.push(usageTokens(today.tokens) + " tok");
+    if (typeof today.cost_usd === "number") parts.push("~$" + today.cost_usd.toFixed(2));
     const el = $("usage");
-    el.textContent = parts.join(" · ");
-    el.classList.toggle("hidden", !parts.length);
-  } catch (err) { $("usage").classList.add("hidden"); }
+    // 今天還沒跑但歷史上有量 → 仍然顯示這片(點得進去看趨勢),只是寫「今日 0」。
+    el.textContent = parts.length ? parts.join(" · ")
+      : (d.total?.tokens ? "今日 0 tok" : "");
+    el.classList.toggle("hidden", !el.textContent);
+  } catch (err) {
+    if (seq !== usagePanel.seq) return;
+    usagePanel.status = "error"; usagePanel.error = err.message;
+    $("usage").classList.add("hidden");
+  }
+  if ($("usage-panel")?.open) renderUsagePanel();
+}
+
+// ── 用量拆分面板(P1-3)─────────────────────────────────────────
+// 趨勢圖刻意用純 CSS 長條(div 的 height %),**不引圖表庫**:7 根柱子不值得
+// 一個 100 KB 的相依,而且 console 可能離線跑(同 P1-4 把 highlight.js 收進
+// repo 的理由)。
+function openUsagePanel() {
+  const dlg = $("usage-panel");
+  if (!dlg) return;
+  renderUsagePanel();
+  if (!dlg.open) dlg.showModal();
+  if (usagePanel.status !== "ready") void loadUsage();
+}
+function usageBars(trend) {
+  const peak = Math.max(1, ...trend.map(d => d.tokens || 0));
+  return '<div class="usage-bars" role="img" aria-label="近 ' + trend.length +
+    ' 日 token 用量趨勢">' + trend.map((d) => {
+      // 有量但極小的那天至少留 2% 高度 —— 畫成 0 高會與「那天沒跑」看起來一樣。
+      const pct = d.tokens ? Math.max(2, Math.round(d.tokens / peak * 100)) : 0;
+      const label = d.date.slice(5) + "：" + usageTokens(d.tokens) + " tok" +
+        (typeof d.cost_usd === "number" ? "（~$" + d.cost_usd.toFixed(2) + "）" : "");
+      return '<div class="usage-bar' + (d.tokens ? '' : ' usage-bar-empty') +
+        '" title="' + esc(label) + '"><span style="height:' + pct + '%"></span>' +
+        '<small>' + esc(d.date.slice(8)) + '</small></div>';
+    }).join("") + '</div>';
+}
+function usageTable(rows, nameKey, label) {
+  if (!rows.length) return '<p class="usage-empty">沒有' + esc(label) + '的用量紀錄。</p>';
+  const peak = Math.max(1, ...rows.map(r => r.tokens || 0));
+  return '<table class="usage-table"><tbody>' + rows.map((r) =>
+    '<tr><th scope="row">' + esc(r[nameKey] || "—") +
+      (r.archived ? ' <span class="pill pill-note">已封存</span>' : '') + '</th>' +
+    '<td class="usage-meter"><span style="width:' +
+      Math.max(1, Math.round((r.tokens || 0) / peak * 100)) + '%"></span></td>' +
+    '<td class="usage-num">' + esc(usageTokens(r.tokens)) + '</td>' +
+    '<td class="usage-num">' + (typeof r.cost_usd === "number"
+      ? "~$" + r.cost_usd.toFixed(2) : "—") + '</td></tr>').join("") +
+    '</tbody></table>';
+}
+function renderUsagePanel() {
+  const el = $("usage-body");
+  if (!el) return;
+  if (usagePanel.status === "error") {
+    el.innerHTML = '<p class="usage-empty">用量讀取失敗：' + esc(usagePanel.error) + '</p>';
+    return;
+  }
+  const d = usagePanel.data;
+  if (!d) { el.innerHTML = '<p class="usage-empty working" role="status">讀取用量…</p>'; return; }
+  el.innerHTML =
+    '<section><h3>近 ' + (d.trend_days || 7) + ' 日</h3>' + usageBars(d.trend || []) + '</section>' +
+    '<section><h3>依 session</h3>' + usageTable(d.by_session || [], "session_id", " session") + '</section>' +
+    '<section><h3>依模型</h3>' + usageTable(d.by_model || [], "model", "模型") + '</section>' +
+    // 誠實面放在最底下但**一定在**:花費是估算、而且只涵蓋 cc2。
+    '<p class="usage-gaps">ⓘ ' + esc((d.gaps || []).join("；")) + '</p>';
 }
 
 // ───────────────────────── P2:通知 ─────────────────────────
@@ -2567,8 +3370,685 @@ function maybeNotify(title, body) {
   } catch (_) {}
 }
 
+// ═════════ 已配對裝置／憑證(工單 #30 P3-1)═════════
+// 為什麼要有這一頁:裝置 token 一發出去就沒有任何一個桌面介面看得到它存在。
+// 在別人電腦上開過一次 console-remote,那顆憑證就一直躺在主機的
+// ~/.pocket/device-tokens.json 裡直到過期 —— 機主想撤也沒地方撤。
+//
+// 紅線(交辦單 P3-1):**撤銷只能撤別人;撤自己要二次確認,而且要明寫會登出**。
+// 伺服器端也擋(409 REVOKE_SELF_NEEDS_CONFIRM),所以這裡不是唯一一道閘;
+// 但使用者看得到的那一道必須把後果講白 —— 「確定嗎?」不算把後果講白。
+const devicesPanel = {status: "idle", rows: [], error: "", seq: 0, confirmSelf: ""};
+
+// 相對時間。最後一次使用寫「3 天前」比寫一個完整時戳好判讀,但完整時戳仍
+// 掛在 title 上 —— 要做撤銷這種不可逆決定的人,有時就是要看精確到分鐘。
+function deviceAgo(ts) {
+  const t = Number(ts) || 0;
+  if (!t) return "—";
+  const secs = Math.max(0, Date.now() / 1000 - t);
+  if (secs < 90) return "剛剛";
+  if (secs < 3600) return Math.round(secs / 60) + " 分鐘前";
+  if (secs < 86400) return Math.round(secs / 3600) + " 小時前";
+  if (secs < 86400 * 30) return Math.round(secs / 86400) + " 天前";
+  return new Date(t * 1000).toLocaleDateString();
+}
+function deviceWhen(ts) {
+  const t = Number(ts) || 0;
+  return t ? new Date(t * 1000).toLocaleString() : "";
+}
+
+// UA 原字串又長又沒人讀得完,但它常常是「這列到底是誰」的唯一線索(名字
+// 全都叫 Console 的時候)。所以:猜一個短標籤給人看,原字串留在 title。
+function deviceUaLabel(ua) {
+  const s = String(ua || "");
+  if (!s) return "";
+  const os = /iPhone|iPad|iOS/i.test(s) ? "iOS"
+    : /Android/i.test(s) ? "Android"
+    : /Mac OS X|Macintosh/i.test(s) ? "Mac"
+    : /Windows/i.test(s) ? "Windows"
+    : /Linux/i.test(s) ? "Linux" : "";
+  // Chrome 的 UA 也含 Safari 字樣,Edge 也含 Chrome —— 由窄到寬比對。
+  const app = /Edg\//.test(s) ? "Edge"
+    : /OPR\//.test(s) ? "Opera"
+    : /Firefox\//.test(s) ? "Firefox"
+    : /Chrome\//.test(s) ? "Chrome"
+    : /Safari\//.test(s) ? "Safari" : "";
+  const parts = [os, app].filter(Boolean);
+  return parts.length ? parts.join(" · ") : clipText(s, 32);
+}
+
+async function loadDevices() {
+  const seq = ++devicesPanel.seq;
+  devicesPanel.status = devicesPanel.rows.length ? devicesPanel.status : "loading";
+  renderDevicesPanel();
+  try {
+    const d = await apiJSON("/pair/devices", {cache: "no-store"});
+    if (seq !== devicesPanel.seq) return;
+    const rows = Array.isArray(d.devices) ? d.devices.slice() : [];
+    // 最近用過的排前面;沒 last_seen 的退回 created,兩個都沒有的沉到底。
+    rows.sort((a, b) => (Number(b.last_seen) || Number(b.created) || 0) -
+                        (Number(a.last_seen) || Number(a.created) || 0));
+    devicesPanel.rows = rows;
+    devicesPanel.status = "ready"; devicesPanel.error = "";
+  } catch (err) {
+    if (seq !== devicesPanel.seq) return;
+    devicesPanel.status = "error"; devicesPanel.error = err.message;
+  }
+  renderDevicesPanel();
+}
+
+function openDevicesPanel() {
+  const dlg = $("devices-panel");
+  if (!dlg) return;
+  devicesPanel.confirmSelf = "";          // 每次重開都收掉上次的確認狀態
+  renderDevicesPanel();
+  if (!dlg.open) dlg.showModal();
+  void loadDevices();
+}
+
+function deviceRowHtml(row) {
+  const id = String(row.id || "");
+  const mine = !!row.is_current;
+  const confirming = mine && devicesPanel.confirmSelf === id;
+  const tags = [];
+  if (mine) tags.push('<span class="dev-tag dev-tag-me">這台電腦</span>');
+  if (row.is_remote_console) tags.push('<span class="dev-tag">遠端控制台</span>');
+  else if (row.scope) tags.push('<span class="dev-tag">' + esc(clipText(row.scope, 24)) + '</span>');
+  if (row.account_bound) tags.push('<span class="dev-tag">綁定帳號</span>');
+  const ua = deviceUaLabel(row.user_agent);
+  const meta = [];
+  if (row.platform) meta.push(esc(clipText(row.platform, 20)));
+  if (ua) meta.push('<span title="' + esc(row.user_agent) + '">' + esc(ua) + "</span>");
+  meta.push('配對於 <span title="' + esc(deviceWhen(row.created)) + '">' +
+            esc(deviceAgo(row.created)) + "</span>");
+  meta.push('最後使用 <span title="' + esc(deviceWhen(row.last_seen)) + '">' +
+            esc(deviceAgo(row.last_seen)) + "</span>");
+  if (row.expires) meta.push('到期 <span title="' + esc(deviceWhen(row.expires)) + '">' +
+                             esc(deviceWhen(row.expires)) + "</span>");
+  // 撤銷自己:**不是**一個「確定嗎?」小框,而是把後果整句寫在那一列上。
+  // 「會登出」「要重掃 QR」「不可復原」三件事缺一不可 —— 少講一件,使用者
+  // 就是在沒有資訊的情況下做不可逆的決定。
+  const actions = confirming
+    ? '<div class="dev-confirm" role="alert">' +
+      '<p>這是你現在用的憑證。撤銷之後<strong>這台電腦會立刻登出</strong>，' +
+      '而且無法復原 —— 要重新掃一次配對 QR 才能再進來。</p>' +
+      '<div class="dev-confirm-acts">' +
+      '<button type="button" class="btn btn-danger" data-dev-confirm="' + esc(id) + '">確定撤銷並登出</button>' +
+      '<button type="button" class="btn-ghost" data-dev-cancel="1">取消</button></div></div>'
+    : '<button type="button" class="btn-ghost dev-revoke" data-dev-revoke="' + esc(id) + '"' +
+      (mine ? ' data-dev-self="1" title="撤銷這顆憑證會把這台電腦登出"' : ' title="撤銷這顆憑證"') +
+      ">" + (mine ? "撤銷並登出…" : "撤銷") + "</button>";
+  return '<div class="dev-row' + (mine ? " dev-row-me" : "") + '">' +
+    '<div class="dev-main"><div class="dev-name">' +
+    esc(clipText(row.name || "device", 40)) + tags.join("") + "</div>" +
+    '<div class="dev-meta">' + meta.join("<span class=\"dev-dot\">·</span>") + "</div>" +
+    '<div class="dev-id">憑證 ' + esc(clipText(id, 24)) + "</div></div>" +
+    '<div class="dev-act">' + actions + "</div></div>";
+}
+
+function renderDevicesPanel() {
+  const el = $("devices-body");
+  if (!el) return;
+  if (devicesPanel.status === "error") {
+    el.innerHTML = '<p class="usage-empty">裝置清單讀取失敗：' + esc(devicesPanel.error) + "</p>";
+    return;
+  }
+  if (devicesPanel.status !== "ready") { el.innerHTML = '<p class="usage-empty">讀取中…</p>'; return; }
+  if (!devicesPanel.rows.length) {
+    el.innerHTML = '<p class="usage-empty">目前沒有任何已配對的裝置憑證。' +
+      '（用主 BRIDGE_TOKEN 進來的話，自己這一列本來就不在表裡。）</p>';
+    return;
+  }
+  el.innerHTML = '<p class="dev-note">撤銷會把那顆憑證從主機上刪掉，' +
+    '不可復原；對方要重新掃配對 QR 才能再連進來。</p>' +
+    devicesPanel.rows.map(deviceRowHtml).join("") + voiceConsentRowHtml();
+}
+
+// 語音輸入的同意狀態。放在這個面板是因為它就是這個 console 的隱私/安全面 ——
+// 「我同意過什麼、要去哪裡收回」應該和「哪些裝置連得進來」在同一頁。
+// 瀏覽器根本沒有語音辨識時整列不出現(不存在的授權不需要被管理)。
+function voiceConsentRowHtml() {
+  if (!speechCtor()) return "";
+  const on = voiceConsented();
+  return '<div class="dev-row dev-voice"><div class="dev-main">' +
+    '<div class="dev-name">語音輸入' +
+    (on ? '<span class="dev-tag dev-tag-me">已同意外送</span>'
+        : '<span class="dev-tag">未同意</span>') + "</div>" +
+    '<div class="dev-meta">' + (on
+      ? "按麥克風時，瀏覽器會把音訊送到它自己的辨識服務（Chrome 是 Google 的伺服器）轉文字。"
+      : "第一次按麥克風時會先問你一次；在那之前不會開啟麥克風。") +
+    "</div></div><div class=\"dev-act\">" +
+    (on ? '<button type="button" class="btn-ghost" data-voice-revoke="1" ' +
+          'title="之後按麥克風會重新問一次">取消同意</button>' : "") +
+    "</div></div>";
+}
+
+// 撤銷。自己那一列由 UI 擋一次(confirmSelf),伺服器再擋一次 —— 即使
+// 前端被繞過,沒帶 confirm_self 也撤不掉自己。
+async function revokeDevice(id, confirmSelf = false) {
+  try {
+    const body = confirmSelf ? {id, confirm_self: true} : {id};
+    const r = await api("/pair/revoke", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    if (r.status === 409) {               // 伺服器要求二次確認 → 攤開那一列
+      devicesPanel.confirmSelf = id; renderDevicesPanel(); return;
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    if (!d.revoked) { toast("那顆憑證已經不在了（可能剛被別處撤掉）"); void loadDevices(); return; }
+    if (confirmSelf) {
+      // 自己的 token 已經不存在了 → **不要**再走 /console/logout(那支會用
+      // 這顆死掉的 token 認證、吃 401,然後畫面卡在「尚未確認登出」)。
+      // 直接清本地並回登入頁;同瀏覽器的其他分頁靠 LOGOUT_EVENT 一起鎖。
+      try {
+        localStorage.setItem(LOGOUT_EVENT, String(Date.now()));
+        localStorage.removeItem(TOKEN_KEY);
+        sessionStorage.removeItem(TOKEN_KEY);
+        sessionStorage.removeItem(LOGOUT_EVENT);
+      } catch (_) {}
+      state.token = null;
+      location.replace("/console?signin=1");
+      return;
+    }
+    toast("已撤銷");
+    devicesPanel.confirmSelf = "";
+    void loadDevices();
+  } catch (err) {
+    toast("撤銷失敗：" + err.message, true);
+  }
+}
+
+function wireDevicesPanel() {
+  const open = $("devices-open");
+  if (!open) return;
+  open.classList.remove("hidden");
+  open.addEventListener("click", openDevicesPanel);
+  $("devices-close")?.addEventListener("click", () => $("devices-panel").close());
+  $("devices-refresh")?.addEventListener("click", () => {
+    devicesPanel.confirmSelf = ""; void loadDevices();
+  });
+  $("devices-body")?.addEventListener("click", (e) => {
+    if (e.target.closest("[data-voice-revoke]")) {
+      setVoiceConsent(false);
+      toast("已取消語音輸入的同意");
+      return;
+    }
+    const cancel = e.target.closest("[data-dev-cancel]");
+    if (cancel) { devicesPanel.confirmSelf = ""; renderDevicesPanel(); return; }
+    const go = e.target.closest("[data-dev-confirm]");   // 不叫 confirm:別遮蔽全域 confirm()
+    if (go) { void revokeDevice(go.dataset.devConfirm, true); return; }
+    const btn = e.target.closest("[data-dev-revoke]");
+    if (!btn) return;
+    if (btn.dataset.devSelf) {            // 自己 → 先攤開後果,不送出
+      devicesPanel.confirmSelf = btn.dataset.devRevoke; renderDevicesPanel();
+      $("devices-body").querySelector("[data-dev-confirm]")?.focus();
+      return;
+    }
+    void revokeDevice(btn.dataset.devRevoke, false);
+  });
+}
+
+// ═════════ 圖表與數學式(工單 #30 P3-3)═════════
+// mermaid(```mermaid 區塊)與 KaTeX($…$ / $$…$$ / \(…\) / \[…\])兩支都
+// **收進 repo**(來源、SHA、改了什麼見 mermaid-LICENSE.txt / katex-LICENSE.txt),
+// 不掛 CDN —— 同 highlight.js 的理由:CSP 的 script-src 鎖 'self',而且 console
+// 可能離線開。
+//
+// 兩支都**惰性載入**,而且退路一律是「原樣的純文字」:
+//   ‧ mermaid 2.5 MB、KaTeX 275 KB + 字型 —— 不該在每次開頁時付。畫面上
+//     真的出現 ```mermaid 區塊 / 數學界定符才去拉。
+//   ‧ 載不到、畫不出來、公式有語法錯 → 什麼都不做,md.js 吐的 esc 過的
+//     純文字就留在那裡。圖表是加分項,不是顯示前提。
+//
+// 安全:mermaid 走 securityLevel:"strict"(圖裡的標籤文字會被它自己消毒、
+// HTML 標籤不給用);KaTeX 走預設的 trust:false(\href、\url 一律不信)。
+// 這兩段原始碼都是 agent 吐的文字,不是我們寫的。
+
+// ── mermaid ───────────────────────────────────────────────────────────
+let mermaidLoad = null;
+let mermaidTheme = "";             // 已 initialize 過的主題;換主題要重設
+function loadMermaid() {
+  if (window.mermaid) return Promise.resolve(window.mermaid);
+  if (mermaidLoad) return mermaidLoad;
+  mermaidLoad = new Promise((resolve) => {
+    const tag = document.createElement("script");
+    tag.src = "/console/static/mermaid.min.js";
+    tag.async = true;
+    tag.addEventListener("load", () => resolve(window.mermaid || null));
+    // 載不到 → 回 null 不是 reject(同 loadHighlighter:呼叫端不該為了
+    // 「圖畫不出來」寫一條錯誤處理路徑,它本來就該什麼都不做)。
+    tag.addEventListener("error", () => resolve(null));
+    document.head.appendChild(tag);
+  });
+  return mermaidLoad;
+}
+
+function mermaidInit(mermaid) {
+  // console 的三個主題 → mermaid 的兩套內建主題。刻意**不**自製 themeVariables:
+  // mermaid 的主題變數有數十個,手調一套只會在下次升級時悄悄走樣;兩套內建
+  // 主題至少「深色主題不會配出白底圖」。
+  const theme = (document.documentElement.dataset.theme === "dark") ? "dark" : "neutral";
+  if (mermaidTheme === theme) return;
+  mermaid.initialize({startOnLoad: false, securityLevel: "strict", theme,
+                      fontFamily: "inherit"});
+  mermaidTheme = theme;
+}
+
+let mermaidSeq = 0;
+async function renderDiagrams(root) {
+  const pending = (root || document).querySelectorAll(
+    'pre.md-pre > code.language-mermaid:not([data-mmd])');
+  if (!pending.length) return;
+  const mermaid = await loadMermaid();
+  if (!mermaid) return;
+  mermaidInit(mermaid);
+  for (const el of pending) {
+    if (el.dataset.mmd) continue;          // await 期間可能已被別輪處理掉
+    el.dataset.mmd = "1";
+    const box = el.closest(".md-code");
+    if (!box) continue;
+    const src = el.textContent;
+    const id = "mmd-" + (++mermaidSeq);
+    let svg = "";
+    try {
+      ({svg} = await mermaid.render(id, src));
+    } catch (err) {
+      // 語法錯是**常態**(agent 會寫錯圖),不是這支程式的錯 → 不報錯、不吵
+      // 使用者,原本的程式碼區塊就留在那裡給人讀。
+      // mermaid 失敗時常把暫存節點留在 body,自己收掉。
+      document.getElementById(id)?.remove();
+      document.getElementById("d" + id)?.remove();
+      continue;
+    }
+    if (!svg) continue;
+    const fig = document.createElement("div");
+    fig.className = "md-diagram";
+    fig.innerHTML = svg;                   // securityLevel:"strict" 已消毒
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "md-diagram-src";
+    toggle.textContent = "原始碼";
+    toggle.title = "顯示／隱藏這張圖的 mermaid 原始碼";
+    fig.appendChild(toggle);
+    box.classList.add("md-code-folded");   // 收起原始碼,但**不是**丟掉
+    box.parentNode.insertBefore(fig, box);
+  }
+}
+
+// 換主題:已經畫出來的圖要跟著換(深色主題配白底圖很難看,而且那是「看起來
+// 像壞掉」的那種難看)。把圖拆掉、記號清掉,再讓 renderDiagrams 重畫一次。
+function remermaidForTheme() {
+  if (!window.mermaid) return;             // 還沒載過 = 畫面上沒有圖,不用管
+  const cards = document.getElementById("cards");
+  if (!cards) return;
+  for (const fig of cards.querySelectorAll(".md-diagram")) fig.remove();
+  for (const box of cards.querySelectorAll(".md-code-folded")) box.classList.remove("md-code-folded");
+  for (const code of cards.querySelectorAll("code.language-mermaid[data-mmd]")) delete code.dataset.mmd;
+  void renderDiagrams(cards);
+}
+
+// ── KaTeX ─────────────────────────────────────────────────────────────
+let katexLoad = null;
+function loadKatex() {
+  if (window.katex) return Promise.resolve(window.katex);
+  if (katexLoad) return katexLoad;
+  katexLoad = new Promise((resolve) => {
+    // CSS 與字型:katex.min.css 已改寫成「字型拍平在同一層」(原因見
+    // katex-LICENSE.txt —— 遠端範圍的白名單 regex 不含斜線,子目錄取不到)。
+    if (!document.getElementById("katex-css")) {
+      const css = document.createElement("link");
+      css.id = "katex-css"; css.rel = "stylesheet";
+      css.href = "/console/static/katex.min.css";
+      document.head.appendChild(css);
+    }
+    const tag = document.createElement("script");
+    tag.src = "/console/static/katex.min.js";
+    tag.async = true;
+    tag.addEventListener("load", () => resolve(window.katex || null));
+    tag.addEventListener("error", () => resolve(null));
+    document.head.appendChild(tag);
+  });
+  return katexLoad;
+}
+
+// 界定符四組,由長到短(`$$` 一定要比 `$` 先比)。
+//   1/2 → 行內的 $$…$$ 與 \[…\](顯示模式)
+//   3   → \(…\)(行內模式)
+//   4   → $…$:前後都不准是空白,避免把「$5 美元」「價差 $3」這種金額
+//         當成公式(接縫兩側要緊貼非空白字元才算)。
+const MATH_RE = /\$\$([^$]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$/g;
+// 便宜的預篩:整個回合裡連一個界定符都沒有,就不該為了「沒有數學式」去付
+// 275 KB 的下載。
+const MATH_HINT = /\$\$|\\\(|\\\[|\$[^\s$]/;
+// 這些標籤底下的文字不碰:程式碼區塊裡的 `$PATH` 不是公式,連結文字與
+// 搜尋命中的 <mark> 動了會把既有行為弄壞。
+const MATH_SKIP = new Set(["CODE", "PRE", "SCRIPT", "STYLE", "TEXTAREA", "A",
+                           "BUTTON", "KBD", "MARK"]);
+// 純數字/逗點/句點的「公式」一律不算 —— 那是金額(`$1,200$` 這種寫法在真的
+// 數學式裡幾乎不存在,在帳單裡天天出現)。
+const MATH_NUMERIC = /^[\d\s,.]+$/;
+
+function mathNode(katex, tex, display) {
+  const span = document.createElement("span");
+  span.className = display ? "md-math md-math-block" : "md-math";
+  // throwOnError:true + 自己接住 —— KaTeX 的 false 模式會把壞公式畫成紅字,
+  // 但交辦單要的退路是「原樣的純文字」,所以寧可整段不動。
+  katex.render(tex, span, {displayMode: display, throwOnError: true,
+                           strict: "ignore"});
+  return span;
+}
+
+// 整段就是一條顯示公式的情況($$ 自己一行、式子在中間)。md.js 把段落裡的
+// 換行渲染成 <br>,所以這種式子在 DOM 裡是被 <br> 切開的好幾個文字節點 ——
+// 單純走文字節點永遠接不回來,要在段落層級先處理掉。
+function mathWholeBlock(p) {
+  let text = "";
+  for (const n of p.childNodes) {
+    if (n.nodeType === 3) text += n.nodeValue;
+    else if (n.nodeName === "BR") text += "\n";
+    else return null;                      // 段落裡有別的元素 → 不是純公式
+  }
+  const m = /^\s*\$\$([\s\S]+)\$\$\s*$/.exec(text) || /^\s*\\\[([\s\S]+)\\\]\s*$/.exec(text);
+  return m ? m[1].trim() : null;
+}
+
+function mathTextNodes(turn) {
+  const out = [];
+  const walk = document.createTreeWalker(turn, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      for (let el = n.parentElement; el && el !== turn.parentElement; el = el.parentElement)
+        if (MATH_SKIP.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+      // lastIndex 是有狀態的 —— 用一次性 regex 測,別共用 MATH_RE。
+      return new RegExp(MATH_RE.source).test(n.nodeValue)
+        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) out.push(n);
+  return out;
+}
+
+function mathReplaceTextNode(katex, node) {
+  const text = node.nodeValue;
+  const re = new RegExp(MATH_RE.source, "g");
+  const frag = document.createDocumentFragment();
+  let last = 0, hit = false, m;
+  while ((m = re.exec(text))) {
+    const tex = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim();
+    const display = m[1] != null || m[2] != null;
+    if (!tex || (!display && MATH_NUMERIC.test(tex))) continue;   // 金額,不是公式
+    let span;
+    try { span = mathNode(katex, tex, display); } catch (_) { continue; }  // 語法錯 → 原文留著
+    if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+    frag.appendChild(span);
+    last = m.index + m[0].length;
+    hit = true;
+  }
+  if (!hit) return;
+  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+  node.parentNode.replaceChild(frag, node);
+}
+
+async function renderMath(root) {
+  const turns = Array.from((root || document).querySelectorAll(".turn:not([data-math])"));
+  if (!turns.length) return;
+  const candidates = turns.filter(t => MATH_HINT.test(t.textContent || ""));
+  // 掃過的都標記(含完全沒有數學式的)—— 否則每次 renderCards 都要把整個
+  // 卡片流的 textContent 再掃一遍。內容重建時 renderCards 會把記號清掉。
+  for (const t of turns) t.dataset.math = "1";
+  if (!candidates.length) return;
+  const katex = await loadKatex();
+  if (!katex) return;                      // 載不到 → 原文留著
+  for (const turn of candidates) {
+    try {
+      for (const p of turn.querySelectorAll("p")) {
+        const tex = mathWholeBlock(p);
+        if (!tex) continue;
+        let span;
+        try { span = mathNode(katex, tex, true); } catch (_) { continue; }
+        p.replaceChildren(span);
+      }
+      for (const node of mathTextNodes(turn)) mathReplaceTextNode(katex, node);
+    } catch (err) {
+      reportConsoleError("renderMath", err);   // 渲染炸了不准吃掉原文
+    }
+  }
+}
+
+// ═════════ 語音輸入(工單 #30 P3-2)═════════
+// 用瀏覽器內建的 SpeechRecognition(Chrome/Safari 的 webkit 前綴版),**不架
+// 自己的 STT**(交辦單指定)。
+//
+// 三個刻意的設計:
+//  1. **不支援就整顆藏起來**。按了沒反應的按鈕比沒有這顆按鈕更糟 —— Firefox
+//     到現在都沒有這支 API,畫面上留一顆死鈕只會讓人以為「主機壞了」。
+//  2. **辨識中的暫定文字不進輸入框**,只在語音列上預覽。暫定結果會一直被
+//     改寫,直接灌進 textarea 會把使用者自己打的草稿攪爛(而草稿是會存回
+//     主機的)。只有 isFinal 的段落才落進輸入框。
+//  3. **語音要上網這件事寫在畫面上**。Chrome 的實作是把音訊送到 Google 的
+//     伺服器辨識 —— Console 是私人控制台,使用者有權在按下去之前就知道這件
+//     事,而不是事後在隱私權政策裡讀到。
+const VOICE_LANG_KEY = "pocket-console-voice-lang";
+// 事前同意(2026-12-23 追補)。原本只把「語音會送到廠商伺服器」寫在按鈕的
+// title 上 —— 那是**事後**才讀得到的位置:滑鼠停在鈕上才會出現,而按鈕的人
+// 通常直接按下去。Console 是一台機器的鑰匙,這種外送在第一次發生之前要明白
+// 問一次,而且要可以撤回(撤回入口在「已配對的裝置與憑證」面板,
+// 那裡本來就是這個 console 的隱私/安全面)。
+const VOICE_CONSENT_KEY = "pocket-console-voice-consent";
+// 借來的瀏覽器(console-remote)**不記住**這個同意,只存在這個分頁的記憶體裡。
+// 兩個理由:
+//   1. 撤回入口在「已配對的裝置與憑證」面板,而那個面板在遠端範圍下根本
+//      不存在(取不到 /pair/devices)—— 記住一個**撤不掉**的同意,等於同意框
+//      裡「隨時可以撤回」那句話是假的。
+//   2. 別人的電腦正是最不該留下「可以把音訊送到 Google」這種記憶的地方。
+//      代價只是每次重開分頁要再按一次同意,而借用本來就是短暫的。
+let voiceConsentSession = false;
+const VOICE_LANGS = [
+  {code: "zh-TW", label: "中文", short: "中"},
+  {code: "en-US", label: "English", short: "EN"},
+];
+// 自動重啟上限:Chrome 的 continuous 模式常在幾秒靜音後自己 end,不接回去
+// 的話一句話講到一半就斷。但「無上限重啟」在權限被收回時會變成無窮迴圈,
+// 所以給一個夠用又有限的天花板。
+const VOICE_MAX_RESTARTS = 40;
+const voice = {rec: null, active: false, stopping: false, restarts: 0, lang: "zh-TW"};
+// 「語音會送到瀏覽器廠商的伺服器」這件事要在**按下去之前**就看得到,所以它是
+// 閒置態的 title,而不是按下去之後才跳的提示。renderVoiceBar 每次都會重設
+// title,所以這句必須在它手上 —— 放在 wireVoice 裡會被下一次 render 洗掉。
+const MIC_TITLE_IDLE = "語音輸入（辨識由瀏覽器處理，Chrome 會把語音送到 Google 的伺服器）";
+
+function speechCtor() {
+  try { return window.SpeechRecognition || window.webkitSpeechRecognition || null; }
+  catch (_) { return null; }
+}
+
+function voiceConsented() {
+  if (borrowed()) return voiceConsentSession;
+  try { return localStorage.getItem(VOICE_CONSENT_KEY) === "1"; } catch (_) { return false; }
+}
+function setVoiceConsent(on) {
+  voiceConsentSession = !!on;
+  try {
+    // 借用範圍只動記憶體那一份 —— 連「寫了又刪」都不要,免得在別人的瀏覽器
+    // 裡留下痕跡。
+    if (borrowed()) { /* 刻意不碰 localStorage */ }
+    else if (on) localStorage.setItem(VOICE_CONSENT_KEY, "1");
+    else localStorage.removeItem(VOICE_CONSENT_KEY);
+  } catch (_) {}
+  renderVoiceBar();
+  if (!on && voice.active) voiceStop();   // 撤回同意就當場停止聆聽
+  if ($("devices-panel")?.open) renderDevicesPanel();
+}
+
+// 麥克風鈕真正呼叫的入口:沒同意過就先問,不要先開麥克風。
+function voiceRequest() {
+  if (voice.active) { voiceStop(); return; }
+  if (voiceConsented()) { voiceStart(); return; }
+  const dlg = $("voice-consent");
+  if (!dlg) return;                        // 對話框不在 → 寧可不啟動
+  // 借用範圍沒有那個面板,所以也不要承諾去那裡撤回(見 voiceConsentSession)。
+  const note = $("voice-consent-revoke-note");
+  if (note) {
+    note.textContent = borrowed()
+      ? "這台是借用授權，所以同意只對這個分頁有效 —— 關掉分頁就失效，下次會再問一次。"
+      : "隨時可以在「已配對的裝置與憑證」面板裡取消同意。";
+  }
+  if (!dlg.open) dlg.showModal();
+  $("voice-consent-ok")?.focus();
+}
+
+function voiceLangInfo(code) {
+  return VOICE_LANGS.find(l => l.code === code) || VOICE_LANGS[0];
+}
+function loadVoiceLang() {
+  try {
+    const saved = localStorage.getItem(VOICE_LANG_KEY);
+    if (saved && VOICE_LANGS.some(l => l.code === saved)) voice.lang = saved;
+  } catch (_) {}
+  return voice.lang;
+}
+function setVoiceLang(code) {
+  voice.lang = voiceLangInfo(code).code;
+  try { localStorage.setItem(VOICE_LANG_KEY, voice.lang); } catch (_) {}
+  renderVoiceBar();
+  if (voice.active) { voiceStop(); setTimeout(voiceStart, 120); }  // 換語言要重開辨識器
+}
+
+// 把辨識出來的一段話接進輸入框的游標處。
+// 中文詞間不放空白、英文要放 —— 判準是「接縫兩側是不是 ASCII 字母數字」,
+// 不是「使用者選了哪個語言」(中文句子裡夾英文單字是常態)。
+function voiceInsert(text) {
+  const el = $("input");
+  if (!el || !text) return;
+  const at = el.selectionStart ?? el.value.length;
+  const head = el.value.slice(0, at), tail = el.value.slice(at);
+  const prev = head.slice(-1);
+  const needSpace = !!prev && !/\s/.test(prev) &&
+    (/[A-Za-z0-9]/.test(prev) && /^[A-Za-z0-9]/.test(text));
+  const piece = (needSpace ? " " : "") + text;
+  el.value = head + piece + tail;
+  const caret = head.length + piece.length;
+  el.setSelectionRange(caret, caret);
+  autosize();
+  if (state.current) draftFor(state.current).text = el.value;
+}
+
+function renderVoiceBar() {
+  const bar = $("voice-bar");
+  if (!bar) return;
+  const info = voiceLangInfo(voice.lang);
+  const btn = $("voice-lang");
+  if (btn) {
+    btn.textContent = info.short;
+    btn.title = "辨識語言：" + info.label + "（點一下切換）";
+    btn.setAttribute("aria-label", "辨識語言：" + info.label + "，點一下切換");
+  }
+  bar.classList.toggle("hidden", !voice.active);
+  const mic = $("mic");
+  if (mic) {
+    mic.setAttribute("aria-pressed", voice.active ? "true" : "false");
+    mic.classList.toggle("mic-on", voice.active);
+    mic.title = voice.active ? "停止語音輸入" : MIC_TITLE_IDLE;
+  }
+}
+
+function voiceStop() {
+  voice.stopping = true;
+  voice.active = false;
+  try { voice.rec?.stop(); } catch (_) {}
+  voice.rec = null;
+  const interim = $("voice-interim");
+  if (interim) interim.textContent = "";
+  renderVoiceBar();
+}
+
+function voiceStart() {
+  const Ctor = speechCtor();
+  if (!Ctor) return;                      // 到不了這裡(鈕本來就藏著),保個底
+  if (voice.active) { voiceStop(); return; }
+  let rec;
+  try { rec = new Ctor(); } catch (err) {
+    reportConsoleError("voiceStart", err);
+    toast("這個瀏覽器叫不起語音辨識", true);
+    return;
+  }
+  rec.lang = voice.lang;
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+  voice.rec = rec; voice.active = true; voice.stopping = false; voice.restarts = 0;
+  $("voice-state").textContent = "聆聽中…";
+  renderVoiceBar();
+
+  rec.onresult = (e) => {
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      const text = (r[0]?.transcript || "").trim();
+      if (!text) continue;
+      if (r.isFinal) voiceInsert(text);   // 只有定稿才進輸入框(見檔頭第 2 點)
+      else interim += text;
+    }
+    const el = $("voice-interim");
+    if (el) el.textContent = interim ? clipText(interim, 80) : "";
+  };
+
+  rec.onerror = (e) => {
+    const code = e?.error || "";
+    if (code === "no-speech" || code === "aborted") return;   // 不是錯,別吵
+    voice.active = false;                 // 擋掉 onend 的自動重啟
+    if (code === "not-allowed" || code === "service-not-allowed")
+      toast("瀏覽器沒給麥克風權限 —— 要在網址列的權限選單裡允許這個網站用麥克風", true);
+    else if (code === "network")
+      toast("語音辨識連不上（瀏覽器的辨識服務需要網路，離線時用不了）", true);
+    else if (code === "audio-capture")
+      toast("找不到麥克風", true);
+    else toast("語音辨識出錯：" + code, true);
+    voiceStop();
+  };
+
+  rec.onend = () => {
+    // 使用者沒按停、也沒出錯 → 接回去(Chrome 的 continuous 常自己 end)。
+    if (voice.active && !voice.stopping && voice.restarts < VOICE_MAX_RESTARTS) {
+      voice.restarts++;
+      try { rec.start(); return; } catch (_) { /* 落到下面收尾 */ }
+    }
+    voiceStop();
+  };
+
+  try { rec.start(); } catch (err) {
+    reportConsoleError("voiceStart.start", err);
+    voiceStop();
+    toast("語音輸入啟動失敗", true);
+  }
+}
+
+// 只有真的有這支 API 才把鈕放出來(見檔頭第 1 點)。
+function wireVoice() {
+  const mic = $("mic");
+  if (!mic) return;
+  if (!speechCtor()) return;              // 不支援 → 鈕維持 hidden,什麼都不綁
+  loadVoiceLang();
+  mic.classList.remove("hidden");
+  mic.addEventListener("click", voiceRequest);
+  $("voice-consent-ok")?.addEventListener("click", () => {
+    $("voice-consent").close();
+    setVoiceConsent(true);
+    voiceStart();
+  });
+  $("voice-consent-cancel")?.addEventListener("click", () => $("voice-consent").close());
+  $("voice-stop")?.addEventListener("click", voiceStop);
+  $("voice-lang")?.addEventListener("click", () => {
+    const i = VOICE_LANGS.findIndex(l => l.code === voice.lang);
+    setVoiceLang(VOICE_LANGS[(i + 1) % VOICE_LANGS.length].code);
+  });
+  renderVoiceBar();
+}
+
 async function main() {
   wire();
+  wireVoice();                 // 語音輸入(P3-2):不支援就整顆藏著
   if (!(await bootstrap())) return;
   await identifyPersonalLogin();
   if (sessionStorage.getItem(LOGOUT_EVENT)) { await leaveConsole(); return; }
@@ -2577,7 +4057,15 @@ async function main() {
   void window.PocketSessionOps?.loadHub();
   if (signingOut) return;
   if (document.body.dataset.consoleAccess !== "remote") {
+    void loadPrefs();          // 伺服器端偏好(釘選/資料夾/模板)
     loadUsage(); setInterval(() => { if (!signingOut) loadUsage(); }, 120000);
+    $("usage").addEventListener("click", openUsagePanel);
+    $("usage-close")?.addEventListener("click", () => $("usage-panel").close());
+    $("usage-refresh")?.addEventListener("click", () => {
+      usagePanel.status = "loading"; usagePanel.data = null; renderUsagePanel(); void loadUsage();
+    });
+
+    wireDevicesPanel();        // 已配對裝置／憑證(P3-1)
   }
   if ("serviceWorker" in navigator) {
     // scope 要 /console —— sw.js 由 bridge 從 /console/sw.js 服務並帶

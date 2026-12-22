@@ -47,6 +47,7 @@ import sys
 import termios
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -12072,6 +12073,8 @@ async def pair_claim(request: Request, response: Response = None):
             extra.update(scope=CONSOLE_REMOTE_SCOPE, expires=issued + CONSOLE_REMOTE_TOKEN_TTL)
             if meta.get("relay_host"):
                 extra["relay_host"] = meta["relay_host"]
+    # P3-1:記下發放當下的 UA,裝置清單才分得出「哪一列是哪個瀏覽器」。
+    extra = {**(extra or {}), "user_agent": _pair_ua(request)}
     token, device = await asyncio.to_thread(
         _pair_issue_device_token, name, platform, claim_user_id, extra)
     if response is not None and console == CONSOLE_REMOTE_SCOPE and meta.get("relay_host"):
@@ -12440,10 +12443,44 @@ async def _line_delivery_startup():
     task.add_done_callback(_BG_TASKS.discard)
 
 
+#: `last_seen` 的落盤節流(工單 #30 P3-1)。
+#
+# `_check_auth` 刻意**只在記憶體裡**更新 last_seen(每次請求都寫檔 = 每次請求
+# 一次 fsync)。代價是 bridge 一重啟,清單上每一列的「最後使用」就退回發放時間
+# —— 而「裝置清單」這個功能的全部價值就在那一欄。
+#
+# 折衷:在**讀清單**的時候順手落盤一次(最多 5 分鐘一次)。讀清單是人按出來的
+# 動作,不是熱路徑;而且正好就是那一欄要被看的時刻。
+_DEVICE_SEEN_FLUSH = {"ts": 0.0}
+_DEVICE_SEEN_FLUSH_EVERY = 300.0
+
+
+def _pair_ua(request: Request) -> str:
+    """User-Agent,截短。清單上要能分辨「哪一列是我現在這台」——
+    名字全都叫 "Console" 的時候,UA 是唯一的線索。
+
+    截到 200 字:UA 字串本來就會長到荒謬,而且這個值會原樣進偏好/裝置清單
+    再送回瀏覽器。前端負責跳脫,這裡負責不讓它無界。
+    """
+    return str(request.headers.get("user-agent") or "")[:200]
+
+
+def _device_tokens_flush() -> None:
+    """把記憶體裡的 last_seen 落盤(**同步**,由 to_thread 呼叫)。"""
+    with _PAIR_LOCK:
+        _save_device_tokens(_DEVICE_TOKENS)
+    _DEVICE_SEEN_FLUSH["ts"] = time.time()
+
+
 @app.get("/pair/devices")
 async def pair_devices(request: Request):
     """List paired devices (desktop only). Tokens are returned hashed, not raw."""
     _check_auth(request)
+    # 呼叫端手上的 token → 它自己那一列要標出來。P3-1 的紅線是「撤銷只能撤
+    # 別人,撤自己要二次確認」,而前端要能執行那條規則就得先知道哪一列是自己。
+    auth = request.headers.get("authorization", "")
+    mine = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    mine_id = _short_hash(mine) if mine and not hmac.compare_digest(mine, BRIDGE_TOKEN) else ""
     with _PAIR_LOCK:
         out = [
             # scope/expires 一起吐出去:機主 2026-10-30 拍板「可撤銷比可觀察
@@ -12456,9 +12493,20 @@ async def pair_devices(request: Request):
              "scope": d.get("scope") or None,
              "is_remote_console": str(d.get("scope") or "") == CONSOLE_REMOTE_SCOPE,
              "expires": d.get("expires"),
-             "created": d.get("created"), "last_seen": d.get("last_seen")}
+             "created": d.get("created"), "last_seen": d.get("last_seen"),
+             # P3-1:UA 是「這列到底是誰」的唯一線索(名字全都叫 Console 時)。
+             "user_agent": d.get("user_agent") or "",
+             # 自己那一列。撤自己 = 當場登出,所以 UI 要能分辨並要求二次確認。
+             "is_current": bool(mine_id) and _short_hash(t) == mine_id}
             for t, d in _DEVICE_TOKENS.items()
         ]
+    if time.time() - _DEVICE_SEEN_FLUSH["ts"] > _DEVICE_SEEN_FLUSH_EVERY:
+        # 讀清單時順手把 last_seen 落盤(見 _DEVICE_SEEN_FLUSH 的註解)。
+        # 失敗不該讓清單讀不到 —— 清單是唯讀的事,落盤只是順手。
+        try:
+            await asyncio.to_thread(_device_tokens_flush)
+        except Exception as exc:  # noqa: BLE001
+            _log_exc("pair_devices.flush", exc, expected=True)
     return {"devices": out}
 
 
@@ -12501,7 +12549,24 @@ async def pair_revoke(request: Request):
         _log_exc("pair_revoke", _exc, expected=True)
         body = {}
     dev_id = (body.get("id") or "").strip()
+    # P3-1 紅線:**撤自己要二次確認**。前端已經會問一次,但伺服器這邊也要擋 ——
+    # 一次誤點就把自己登出、而且 token 是不可逆地從表裡刪掉(沒有「復原」),
+    # 這種操作不該只靠 UI 的一道閘。
+    #
+    # 用 master BRIDGE_TOKEN 呼叫的人**撤不到自己**(master 不在這張表裡),
+    # 所以這條規則只會擋到「拿 device token 撤自己那一列」的情況 —— 也就是
+    # 真的會把自己鎖在外面的那一種。
+    auth = request.headers.get("authorization", "")
+    mine = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if (mine and not hmac.compare_digest(mine, BRIDGE_TOKEN)
+            and _short_hash(mine) == dev_id and not body.get("confirm_self")):
+        raise http_err(409, "REVOKE_SELF_NEEDS_CONFIRM",
+                       "這是你現在用的憑證,撤銷後這台電腦會立刻登出",
+                       "確定要撤就再送一次並帶 confirm_self: true")
     removed = await asyncio.to_thread(_pair_revoke_locked, dev_id)
+    if removed:
+        _log_event("pair_revoked", device_id=dev_id, count=removed,
+                   self_revoke=bool(mine and _short_hash(mine) == dev_id))
     return {"revoked": removed}
 
 
@@ -15937,7 +16002,7 @@ async def pair_claim_voucher(request: Request):
     account_id = str(payload.get("account_id") or "")
     token, device = await asyncio.to_thread(
         _pair_issue_device_token, name, platform, None,
-        {"pocket_account_id": account_id})
+        {"pocket_account_id": account_id, "user_agent": _pair_ua(request)})
     _log_event("pair_claim_voucher",
                device=name, platform=platform,
                account_hash=_short_hash(account_id),
@@ -19234,10 +19299,46 @@ def _estimate_cost_usd(model, input_tokens=0, output_tokens=0,
 _cc_cum_cache: dict = {}
 
 
+def _cc_cum_day_key(ts) -> str:
+    """transcript 的 ISO 時間戳 → **本機時區**的 `YYYY-MM-DD`。
+
+    為什麼不是切 UTC:使用者問的是「我今天燒了多少」,台北 08:00 之前的事在
+    UTC 還算昨天 —— 切 UTC 會讓一整個早上的用量掛在前一天的柱子上。
+    解不動就回空字串(該筆不進日桶,但仍進總計與模型桶 —— 寧可少一根柱子,
+    不要把它算到錯的一天)。
+    """
+    if not ts:
+        return ""
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")) \
+            .astimezone().strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+#: 每條 transcript 的 by_day 桶最多留幾天。趨勢圖只畫 7 天,留 60 天是給
+#: 「今天沒跑、想看上週」的情況留餘裕;再多就只是讓一個快取無界長大。
+_CC_CUM_DAY_CAP = 60
+
+
 def _cc_cum_state_new() -> dict:
+    # by_model / by_day(工單 #30 P1-3):用量儀表原本只有一個「今日總計」,
+    # 要拆成「依 session / 依模型 / 近 7 日」就得在**累加的時候**分桶 ——
+    # 事後再掃一次 transcript 等於把這個增量讀取器的全部好處丟掉。
+    # 兩個桶都掛在既有的增量狀態上,所以分組是免費的(mtime+size 沒動 = 零讀取)。
     return {"offset": 0, "mtime": -1.0, "seen": set(), "carry": "",
             "input": 0, "output": 0, "cache_read": 0, "cache_write": 0,
-            "cost": 0.0, "priced": 0, "model": None}
+            "cost": 0.0, "priced": 0, "model": None,
+            "by_model": {}, "by_day": {}}
+
+
+def _cc_cum_bucket(store: dict, key: str) -> dict:
+    b = store.get(key)
+    if b is None:
+        b = store[key] = {"input": 0, "output": 0, "cache_read": 0,
+                          "cache_write": 0, "cost": 0.0, "priced": 0}
+    return b
 
 
 def _cc_cum_ingest_line(st: dict, line: str):
@@ -19285,6 +19386,25 @@ def _cc_cum_ingest_line(st: dict, line: str):
     if cost is not None:
         st["cost"] += cost
         st["priced"] += 1
+    # 分桶(P1-3)。鍵刻意用 transcript 自己的 `timestamp`,**不是** now() ——
+    # 增量讀取可能在幾天後才補讀到舊行,用 now() 會把上週的用量算進今天。
+    # 時間戳是 UTC ISO;日界切在**本機時區**,因為使用者講的「今天」是本機的
+    # 今天(`_cc_cum_day_key` 負責換算)。
+    for store, key in ((st["by_model"], model or "unknown"),
+                       (st["by_day"], _cc_cum_day_key(rec.get("timestamp")))):
+        if not key:
+            continue
+        b = _cc_cum_bucket(store, key)
+        b["input"] += inp
+        b["output"] += outp
+        b["cache_read"] += cr
+        b["cache_write"] += cw
+        if cost is not None:
+            b["cost"] += cost
+            b["priced"] += 1
+    if len(st["by_day"]) > _CC_CUM_DAY_CAP:
+        for stale in sorted(st["by_day"])[:-_CC_CUM_DAY_CAP]:
+            st["by_day"].pop(stale, None)
 
 
 def _cc_cum_public(st: dict):
@@ -19306,7 +19426,18 @@ def _cc_cum_public(st: dict):
 
 def _cc_cum_usage_cached(jsonl):
     """這條 CC session 的**累計** token 用量與估算花費 → dict 或 None。
-    增量讀取:mtime+size 沒動就零讀取;動了只讀 offset 之後的新內容。"""
+    增量讀取:mtime+size 沒動就零讀取;動了只讀 offset 之後的新內容。
+
+    ⚠️ 這支的輸出會進**每一列** session row 的 meta —— 分桶明細(by_model /
+    by_day)刻意**不**在這裡吐,否則列表熱路徑每列都多揹幾 KB。要明細請走
+    `_cc_cum_state_cached`(工單 #30 P1-3 的用量儀表就是走那條)。
+    """
+    st = _cc_cum_state_cached(jsonl)
+    return _cc_cum_public(st) if st is not None else None
+
+
+def _cc_cum_state_cached(jsonl):
+    """同上,但回**原始累加狀態**(含 by_model / by_day 兩個桶)。"""
     if not jsonl:
         return None
     try:
@@ -19315,10 +19446,11 @@ def _cc_cum_usage_cached(jsonl):
     except OSError:
         return None
     st = _cc_cum_cache.get(jsonl)
-    if st is None or size < st["offset"]:
-        st = _cc_cum_state_new()       # 新檔 / 檔案變短(truncate)→ 重算
+    if st is None or size < st["offset"] or "by_day" not in st:
+        # 新檔 / 檔案變短(truncate)/ 舊格式的快取(沒有分桶)→ 重算
+        st = _cc_cum_state_new()
     if st["offset"] == size and st["mtime"] == mtime:
-        return _cc_cum_public(st)
+        return st
     try:
         with open(jsonl, "rb") as f:
             f.seek(st["offset"])
@@ -19338,7 +19470,7 @@ def _cc_cum_usage_cached(jsonl):
     if len(_cc_cum_cache) > 256:
         _cc_cum_cache.clear()          # 罕見;重掃一次換掉無界成長
     _cc_cum_cache[jsonl] = st
-    return _cc_cum_public(st)
+    return st
 
 
 def _cc_tail_preview(jsonl: str) -> str:
@@ -31071,6 +31203,716 @@ async def v2_session_cards(session_id: str, request: Request, limit: int = 100,
     sid = getattr(store, "media_session_id", "") or ""
     snap["durable_seq"] = (await asyncio.to_thread(_event_latest_seq, sid)) if sid else 0
     return snap
+
+
+# ═══════════════ 對話內容全文搜尋(工單 #30 P1-1,2026-12-22)═══════════════
+#
+# 為什麼要有伺服器端搜尋:console 以前只比會話**標題/ID**(前端
+# `workMatches`),而使用者記得的是「我那天叫它改哪個檔」。把 transcript 拉到
+# 前端搜不可行 —— 一條活躍 session 的 transcript 動輒幾十 MB,而且前端手上
+# 本來就沒有卡片庫上限(`POCKET_CARD_STORE_MAX`,預設 2000 張)以外的那段。
+#
+# 兩個來源,成本由低到高:
+#   1. **常駐卡片庫**(純記憶體,免費)—— 而且卡片有 id,前端可以直接捲到那張卡。
+#      ⚠️ 只掃**已經存在**的 store,絕不冷載。這與 `_registry_card_store` /
+#      `_cc2_card_store` 同一個原則:為了一次搜尋把十幾條歷史會話的 digest
+#      叫醒,等於讓查詢驅動一輪檔案系統讀寫,還會改變「這條會話算不算活著」。
+#   2. **cc2 的 transcript jsonl**(有界,跑在 worker thread)—— 補的正是卡片庫
+#      上限之外的那段歷史。每條 session 只回頭讀尾端固定位元組。
+#
+# 已知落差(照實回報在 `gaps`,不要以為是漏寫):非 cc2 的 provider 若此刻沒有
+# 常駐 store(沒人開過那條會話),它更早的歷史搜不到 —— 那些歷史住在各自的
+# app-server/daemon 裡,bridge 沒有可直接掃的本機檔案。
+_SEARCH_MAX_HITS = 60                  # 回傳上限(前端只需要「夠你挑」)
+_SEARCH_PER_SESSION = 5                # 單一會話最多幾筆,免得一條洗版
+_SEARCH_SNIPPET_PAD = 90               # 命中前後各留多少字
+_SEARCH_TRANSCRIPT_TAIL = 4_000_000    # 每條 transcript 最多回頭讀這麼多位元組
+_SEARCH_DEADLINE = 8.0                 # 整次查詢的牆鐘預算(秒)
+
+
+def _search_fold(value: str) -> str:
+    """搜尋用的正規化。**必須**與前端 `foldSearchText` 同一套規則
+    (NFKD → 去組合記號 → NFKC → lowercase);兩邊不一致的話會變成
+    「後端說有命中、前端高亮不到那個字」這種查不出來的假 bug。
+
+    ASCII 快路徑不是微優化:transcript 的絕大多數位元組是程式碼與英文,
+    逐字元跑 `unicodedata.category` 會讓掃一條大檔從毫秒級變成秒級。
+    NFKD/NFKC 在純 ASCII 上是恆等變換,且 ASCII 沒有組合記號,所以安全。
+    """
+    s = str(value or "")
+    if s.isascii():
+        return s.lower()
+    try:
+        d = unicodedata.normalize("NFKD", s)
+        d = "".join(ch for ch in d if unicodedata.category(ch)[0] != "M")
+        return unicodedata.normalize("NFKC", d).lower()
+    except Exception as _exc:  # noqa: BLE001 — 孤立 surrogate 之類:至少別炸
+        _log_exc("_search_fold", _exc, expected=True)
+        return s.lower()
+
+
+def _search_terms(q: str) -> list:
+    """查詢字串 → 詞列。全形空白(U+3000)在 NFKC 後會變成半形空白,
+    所以摺疊完再切就夠了,不必另外列舉。"""
+    return [t for t in _search_fold(q).split() if t]
+
+
+def _search_hit_at(folded_text: str, terms: list) -> int:
+    """全部詞都出現才算命中(與前端 `workMatches` 的 AND 語意一致);
+    回傳第一個詞的位置,-1 = 不命中。"""
+    if not terms:
+        return -1
+    first = -1
+    for i, term in enumerate(terms):
+        at = folded_text.find(term)
+        if at < 0:
+            return -1
+        if i == 0:
+            first = at
+    return first
+
+
+def _search_snippet(text: str, terms: list) -> str:
+    """命中處的前後文片段(**原文**,不是摺疊後的字)。
+
+    摺疊後的索引不能直接拿回原文切 —— NFKD 會改變長度(「が」1 字 → 2 碼元),
+    切錯位置會把字切成半個。所以這裡先在原文的 casefold 版上找(長度不變),
+    找不到才退回「從頭給一段」。寧可片段位置差幾個字,也不要回傳切壞的內容。
+    """
+    raw = str(text or "")
+    at = -1
+    for term in terms:
+        at = raw.lower().find(term)
+        if at >= 0:
+            break
+    if at < 0:
+        return raw[:_SEARCH_SNIPPET_PAD * 2].strip()
+    start = max(0, at - _SEARCH_SNIPPET_PAD)
+    end = min(len(raw), at + len(terms[0]) + _SEARCH_SNIPPET_PAD)
+    out = raw[start:end].strip()
+    return ("…" if start > 0 else "") + out + ("…" if end < len(raw) else "")
+
+
+def _search_card_text(card: dict) -> str:
+    """一張卡裡「使用者看得到的字」。只取文字面 —— 附件路徑、工具參數那些不進
+    搜尋範圍:搜得到但點進去看不到,比搜不到更令人困惑。"""
+    body = card.get("body") or {}
+    for key in ("text", "fallback_text"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+def _search_resident_stores() -> list:
+    """`[(v2 session id, store)]` —— **已經常駐**的卡片庫,絕不新建。
+
+    前綴照 `_v2_card_source` 的對照表,前端才能把 `session_id` 直接餵給
+    `openSession()`。
+    """
+    out: list = []
+    try:
+        if cc_sdk.enabled():
+            for name, sess in list(cc_sdk.registry().sessions.items()):
+                store = getattr(getattr(sess, "digest", None), "store", None)
+                if store is not None:
+                    out.append((f"cc2:{name}", store))
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_search_resident_stores.cc2", _exc, expected=True)
+    for cache, prefix in ((_CX_CARD_DIGESTS, "codex:"),
+                          (_HP_CARD_DIGESTS, "hermes:"),
+                          (_OC_CARD_DIGESTS, "openclaw:"),
+                          (_GM_CARD_DIGESTS, "gemini:"),
+                          (_GK_CARD_DIGESTS, "grok:"),
+                          (_OCE_CARD_DIGESTS, "opencode:"),
+                          (_MU_CARD_DIGESTS, "muse:")):
+        try:
+            for ref, digest in list(cache.items()):
+                store = getattr(digest, "store", None)
+                if store is not None:
+                    out.append((prefix + str(ref), store))
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("_search_resident_stores.cache", _exc, expected=True)
+    return out
+
+
+def _search_scan_store(sid: str, store, terms: list) -> list:
+    """一座卡片庫 → 命中列(新的在前)。純記憶體,不碰檔案。"""
+    hits: list = []
+    cards = getattr(store, "cards", None) or {}
+    for cid in reversed(list(getattr(store, "order", None) or [])):
+        card = cards.get(cid)
+        if not isinstance(card, dict):
+            continue
+        text = _search_card_text(card)
+        if not text or _search_hit_at(_search_fold(text), terms) < 0:
+            continue
+        hits.append({"session_id": sid, "card_id": cid,
+                     "role": card.get("role") or "",
+                     "ts": _roster_ts_epoch(card.get("ts")),
+                     "snippet": _search_snippet(text, terms),
+                     "source": "cards"})
+        if len(hits) >= _SEARCH_PER_SESSION:
+            break
+    return hits
+
+
+def _search_scan_transcript(sid: str, path: str, terms: list) -> list:
+    """transcript jsonl 尾端掃描(**同步**,只准從 `asyncio.to_thread` 進來)。
+
+    回傳的命中**沒有 card_id** —— 那段歷史不在卡片庫裡,前端只能開那條會話
+    並把片段顯示出來。誠實標 `source: "transcript"`,UI 才能說明「這筆在更早
+    的歷史裡,開啟後需要往上翻」。
+    """
+    hits: list = []
+    try:
+        with open(path, "rb") as f:
+            start = 0
+            if os.path.getsize(path) > _SEARCH_TRANSCRIPT_TAIL:
+                f.seek(-_SEARCH_TRANSCRIPT_TAIL, os.SEEK_END)
+                start = f.tell()
+            chunk = f.read().decode("utf-8", "replace")
+    except FileNotFoundError:
+        return hits
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("_search_scan_transcript.open", _exc, expected=True)
+        return hits
+    lines = chunk.splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]                  # 切半的那一行丟掉
+    for line in reversed(lines):
+        # 先用整行粗篩,避開「每行都 json.loads」—— 一條大 transcript 幾萬行,
+        # 全部解析會把 8 秒預算吃光。粗篩過了才付解析的錢。
+        if _search_hit_at(_search_fold(line), terms) < 0:
+            continue
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("_search_scan_transcript.line", _exc, expected=True)
+            continue
+        if d.get("type") not in ("user", "assistant"):
+            continue
+        text = _blocks_text((d.get("message") or {}).get("content"))
+        # 粗篩可能是命中在工具參數/系統包裹上 —— 那些不是「對話內容」,不算。
+        if not text or _search_hit_at(_search_fold(text), terms) < 0:
+            continue
+        hits.append({"session_id": sid, "card_id": "",
+                     "role": d.get("type") or "",
+                     "ts": _roster_ts_epoch(d.get("timestamp")),
+                     "snippet": _search_snippet(text, terms),
+                     "source": "transcript"})
+        if len(hits) >= _SEARCH_PER_SESSION:
+            break
+    return hits
+
+
+# ═════════ Console 偏好(工單 #30 P2-1/P2-2/P2-3,2026-12-22)═════════
+#
+# 三個項目都在要同一件事:**把一份「只存在這台瀏覽器」的狀態搬上主機**。
+#   ‧ P2-2 釘選:以前只在 localStorage —— 換電腦、換瀏覽器、清快取就沒了。
+#   ‧ P2-1 資料夾/專案分組:新概念,一開始就該在伺服器。
+#   ‧ P2-3 Prompt 快捷庫:模板是資產,更不該綁在一個瀏覽器設定檔裡。
+#
+# 所以只開**一份**偏好檔、一支讀、一支寫。三個各開一套的下場是三份幾乎一樣的
+# 讀寫/驗證/上限程式碼,而且下次加第四個時沒人知道該抄哪一份。
+#
+# ## 併發
+# 寫入是**逐鍵取代**(POST 帶哪個鍵就只動哪個鍵),同鍵 last-write-wins。
+# 沒有 rev/CAS:這是偏好不是帳本,兩個分頁同時改釘選的最壞結果是其中一個的
+# 改動被蓋掉 —— 而使用者下一個動作就會看到並再按一次。為了這個加樂觀鎖,
+# 代價(每次寫都要先讀 rev、衝突要有 UI)遠大於收益。
+#
+# ## 為什麼不進 canonical.db
+# canonical.db 是對話的真相來源(512 MB、WAL、跨 app 共用)。把「這台 console
+# 的 UI 偏好」塞進去等於讓一個純前端設定變成需要 schema migration 的東西。
+# 一份 JSON 檔、壞掉就當空的,是對的量級。
+_CONSOLE_PREFS_FILE = os.path.expanduser(os.environ.get(
+    "POCKET_CONSOLE_PREFS", "~/.pocket/console-prefs.json"))
+
+#: 每個鍵的上限。這份檔是**使用者可寫、而且會原樣送回瀏覽器**的狀態 ——
+#: 沒有上限的話,一支壞掉的 client(或一次手滑的貼上)就能讓它長到讓
+#: 每次開頁都卡住,而且永遠不會自己縮回去。
+_PREFS_MAX_PINS = 200
+_PREFS_MAX_FOLDERS = 100
+_PREFS_MAX_TEMPLATES = 100
+_PREFS_MAX_SESSION_ID = 200
+_PREFS_MAX_NAME = 60
+_PREFS_MAX_TEMPLATE_BODY = 4000
+
+_CONSOLE_PREFS_CACHE: dict = {"data": None, "mtime": -1.0}
+
+
+def _console_prefs_empty() -> dict:
+    return {"pins": [], "folders": [], "assignments": {}, "templates": []}
+
+
+def _console_prefs_load() -> dict:
+    """偏好檔 → dict(**同步**:呼叫端用 `asyncio.to_thread`)。
+
+    壞掉/讀不到一律回空的預設 —— 一份 UI 偏好檔沒有「修復」這個選項,
+    擋住整個 console 才是真的壞。
+    """
+    try:
+        mtime = os.path.getmtime(_CONSOLE_PREFS_FILE)
+    except OSError:
+        _CONSOLE_PREFS_CACHE["data"] = None
+        return _console_prefs_empty()
+    cached = _CONSOLE_PREFS_CACHE["data"]
+    if cached is not None and _CONSOLE_PREFS_CACHE["mtime"] == mtime:
+        return json.loads(json.dumps(cached))      # 給呼叫端一份可改的拷貝
+    try:
+        with open(_CONSOLE_PREFS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc("_console_prefs_load", exc, expected=True)
+        return _console_prefs_empty()
+    if not isinstance(data, dict):
+        return _console_prefs_empty()
+    out = {**_console_prefs_empty(), **{k: v for k, v in data.items()
+                                        if k in _console_prefs_empty()}}
+    _CONSOLE_PREFS_CACHE["data"] = json.loads(json.dumps(out))
+    _CONSOLE_PREFS_CACHE["mtime"] = mtime
+    return out
+
+
+def _console_prefs_save(data: dict) -> None:
+    """原子寫(**同步**)。先寫 .tmp 再 replace —— 偏好檔被寫到一半截斷的話,
+    下次開頁就是「釘選全沒了」,而且使用者完全不知道為什麼。"""
+    os.makedirs(os.path.dirname(_CONSOLE_PREFS_FILE), exist_ok=True)
+    tmp = _CONSOLE_PREFS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, _CONSOLE_PREFS_FILE)
+    _CONSOLE_PREFS_CACHE["data"] = json.loads(json.dumps(data))
+    try:
+        _CONSOLE_PREFS_CACHE["mtime"] = os.path.getmtime(_CONSOLE_PREFS_FILE)
+    except OSError:
+        _CONSOLE_PREFS_CACHE["mtime"] = -1.0
+
+
+def _prefs_str(value, limit: int) -> str:
+    """單行、去頭尾空白、按 **code point** 截斷的字串。非字串一律回空(= 丟掉)。
+
+    為什麼不 `str(value)`:那會把 `{"a": 1}` 變成字面上的 `"{'a': 1}"` 然後
+    當成一個合法的 session id 存進去 —— 一個壞掉的 client 就能把垃圾種進
+    偏好檔,而且那串垃圾之後會原樣送回瀏覽器。寧可丟掉也不要「盡力轉型」。
+    (這一條是測試先抓到的:`pins: [{"a": 1}]` 原本真的存得進去。)
+
+    按 code point 而不是 UTF-16 code unit:這些值是會顯示給人看的名字
+    (資料夾名、模板標題),按 code unit 切會把 emoji 切成半個。
+    """
+    if not isinstance(value, str):
+        return ""
+    return "".join(list(" ".join(value.split()))[:limit])
+
+
+def _prefs_clean_pins(raw) -> list:
+    """釘選 = session id 的**有序**去重列。順序留著是因為它就是使用者按下去的
+    順序,UI 之後要「依釘選順序排」才有東西可排。"""
+    out, seen = [], set()
+    for item in (raw if isinstance(raw, list) else [])[:_PREFS_MAX_PINS * 2]:
+        sid = _prefs_str(item, _PREFS_MAX_SESSION_ID)
+        if sid and sid not in seen:
+            seen.add(sid)
+            out.append(sid)
+        if len(out) >= _PREFS_MAX_PINS:
+            break
+    return out
+
+
+def _prefs_clean_folders(raw) -> list:
+    """資料夾 = `[{id, name, workdir}]`。
+
+    `workdir` 是**對位用**而不是權限用:console 用它把「新開的 session 落在
+    哪個資料夾」自動猜對。bridge 這裡刻意**不**驗證這條路徑存不存在 ——
+    驗了就等於拿 console 的偏好檔去探測主機檔案系統,而這支端點的授權等級
+    不該有那個能力。
+    """
+    out, seen = [], set()
+    for item in (raw if isinstance(raw, list) else [])[:_PREFS_MAX_FOLDERS * 2]:
+        if not isinstance(item, dict):
+            continue
+        fid = _prefs_str(item.get("id"), _PREFS_MAX_NAME)
+        name = _prefs_str(item.get("name"), _PREFS_MAX_NAME)
+        if not fid or not name or fid in seen:
+            continue
+        seen.add(fid)
+        row = {"id": fid, "name": name}
+        workdir = _prefs_str(item.get("workdir"), 400)
+        if workdir:
+            row["workdir"] = workdir
+        out.append(row)
+        if len(out) >= _PREFS_MAX_FOLDERS:
+            break
+    return out
+
+
+def _prefs_clean_assignments(raw, folder_ids: set) -> dict:
+    """`{session_id: folder_id}`。指到不存在的資料夾一律丟掉 —— 留著的話
+    那些 session 會從清單上**整個消失**(它們被分到一個畫不出來的群組)。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for sid, fid in list(raw.items())[:_PREFS_MAX_PINS * 4]:
+        sid = _prefs_str(sid, _PREFS_MAX_SESSION_ID)
+        fid = _prefs_str(fid, _PREFS_MAX_NAME)
+        if sid and fid and fid in folder_ids:
+            out[sid] = fid
+    return out
+
+
+def _prefs_clean_templates(raw) -> list:
+    """Prompt 模板 = `[{id, title, body}]`。`{{變數}}` 原樣存著 —— 佔位符的
+    語意完全在前端(游標落在第一個),bridge 不該懂也不該改寫它。"""
+    out, seen = [], set()
+    for item in (raw if isinstance(raw, list) else [])[:_PREFS_MAX_TEMPLATES * 2]:
+        if not isinstance(item, dict):
+            continue
+        tid = _prefs_str(item.get("id"), _PREFS_MAX_NAME)
+        title = _prefs_str(item.get("title"), _PREFS_MAX_NAME)
+        # body 保留換行(模板常是多行),所以不走 _prefs_str 的壓空白
+        raw_body = item.get("body")
+        body = "".join(list(raw_body)[:_PREFS_MAX_TEMPLATE_BODY]) \
+            if isinstance(raw_body, str) else ""
+        if not tid or not title or not body.strip() or tid in seen:
+            continue
+        seen.add(tid)
+        out.append({"id": tid, "title": title, "body": body})
+        if len(out) >= _PREFS_MAX_TEMPLATES:
+            break
+    return out
+
+
+def _console_prefs_sanitize(data: dict) -> dict:
+    folders = _prefs_clean_folders(data.get("folders"))
+    return {"pins": _prefs_clean_pins(data.get("pins")),
+            "folders": folders,
+            "assignments": _prefs_clean_assignments(
+                data.get("assignments"), {f["id"] for f in folders}),
+            "templates": _prefs_clean_templates(data.get("templates"))}
+
+
+@app.get("/app/v2/console/prefs")
+async def v2_console_prefs_read(request: Request):
+    """Console 的伺服器端偏好:釘選 / 資料夾 / 分派 / Prompt 模板。"""
+    _check_auth(request)
+    data = await asyncio.to_thread(_console_prefs_load)
+    return {**_console_prefs_sanitize(data),
+            "limits": {"pins": _PREFS_MAX_PINS, "folders": _PREFS_MAX_FOLDERS,
+                       "templates": _PREFS_MAX_TEMPLATES,
+                       "template_body": _PREFS_MAX_TEMPLATE_BODY}}
+
+
+@app.post("/app/v2/console/prefs")
+async def v2_console_prefs_write(request: Request):
+    """**逐鍵取代**:body 裡帶哪個鍵就只覆蓋哪個鍵,沒帶的原封不動。
+
+    這個語意很重要 —— 整份覆蓋的話,任何一個還不認得新欄位的舊 client
+    存一次釘選就會把別人的模板清空。
+    """
+    _check_auth(request)
+    # `_json_body` 已經把非物件(list / 裸值 / 壞 JSON)一律收斂成 {},所以
+    # 這裡不另外判型 —— 那條分支永遠不會被走到,留著只是讓人以為有防線。
+    # 非物件的 body 會落到下面的 PREFS_NO_KNOWN_KEY,而那個錯誤訊息還會列出
+    # 可寫的欄位,對呼叫端更有用。
+    body = await _json_body(request)
+    known = set(_console_prefs_empty())
+    touched = [k for k in body if k in known]
+    if not touched:
+        raise http_err(400, "PREFS_NO_KNOWN_KEY",
+                       "沒有可寫的欄位", "可寫:" + ", ".join(sorted(known)))
+    current = await asyncio.to_thread(_console_prefs_load)
+    merged = {**current, **{k: body[k] for k in touched}}
+    clean = _console_prefs_sanitize(merged)
+    await asyncio.to_thread(_console_prefs_save, clean)
+    _log_event("console_prefs_write", keys=",".join(sorted(touched)),
+               pins=len(clean["pins"]), folders=len(clean["folders"]),
+               templates=len(clean["templates"]))
+    return {"ok": True, **clean}
+
+
+# ═════════ 用量儀表拆分(工單 #30 P1-3,2026-12-22)═════════
+#
+# Console 頂部原本只有一行「今日總計」—— 而且**它根本沒在顯示**:前端
+# `loadUsage` 讀的是 `d.cost_usd` / `d.tokens` / `d.today.*`,`/app/v1/usage`
+# 回的卻是 `{codex:{…}, claude:{…}}`,沒有一個欄位對得上,於是那塊永遠 hidden。
+# (這條查證寫在這裡是因為「看起來只是沒資料」與「接錯欄位」在畫面上長得
+# 一模一樣,下一個人會再誤判一次。)
+#
+# 這支端點回三種切法 + 近 7 日趨勢。資料來自 `_cc_cum_state_cached` 的分桶 ——
+# 那是既有的**增量** transcript 讀取器,mtime+size 沒動就零讀取,所以拆分幾乎
+# 不用付錢。刻意**不**另外全掃一次 `~/.claude/projects`。
+#
+# 誠實面(兩條,都必須畫在 UI 上):
+#   ‧ 花費是**估算**:單價快照 × token,cache 倍率近似 —— 不是帳單。
+#   ‧ 只涵蓋 cc2(Claude Code)。codex / gemini / grok / opencode / muse 的
+#     每輪 token 用量不經過 bridge,沒得算;hermes persona 走 gateway。
+#     清單少一家不等於那家沒花錢。
+_USAGE_TREND_DAYS = 7
+_USAGE_BREAKDOWN_GAPS = (
+    "只涵蓋 Claude Code(cc2):其餘 provider 的每輪 token 用量不經過 bridge",
+    "花費為估算值(單價快照 × token,cache 倍率近似),不是帳單",
+)
+
+
+def _usage_bucket_tokens(b: dict) -> int:
+    """一個桶的 token 總數。cache_read 也算進去 —— 它一樣是讀進模型的 token,
+    只是便宜。漏掉它會讓長對話的數字看起來莫名其妙地小。"""
+    return (int(b.get("input") or 0) + int(b.get("output") or 0)
+            + int(b.get("cache_read") or 0) + int(b.get("cache_write") or 0))
+
+
+def _usage_bucket_public(b: dict) -> dict:
+    out = {"tokens": _usage_bucket_tokens(b),
+           "input": int(b.get("input") or 0),
+           "output": int(b.get("output") or 0),
+           "cache_read": int(b.get("cache_read") or 0),
+           "cache_write": int(b.get("cache_write") or 0)}
+    if b.get("priced"):
+        out["cost_usd"] = round(float(b.get("cost") or 0.0), 4)
+    return out
+
+
+def _usage_collect_cc2() -> tuple:
+    """(每 session 一列, 依模型, 依日) —— 全部來自既有的增量讀取器。
+
+    **同步**函式:它會讀檔(雖然多半是零讀取的快取命中),所以呼叫端一律用
+    `asyncio.to_thread` 包起來,不准跑在事件圈上。
+    """
+    sessions: list = []
+    by_model: dict = {}
+    by_day: dict = {}
+    if not cc_sdk.enabled():
+        return sessions, by_model, by_day
+    for name, sess in list(cc_sdk.registry().sessions.items()):
+        path = cc_sdk.transcript_path(sess)
+        if not path:
+            continue
+        st = _cc_cum_state_cached(path)
+        if not st:
+            continue
+        row = _usage_bucket_public(st)
+        if not row["tokens"]:
+            continue          # 沒跑過的 session 不佔版面
+        row["session_id"] = f"cc2:{name}"
+        row["title"] = name
+        if st.get("model"):
+            row["model"] = st["model"]
+        if getattr(sess, "archived", False):
+            row["archived"] = True
+        sessions.append(row)
+        for model, b in (st.get("by_model") or {}).items():
+            tgt = _cc_cum_bucket(by_model, model)
+            for k in ("input", "output", "cache_read", "cache_write", "priced"):
+                tgt[k] += int(b.get(k) or 0)
+            tgt["cost"] += float(b.get("cost") or 0.0)
+        for day, b in (st.get("by_day") or {}).items():
+            tgt = _cc_cum_bucket(by_day, day)
+            for k in ("input", "output", "cache_read", "cache_write", "priced"):
+                tgt[k] += int(b.get(k) or 0)
+            tgt["cost"] += float(b.get("cost") or 0.0)
+    return sessions, by_model, by_day
+
+
+def _usage_trend(by_day: dict, days: int) -> list:
+    """近 N 日,舊→新,**補零**。沒有補零的話前端畫出來的柱子會把「沒跑的
+    那天」整根跳過,趨勢就看不出斷點 —— 而「哪天沒跑」正是趨勢圖的重點之一。
+    """
+    from datetime import date, timedelta
+    today = date.today()
+    out = []
+    for i in range(days - 1, -1, -1):
+        key = (today - timedelta(days=i)).strftime("%Y-%m-%d")
+        b = by_day.get(key)
+        row = _usage_bucket_public(b) if b else {
+            "tokens": 0, "input": 0, "output": 0,
+            "cache_read": 0, "cache_write": 0}
+        row["date"] = key
+        out.append(row)
+    return out
+
+
+@app.get("/app/v2/usage/breakdown")
+async def v2_usage_breakdown(request: Request, days: int = _USAGE_TREND_DAYS):
+    """用量拆分:依 session / 依模型 / 近 N 日趨勢。
+
+    `days` 夾在 1–30(趨勢圖是縮圖不是報表;要更長的歷史請看帳單)。
+    """
+    _check_auth(request)
+    # 明確夾,不靠 `days or 7` 的 falsy 預設 —— `days=0` 會被那個寫法悄悄變成
+    # 7 天,與 docstring 寫的「夾在 1–30」不一致;這種「文件說一套、程式做
+    # 另一套」的小落差,查起來比壞掉還久。
+    span = max(1, min(int(days), 30))
+    try:
+        sessions, by_model, by_day = await asyncio.to_thread(_usage_collect_cc2)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc("v2_usage_breakdown", exc, expected=True)
+        sessions, by_model, by_day = [], {}, {}
+    sessions.sort(key=lambda r: r.get("tokens") or 0, reverse=True)
+    models = [{**_usage_bucket_public(b), "model": m}
+              for m, b in by_model.items()]
+    models.sort(key=lambda r: r.get("tokens") or 0, reverse=True)
+    trend = _usage_trend(by_day, span)
+    total = {"tokens": sum(r["tokens"] for r in sessions),
+             "cost_usd": round(sum(r.get("cost_usd") or 0.0
+                                   for r in sessions), 4)}
+    return {"total": total, "today": trend[-1] if trend else None,
+            "by_session": sessions[:50], "by_model": models,
+            "trend": trend, "trend_days": span,
+            "cost_is_estimate": True,
+            "gaps": list(_USAGE_BREAKDOWN_GAPS)}
+
+
+# ═════════ 封存清單(工單 #30 P1-2,2026-12-22)═════════
+#
+# 封存原本是**單程票**:按下去那條會話就從清單消失,而「解除封存」雖然一直
+# 都在(`POST …/archive` 收 `{"archived": false}`),卻沒有任何地方列得出
+# 「我封存過哪些」—— 使用者只能靠自己記得 session 叫什麼名字。
+#
+# 為什麼不是 `GET /app/v2/sessions?archived=true`:那支的 `archived` 參數
+# 只被 cc2 那一段看,其餘 provider(delegation / hermes / codex / openclaw…)
+# 照樣無條件把**活著的**列塞進去 —— 拿它當封存清單會在「已封存」區畫出一堆
+# 根本沒封存的會話。這裡另開一支**只回封存列**的端點,語意乾淨,而且對 app
+# 零風險(完全是新增)。
+#
+# 照 `_V2_SESSION_OPS` 的紀律:列不出來的 provider 要**指名**,不准安靜地缺。
+_V2_ARCHIVED_SDK = (
+    ("gemini", "GEMINI", "gemini_provider"),
+    ("grok", "GROK", "grok_sdk"),
+    ("opencode", "OPENCODE", "opencode_sdk"),
+    ("muse", "MUSE", "muse_sdk"),
+)
+
+#: 列不出封存的家 + **理由**。空字典比「有缺格沒理由」安全:
+#: 沒理由的缺格是債,不是決定(同 tests 的 `_V2_OPS_KNOWN_GAPS`)。
+_V2_ARCHIVED_GAPS = {
+    "codex": "封存狀態住在 Codex app-server,它沒有「列出已封存 thread」的 API",
+    "claude_code": "P6 之後 CC 一律是 cc2,封存列由 cc2 那格出(同一批 session)",
+    "hermes": "persona 對話無封存概念(TG 式常駐)",
+    "openclaw": "OpenClaw 端自己管生命週期,bridge 只讀",
+}
+
+
+async def _v2_archived_sdk_rows(provider: str, gate_name: str,
+                                module_name: str, cap: int) -> list:
+    """四家 ACP/SDK provider 的封存列。它們的名錄形狀完全一致
+    (`list_sessions(archived_only)` + `session_v2_row`),所以共用這一條 ——
+    各寫一份的下場就是下一次加欄位時有三家跟上、一家忘記。"""
+    gate = globals().get(gate_name)
+    module = globals().get(module_name)
+    if gate is None or module is None or not gate.configured():
+        return []
+    rows = await asyncio.to_thread(module.list_sessions, True)
+    out = []
+    for r in rows[:cap]:
+        row = module.session_v2_row(r)
+        # 封存 = 不在跑。busy 旗標刻意不查(查了也只會是 False,而且那是對
+        # **活著的** session 才有意義的問題),狀態一律用與 cc2 同一個字彙。
+        row["status"] = "archived"
+        row["meta"] = {**(row.get("meta") or {}), "archived": True}
+        out.append(row)
+    return out
+
+
+@app.get("/app/v2/archived")
+async def v2_archived(request: Request, limit: int = 50):
+    """只回**已封存**的會話。復原走既有的
+    `POST /app/v2/sessions/{id}/archive` 帶 `{"archived": false}` ——
+    封存與復原是同一個 op 的兩個方向,不另開端點(多一支就多一處會忘記
+    一起改的守門)。
+
+    回應帶 `gaps`:哪些 provider 的封存列不出來、為什麼。清單是空的
+    **不等於**沒有封存過東西。
+    """
+    _check_auth(request)
+    cap = max(1, min(int(limit or 50), 200))
+    out: list = []
+    degraded: list = []
+    if cc_sdk.enabled():
+        try:
+            out.extend(cc_sdk.registry().v2_rows(include_archived=True)[:cap])
+        except Exception as e:  # noqa: BLE001
+            _log_exc("v2_archived.cc2", e, expected=True)
+            degraded.append("cc2")
+    for provider, gate_name, module_name in _V2_ARCHIVED_SDK:
+        try:
+            out.extend(await _v2_archived_sdk_rows(
+                provider, gate_name, module_name, cap))
+        except Exception as e:  # noqa: BLE001
+            _log_exc("v2_archived." + provider, e, expected=True)
+            degraded.append(provider)
+    out.sort(key=lambda r: _roster_ts_epoch(r.get("last_event_at")), reverse=True)
+    return {"sessions": out[:cap],
+            "gaps": [{"provider": p, "reason": why}
+                     for p, why in sorted(_V2_ARCHIVED_GAPS.items())],
+            "degraded_providers": degraded}
+
+
+@app.get("/app/v2/search")
+async def v2_search(request: Request, q: str = "", limit: int = 30,
+                    scope: str = "all"):
+    """跨會話的對話內容搜尋。
+
+    `scope`:`cards` = 只搜常駐卡片庫(最快,一定有 card_id 可跳轉);
+    `all`(預設)= 再加掃 cc2 的 transcript 歷史。
+
+    回傳的 `hits` 按時間新到舊排序,並一定帶 `truncated` 與 `gaps` ——
+    **結果不完整的時候一定要講**,否則使用者會把「沒搜到」當成「沒有這件事」。
+    """
+    _check_auth(request)
+    terms = _search_terms(q)
+    if not terms or sum(len(t) for t in terms) < 2:
+        raise http_err(400, "QUERY_TOO_SHORT", "搜尋關鍵字至少兩個字元")
+    limit = max(1, min(int(limit or 30), _SEARCH_MAX_HITS))
+    deadline = time.monotonic() + _SEARCH_DEADLINE
+    hits: list = []
+    gaps: list = []
+
+    stores = _search_resident_stores()
+    for sid, store in stores:
+        try:
+            hits.extend(_search_scan_store(sid, store, terms))
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("v2_search.store", _exc, expected=True)
+            gaps.append(f"{sid}:卡片庫掃描失敗")
+
+    scanned_transcripts = 0
+    if scope != "cards":
+        targets = []
+        try:
+            if cc_sdk.enabled():
+                for name, sess in list(cc_sdk.registry().sessions.items()):
+                    path = cc_sdk.transcript_path(sess)
+                    if path:
+                        targets.append((f"cc2:{name}", path))
+        except Exception as _exc:  # noqa: BLE001
+            _log_exc("v2_search.targets", _exc, expected=True)
+        for sid, path in targets:
+            if time.monotonic() > deadline:
+                gaps.append("transcript 掃描超過時間預算,只回傳已掃到的部分")
+                break
+            try:
+                found = await asyncio.to_thread(
+                    _search_scan_transcript, sid, path, terms)
+            except Exception as _exc:  # noqa: BLE001
+                _log_exc("v2_search.transcript", _exc, expected=True)
+                gaps.append(f"{sid}:transcript 掃描失敗")
+                continue
+            scanned_transcripts += 1
+            # 同一段文字若卡片庫已經給過,以卡片那筆為準(它有 card_id,點了能
+            # 跳到那張卡)。用片段去重而不是用 ts:transcript 的時間戳與卡片的
+            # ts 來源不同,對不齊。
+            known = {h["snippet"] for h in hits if h["session_id"] == sid}
+            hits.extend(h for h in found if h["snippet"] not in known)
+
+    hits.sort(key=lambda h: float(h.get("ts") or 0), reverse=True)
+    return {"q": q, "terms": terms, "hits": hits[:limit],
+            "truncated": len(hits) > limit,
+            "scanned": {"stores": len(stores),
+                        "transcripts": scanned_transcripts},
+            "gaps": gaps}
 
 
 @app.get("/app/v2/sessions/{session_id}/media")

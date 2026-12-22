@@ -238,9 +238,16 @@ def _save_sessions(d: dict) -> None:
     os.replace(tmp, _SESSIONS_FILE)
 
 
-def list_sessions() -> list[dict]:
-    """名錄 → [{id,acp_sid,title,cwd,created,last}],last 新→舊;封存不列。"""
-    rows = [r for r in _load_sessions().values() if not r.get("archived")]
+def list_sessions(archived_only: bool = False) -> list[dict]:
+    """名錄 → [{id,acp_sid,title,cwd,created,last}],last 新→舊。
+
+    預設**封存不列**(封存 = 不列出來,對話不刪)。`archived_only=True` 則
+    只列封存的 —— Console 的「已封存」區要靠它才列得出來;沒有這條出口的話
+    封存就是單程票,使用者只能自己記得曾經封存過什麼
+    (工單 #30 P1-2,2026-12-22)。
+    """
+    rows = [r for r in _load_sessions().values()
+            if bool(r.get("archived")) == archived_only]
     rows.sort(key=lambda r: float(r.get("last") or 0), reverse=True)
     return rows
 
