@@ -69,6 +69,8 @@ function harness() {
     // 語法上色(P1-4)是 renderCards 的協作者之一,與上面幾個同款替身:
     // 本檔驗的是視窗化的邊界算術,不是上色。
     highlightCode: () => {},
+    renderDiagrams: () => {},   // P3-3:惰性圖表
+    renderMath: () => {},       // P3-3:惰性數學式
     __expose: o => Object.assign(exposed, o),
   });
   // const/let 不會掛上 vm 的 context global —— cardScroll 要顯式帶出來。

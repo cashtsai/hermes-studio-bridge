@@ -7,6 +7,11 @@ const ASSETS = ["style.css", "interaction.css", "JetBrainsMono-Regular.woff2", "
   // 語法上色是惰性載入的,但**離線時**更需要它已經在快取裡 —— 斷網當下才
   // 第一次去拉 127 KB 必然失敗,程式碼就只剩純文字。
   "highlight.min.js"].map(name => "/console/static/" + name);
+// ⚠️ mermaid.min.js(2.5 MB)與 katex.min.js + 20 支字型(約 0.55 MB)**刻意
+// 不進這張表**(工單 #30 P3-3):precache 發生在 install,等於每個人一開
+// console 就先付 3 MB —— 而絕大多數對話裡一張圖一條公式都沒有。
+// 代價寫清楚:**離線時圖表與數學式會退回純文字**。那正是它們設計好的退路
+// (見 app.js 的 renderDiagrams / renderMath),不是漏掉。
 
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(SHELL).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));

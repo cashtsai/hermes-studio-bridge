@@ -1123,3 +1123,22 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 .voice-bar #voice-stop{flex:none;padding:2px 8px;font-size:12px;line-height:1.6;}
 /* 錄音中的麥克風鈕:底色跟著語音列走,讓兩者看起來是同一件事。 */
 .mic-on{color:var(--danger);background:color-mix(in srgb,var(--danger) 14%,transparent);}
+
+/* ── P3-3 圖表與數學式(工單 #30)──────────────────────────────────
+   圖畫出來之後原始碼**收起來但不丟掉**(.md-code-folded),右上角那顆
+   「原始碼」把它叫回來 —— 圖畫錯的時候,能看到原始碼才找得出哪裡錯。 */
+.md-diagram{position:relative;margin:8px 0;padding:12px 10px;overflow-x:auto;
+  border:1px solid var(--line);border-radius:var(--field-radius);
+  background:var(--surface);}
+.md-diagram svg{display:block;max-width:100%;height:auto;margin:0 auto;}
+.md-diagram-src{position:absolute;top:6px;inset-inline-end:6px;padding:1px 8px;
+  border:1px solid var(--line);border-radius:9999px;font-size:11px;line-height:1.6;
+  color:var(--dim);background:var(--panel);cursor:pointer;opacity:.55;
+  transition:opacity var(--duration-base) var(--ease-standard);}
+.md-diagram:hover .md-diagram-src,.md-diagram-src:focus-visible{opacity:1;}
+.md-code-folded{display:none;}
+/* 數學式:行內的跟著行高走;顯示模式的自己一行,而且**自己可以橫捲** ——
+   長公式撐爆版面會讓整個卡片流橫捲,那是最難回復的一種版面壞掉。 */
+.md-math{font-size:1em;}
+.md-math-block{display:block;margin:10px 0;overflow-x:auto;overflow-y:hidden;}
+.md-math-block .katex-display{margin:0;}

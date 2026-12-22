@@ -1972,6 +1972,7 @@ function applyTheme(id) {
   }
   const btn = $("theme-btn");
   if (btn) btn.title = "主題:" + THEME_LABEL[t] + "（點擊切換，同 App 的三個主題）";
+  remermaidForTheme();    // 已畫出來的 mermaid 圖跟著換主題(P3-3)
 }
 
 function cycleTheme() {
@@ -2089,6 +2090,9 @@ function renderCards(prepending = false) {
       // 串流 delta 走尾塊快修;結構變了(新卡、分段、visual)才整回合重建。
       if (!patchStreamingTail(turn, node)) renderTurnContent(turn, node);
       node._cards = turn.cards;
+      // 內容重建了 → 數學式要重算。記號掛在 .turn 的 dataset 上,而 innerHTML
+      // 重建只換掉子節點、不會動 dataset,不清就等於這個回合從此沒有數學式。
+      delete node.dataset.math;
     }
     if (node !== cursor) el.insertBefore(node, cursor);
     cursor = node.nextElementSibling;
@@ -2110,6 +2114,8 @@ function renderCards(prepending = false) {
   cardScroll.top = el.scrollTop; // Our anchor correction is not a reader gesture.
   hydrateCardMedia();
   void highlightCode($("cards"));   // 程式碼上色:惰性、失敗就留純文字
+  void renderDiagrams($("cards"));  // ```mermaid → SVG(P3-3):惰性、失敗就留原始碼
+  void renderMath($("cards"));      // $…$ → KaTeX(P3-3):惰性、失敗就留原文
   window.PocketSessionOps?.scheduleRead();
 }
 
@@ -2469,6 +2475,12 @@ function wire() {
   $("cards").addEventListener("click", (e) => {
     const report = e.target.closest("[data-report-ref]");
     if (report) { void window.PocketReports?.open(state.current, report.dataset.reportRef); return; }
+    const srcBtn = e.target.closest(".md-diagram-src");
+    if (srcBtn) {          // 圖表的「原始碼」:折疊的是原本那個 .md-code 區塊
+      const box = srcBtn.closest(".md-diagram")?.nextElementSibling;
+      if (box?.classList.contains("md-code")) box.classList.toggle("md-code-folded");
+      return;
+    }
     const copy = e.target.closest(".md-copy");
     if (copy) {
       const code = copy.closest(".md-code")?.querySelector("code");
@@ -3552,6 +3564,232 @@ function wireDevicesPanel() {
     }
     void revokeDevice(btn.dataset.devRevoke, false);
   });
+}
+
+// ═════════ 圖表與數學式(工單 #30 P3-3)═════════
+// mermaid(```mermaid 區塊)與 KaTeX($…$ / $$…$$ / \(…\) / \[…\])兩支都
+// **收進 repo**(來源、SHA、改了什麼見 mermaid-LICENSE.txt / katex-LICENSE.txt),
+// 不掛 CDN —— 同 highlight.js 的理由:CSP 的 script-src 鎖 'self',而且 console
+// 可能離線開。
+//
+// 兩支都**惰性載入**,而且退路一律是「原樣的純文字」:
+//   ‧ mermaid 2.5 MB、KaTeX 275 KB + 字型 —— 不該在每次開頁時付。畫面上
+//     真的出現 ```mermaid 區塊 / 數學界定符才去拉。
+//   ‧ 載不到、畫不出來、公式有語法錯 → 什麼都不做,md.js 吐的 esc 過的
+//     純文字就留在那裡。圖表是加分項,不是顯示前提。
+//
+// 安全:mermaid 走 securityLevel:"strict"(圖裡的標籤文字會被它自己消毒、
+// HTML 標籤不給用);KaTeX 走預設的 trust:false(\href、\url 一律不信)。
+// 這兩段原始碼都是 agent 吐的文字,不是我們寫的。
+
+// ── mermaid ───────────────────────────────────────────────────────────
+let mermaidLoad = null;
+let mermaidTheme = "";             // 已 initialize 過的主題;換主題要重設
+function loadMermaid() {
+  if (window.mermaid) return Promise.resolve(window.mermaid);
+  if (mermaidLoad) return mermaidLoad;
+  mermaidLoad = new Promise((resolve) => {
+    const tag = document.createElement("script");
+    tag.src = "/console/static/mermaid.min.js";
+    tag.async = true;
+    tag.addEventListener("load", () => resolve(window.mermaid || null));
+    // 載不到 → 回 null 不是 reject(同 loadHighlighter:呼叫端不該為了
+    // 「圖畫不出來」寫一條錯誤處理路徑,它本來就該什麼都不做)。
+    tag.addEventListener("error", () => resolve(null));
+    document.head.appendChild(tag);
+  });
+  return mermaidLoad;
+}
+
+function mermaidInit(mermaid) {
+  // console 的三個主題 → mermaid 的兩套內建主題。刻意**不**自製 themeVariables:
+  // mermaid 的主題變數有數十個,手調一套只會在下次升級時悄悄走樣;兩套內建
+  // 主題至少「深色主題不會配出白底圖」。
+  const theme = (document.documentElement.dataset.theme === "dark") ? "dark" : "neutral";
+  if (mermaidTheme === theme) return;
+  mermaid.initialize({startOnLoad: false, securityLevel: "strict", theme,
+                      fontFamily: "inherit"});
+  mermaidTheme = theme;
+}
+
+let mermaidSeq = 0;
+async function renderDiagrams(root) {
+  const pending = (root || document).querySelectorAll(
+    'pre.md-pre > code.language-mermaid:not([data-mmd])');
+  if (!pending.length) return;
+  const mermaid = await loadMermaid();
+  if (!mermaid) return;
+  mermaidInit(mermaid);
+  for (const el of pending) {
+    if (el.dataset.mmd) continue;          // await 期間可能已被別輪處理掉
+    el.dataset.mmd = "1";
+    const box = el.closest(".md-code");
+    if (!box) continue;
+    const src = el.textContent;
+    const id = "mmd-" + (++mermaidSeq);
+    let svg = "";
+    try {
+      ({svg} = await mermaid.render(id, src));
+    } catch (err) {
+      // 語法錯是**常態**(agent 會寫錯圖),不是這支程式的錯 → 不報錯、不吵
+      // 使用者,原本的程式碼區塊就留在那裡給人讀。
+      // mermaid 失敗時常把暫存節點留在 body,自己收掉。
+      document.getElementById(id)?.remove();
+      document.getElementById("d" + id)?.remove();
+      continue;
+    }
+    if (!svg) continue;
+    const fig = document.createElement("div");
+    fig.className = "md-diagram";
+    fig.innerHTML = svg;                   // securityLevel:"strict" 已消毒
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "md-diagram-src";
+    toggle.textContent = "原始碼";
+    toggle.title = "顯示／隱藏這張圖的 mermaid 原始碼";
+    fig.appendChild(toggle);
+    box.classList.add("md-code-folded");   // 收起原始碼,但**不是**丟掉
+    box.parentNode.insertBefore(fig, box);
+  }
+}
+
+// 換主題:已經畫出來的圖要跟著換(深色主題配白底圖很難看,而且那是「看起來
+// 像壞掉」的那種難看)。把圖拆掉、記號清掉,再讓 renderDiagrams 重畫一次。
+function remermaidForTheme() {
+  if (!window.mermaid) return;             // 還沒載過 = 畫面上沒有圖,不用管
+  const cards = document.getElementById("cards");
+  if (!cards) return;
+  for (const fig of cards.querySelectorAll(".md-diagram")) fig.remove();
+  for (const box of cards.querySelectorAll(".md-code-folded")) box.classList.remove("md-code-folded");
+  for (const code of cards.querySelectorAll("code.language-mermaid[data-mmd]")) delete code.dataset.mmd;
+  void renderDiagrams(cards);
+}
+
+// ── KaTeX ─────────────────────────────────────────────────────────────
+let katexLoad = null;
+function loadKatex() {
+  if (window.katex) return Promise.resolve(window.katex);
+  if (katexLoad) return katexLoad;
+  katexLoad = new Promise((resolve) => {
+    // CSS 與字型:katex.min.css 已改寫成「字型拍平在同一層」(原因見
+    // katex-LICENSE.txt —— 遠端範圍的白名單 regex 不含斜線,子目錄取不到)。
+    if (!document.getElementById("katex-css")) {
+      const css = document.createElement("link");
+      css.id = "katex-css"; css.rel = "stylesheet";
+      css.href = "/console/static/katex.min.css";
+      document.head.appendChild(css);
+    }
+    const tag = document.createElement("script");
+    tag.src = "/console/static/katex.min.js";
+    tag.async = true;
+    tag.addEventListener("load", () => resolve(window.katex || null));
+    tag.addEventListener("error", () => resolve(null));
+    document.head.appendChild(tag);
+  });
+  return katexLoad;
+}
+
+// 界定符四組,由長到短(`$$` 一定要比 `$` 先比)。
+//   1/2 → 行內的 $$…$$ 與 \[…\](顯示模式)
+//   3   → \(…\)(行內模式)
+//   4   → $…$:前後都不准是空白,避免把「$5 美元」「價差 $3」這種金額
+//         當成公式(接縫兩側要緊貼非空白字元才算)。
+const MATH_RE = /\$\$([^$]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$/g;
+// 便宜的預篩:整個回合裡連一個界定符都沒有,就不該為了「沒有數學式」去付
+// 275 KB 的下載。
+const MATH_HINT = /\$\$|\\\(|\\\[|\$[^\s$]/;
+// 這些標籤底下的文字不碰:程式碼區塊裡的 `$PATH` 不是公式,連結文字與
+// 搜尋命中的 <mark> 動了會把既有行為弄壞。
+const MATH_SKIP = new Set(["CODE", "PRE", "SCRIPT", "STYLE", "TEXTAREA", "A",
+                           "BUTTON", "KBD", "MARK"]);
+// 純數字/逗點/句點的「公式」一律不算 —— 那是金額(`$1,200$` 這種寫法在真的
+// 數學式裡幾乎不存在,在帳單裡天天出現)。
+const MATH_NUMERIC = /^[\d\s,.]+$/;
+
+function mathNode(katex, tex, display) {
+  const span = document.createElement("span");
+  span.className = display ? "md-math md-math-block" : "md-math";
+  // throwOnError:true + 自己接住 —— KaTeX 的 false 模式會把壞公式畫成紅字,
+  // 但交辦單要的退路是「原樣的純文字」,所以寧可整段不動。
+  katex.render(tex, span, {displayMode: display, throwOnError: true,
+                           strict: "ignore"});
+  return span;
+}
+
+// 整段就是一條顯示公式的情況($$ 自己一行、式子在中間)。md.js 把段落裡的
+// 換行渲染成 <br>,所以這種式子在 DOM 裡是被 <br> 切開的好幾個文字節點 ——
+// 單純走文字節點永遠接不回來,要在段落層級先處理掉。
+function mathWholeBlock(p) {
+  let text = "";
+  for (const n of p.childNodes) {
+    if (n.nodeType === 3) text += n.nodeValue;
+    else if (n.nodeName === "BR") text += "\n";
+    else return null;                      // 段落裡有別的元素 → 不是純公式
+  }
+  const m = /^\s*\$\$([\s\S]+)\$\$\s*$/.exec(text) || /^\s*\\\[([\s\S]+)\\\]\s*$/.exec(text);
+  return m ? m[1].trim() : null;
+}
+
+function mathTextNodes(turn) {
+  const out = [];
+  const walk = document.createTreeWalker(turn, NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      for (let el = n.parentElement; el && el !== turn.parentElement; el = el.parentElement)
+        if (MATH_SKIP.has(el.tagName)) return NodeFilter.FILTER_REJECT;
+      // lastIndex 是有狀態的 —— 用一次性 regex 測,別共用 MATH_RE。
+      return new RegExp(MATH_RE.source).test(n.nodeValue)
+        ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+    },
+  });
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) out.push(n);
+  return out;
+}
+
+function mathReplaceTextNode(katex, node) {
+  const text = node.nodeValue;
+  const re = new RegExp(MATH_RE.source, "g");
+  const frag = document.createDocumentFragment();
+  let last = 0, hit = false, m;
+  while ((m = re.exec(text))) {
+    const tex = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? "").trim();
+    const display = m[1] != null || m[2] != null;
+    if (!tex || (!display && MATH_NUMERIC.test(tex))) continue;   // 金額,不是公式
+    let span;
+    try { span = mathNode(katex, tex, display); } catch (_) { continue; }  // 語法錯 → 原文留著
+    if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+    frag.appendChild(span);
+    last = m.index + m[0].length;
+    hit = true;
+  }
+  if (!hit) return;
+  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+  node.parentNode.replaceChild(frag, node);
+}
+
+async function renderMath(root) {
+  const turns = Array.from((root || document).querySelectorAll(".turn:not([data-math])"));
+  if (!turns.length) return;
+  const candidates = turns.filter(t => MATH_HINT.test(t.textContent || ""));
+  // 掃過的都標記(含完全沒有數學式的)—— 否則每次 renderCards 都要把整個
+  // 卡片流的 textContent 再掃一遍。內容重建時 renderCards 會把記號清掉。
+  for (const t of turns) t.dataset.math = "1";
+  if (!candidates.length) return;
+  const katex = await loadKatex();
+  if (!katex) return;                      // 載不到 → 原文留著
+  for (const turn of candidates) {
+    try {
+      for (const p of turn.querySelectorAll("p")) {
+        const tex = mathWholeBlock(p);
+        if (!tex) continue;
+        let span;
+        try { span = mathNode(katex, tex, true); } catch (_) { continue; }
+        p.replaceChildren(span);
+      }
+      for (const node of mathTextNodes(turn)) mathReplaceTextNode(katex, node);
+    } catch (err) {
+      reportConsoleError("renderMath", err);   // 渲染炸了不准吃掉原文
+    }
+  }
 }
 
 // ═════════ 語音輸入(工單 #30 P3-2)═════════
