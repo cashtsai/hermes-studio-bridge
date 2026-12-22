@@ -3554,8 +3554,184 @@ function wireDevicesPanel() {
   });
 }
 
+// ═════════ 語音輸入(工單 #30 P3-2)═════════
+// 用瀏覽器內建的 SpeechRecognition(Chrome/Safari 的 webkit 前綴版),**不架
+// 自己的 STT**(交辦單指定)。
+//
+// 三個刻意的設計:
+//  1. **不支援就整顆藏起來**。按了沒反應的按鈕比沒有這顆按鈕更糟 —— Firefox
+//     到現在都沒有這支 API,畫面上留一顆死鈕只會讓人以為「主機壞了」。
+//  2. **辨識中的暫定文字不進輸入框**,只在語音列上預覽。暫定結果會一直被
+//     改寫,直接灌進 textarea 會把使用者自己打的草稿攪爛(而草稿是會存回
+//     主機的)。只有 isFinal 的段落才落進輸入框。
+//  3. **語音要上網這件事寫在畫面上**。Chrome 的實作是把音訊送到 Google 的
+//     伺服器辨識 —— Console 是私人控制台,使用者有權在按下去之前就知道這件
+//     事,而不是事後在隱私權政策裡讀到。
+const VOICE_LANG_KEY = "pocket-console-voice-lang";
+const VOICE_LANGS = [
+  {code: "zh-TW", label: "中文", short: "中"},
+  {code: "en-US", label: "English", short: "EN"},
+];
+// 自動重啟上限:Chrome 的 continuous 模式常在幾秒靜音後自己 end,不接回去
+// 的話一句話講到一半就斷。但「無上限重啟」在權限被收回時會變成無窮迴圈,
+// 所以給一個夠用又有限的天花板。
+const VOICE_MAX_RESTARTS = 40;
+const voice = {rec: null, active: false, stopping: false, restarts: 0, lang: "zh-TW"};
+// 「語音會送到瀏覽器廠商的伺服器」這件事要在**按下去之前**就看得到,所以它是
+// 閒置態的 title,而不是按下去之後才跳的提示。renderVoiceBar 每次都會重設
+// title,所以這句必須在它手上 —— 放在 wireVoice 裡會被下一次 render 洗掉。
+const MIC_TITLE_IDLE = "語音輸入（辨識由瀏覽器處理，Chrome 會把語音送到 Google 的伺服器）";
+
+function speechCtor() {
+  try { return window.SpeechRecognition || window.webkitSpeechRecognition || null; }
+  catch (_) { return null; }
+}
+
+function voiceLangInfo(code) {
+  return VOICE_LANGS.find(l => l.code === code) || VOICE_LANGS[0];
+}
+function loadVoiceLang() {
+  try {
+    const saved = localStorage.getItem(VOICE_LANG_KEY);
+    if (saved && VOICE_LANGS.some(l => l.code === saved)) voice.lang = saved;
+  } catch (_) {}
+  return voice.lang;
+}
+function setVoiceLang(code) {
+  voice.lang = voiceLangInfo(code).code;
+  try { localStorage.setItem(VOICE_LANG_KEY, voice.lang); } catch (_) {}
+  renderVoiceBar();
+  if (voice.active) { voiceStop(); setTimeout(voiceStart, 120); }  // 換語言要重開辨識器
+}
+
+// 把辨識出來的一段話接進輸入框的游標處。
+// 中文詞間不放空白、英文要放 —— 判準是「接縫兩側是不是 ASCII 字母數字」,
+// 不是「使用者選了哪個語言」(中文句子裡夾英文單字是常態)。
+function voiceInsert(text) {
+  const el = $("input");
+  if (!el || !text) return;
+  const at = el.selectionStart ?? el.value.length;
+  const head = el.value.slice(0, at), tail = el.value.slice(at);
+  const prev = head.slice(-1);
+  const needSpace = !!prev && !/\s/.test(prev) &&
+    (/[A-Za-z0-9]/.test(prev) && /^[A-Za-z0-9]/.test(text));
+  const piece = (needSpace ? " " : "") + text;
+  el.value = head + piece + tail;
+  const caret = head.length + piece.length;
+  el.setSelectionRange(caret, caret);
+  autosize();
+  if (state.current) draftFor(state.current).text = el.value;
+}
+
+function renderVoiceBar() {
+  const bar = $("voice-bar");
+  if (!bar) return;
+  const info = voiceLangInfo(voice.lang);
+  const btn = $("voice-lang");
+  if (btn) {
+    btn.textContent = info.short;
+    btn.title = "辨識語言：" + info.label + "（點一下切換）";
+    btn.setAttribute("aria-label", "辨識語言：" + info.label + "，點一下切換");
+  }
+  bar.classList.toggle("hidden", !voice.active);
+  const mic = $("mic");
+  if (mic) {
+    mic.setAttribute("aria-pressed", voice.active ? "true" : "false");
+    mic.classList.toggle("mic-on", voice.active);
+    mic.title = voice.active ? "停止語音輸入" : MIC_TITLE_IDLE;
+  }
+}
+
+function voiceStop() {
+  voice.stopping = true;
+  voice.active = false;
+  try { voice.rec?.stop(); } catch (_) {}
+  voice.rec = null;
+  const interim = $("voice-interim");
+  if (interim) interim.textContent = "";
+  renderVoiceBar();
+}
+
+function voiceStart() {
+  const Ctor = speechCtor();
+  if (!Ctor) return;                      // 到不了這裡(鈕本來就藏著),保個底
+  if (voice.active) { voiceStop(); return; }
+  let rec;
+  try { rec = new Ctor(); } catch (err) {
+    reportConsoleError("voiceStart", err);
+    toast("這個瀏覽器叫不起語音辨識", true);
+    return;
+  }
+  rec.lang = voice.lang;
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+  voice.rec = rec; voice.active = true; voice.stopping = false; voice.restarts = 0;
+  $("voice-state").textContent = "聆聽中…";
+  renderVoiceBar();
+
+  rec.onresult = (e) => {
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      const text = (r[0]?.transcript || "").trim();
+      if (!text) continue;
+      if (r.isFinal) voiceInsert(text);   // 只有定稿才進輸入框(見檔頭第 2 點)
+      else interim += text;
+    }
+    const el = $("voice-interim");
+    if (el) el.textContent = interim ? clipText(interim, 80) : "";
+  };
+
+  rec.onerror = (e) => {
+    const code = e?.error || "";
+    if (code === "no-speech" || code === "aborted") return;   // 不是錯,別吵
+    voice.active = false;                 // 擋掉 onend 的自動重啟
+    if (code === "not-allowed" || code === "service-not-allowed")
+      toast("瀏覽器沒給麥克風權限 —— 要在網址列的權限選單裡允許這個網站用麥克風", true);
+    else if (code === "network")
+      toast("語音辨識連不上（瀏覽器的辨識服務需要網路，離線時用不了）", true);
+    else if (code === "audio-capture")
+      toast("找不到麥克風", true);
+    else toast("語音辨識出錯：" + code, true);
+    voiceStop();
+  };
+
+  rec.onend = () => {
+    // 使用者沒按停、也沒出錯 → 接回去(Chrome 的 continuous 常自己 end)。
+    if (voice.active && !voice.stopping && voice.restarts < VOICE_MAX_RESTARTS) {
+      voice.restarts++;
+      try { rec.start(); return; } catch (_) { /* 落到下面收尾 */ }
+    }
+    voiceStop();
+  };
+
+  try { rec.start(); } catch (err) {
+    reportConsoleError("voiceStart.start", err);
+    voiceStop();
+    toast("語音輸入啟動失敗", true);
+  }
+}
+
+// 只有真的有這支 API 才把鈕放出來(見檔頭第 1 點)。
+function wireVoice() {
+  const mic = $("mic");
+  if (!mic) return;
+  if (!speechCtor()) return;              // 不支援 → 鈕維持 hidden,什麼都不綁
+  loadVoiceLang();
+  mic.classList.remove("hidden");
+  mic.addEventListener("click", () => { if (voice.active) voiceStop(); else voiceStart(); });
+  $("voice-stop")?.addEventListener("click", voiceStop);
+  $("voice-lang")?.addEventListener("click", () => {
+    const i = VOICE_LANGS.findIndex(l => l.code === voice.lang);
+    setVoiceLang(VOICE_LANGS[(i + 1) % VOICE_LANGS.length].code);
+  });
+  renderVoiceBar();
+}
+
 async function main() {
   wire();
+  wireVoice();                 // 語音輸入(P3-2):不支援就整顆藏著
   if (!(await bootstrap())) return;
   await identifyPersonalLogin();
   if (sessionStorage.getItem(LOGOUT_EVENT)) { await leaveConsole(); return; }

@@ -1101,3 +1101,25 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 .dev-confirm p{margin:0 0 8px;}
 .dev-confirm strong{color:var(--danger);}
 .dev-confirm-acts{display:flex;flex-wrap:wrap;gap:8px;}
+
+/* ── P3-2 語音輸入(工單 #30)────────────────────────────────────────
+   錄音中一定要在畫面上看得出來(紅點 + 常駐的語音列),不能只有按鈕變色 ——
+   「以為已經停了但其實還在聽」在一台控制整台電腦的面板上不是小事。
+   閃爍遵守 prefers-reduced-motion:關掉動畫後改用不透明度把點留在那裡,
+   而不是整個消失(狀態不能只靠動畫表達)。 */
+.voice-bar{display:flex;align-items:center;gap:8px;margin:0 12px 6px;
+  padding:6px 10px;border-radius:var(--field-radius);
+  border:1px solid color-mix(in srgb,var(--danger) 36%,var(--line));
+  background:color-mix(in srgb,var(--danger) 7%,var(--surface));}
+.voice-dot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--danger);
+  animation:voice-pulse 1.3s var(--ease-standard) infinite;}
+@keyframes voice-pulse{0%,100%{opacity:1;}50%{opacity:.25;}}
+@media (prefers-reduced-motion:reduce){.voice-dot{animation:none;opacity:.9;}}
+.voice-state{flex:none;font-size:12px;line-height:1.5;font-weight:600;color:var(--text);}
+.voice-interim{flex:1;min-width:0;font-size:12px;line-height:1.5;color:var(--dim);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.voice-lang{flex:none;padding:2px 8px;font-size:11px;line-height:1.6;font-weight:700;
+  letter-spacing:.04em;}
+.voice-bar #voice-stop{flex:none;padding:2px 8px;font-size:12px;line-height:1.6;}
+/* 錄音中的麥克風鈕:底色跟著語音列走,讓兩者看起來是同一件事。 */
+.mic-on{color:var(--danger);background:color-mix(in srgb,var(--danger) 14%,transparent);}

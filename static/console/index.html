@@ -188,6 +188,15 @@
         <button type="button" id="forget-delivery" class="btn-ghost">結束追蹤</button>
       </div>
       <div id="atts" class="atts hidden"></div>
+      <!-- 語音輸入(工單 #30 P3-2)。**預設隱藏**,只有瀏覽器真的有
+           SpeechRecognition 才由 app.js 打開 —— 按了沒反應比沒有這顆鈕更糟。 -->
+      <div id="voice-bar" class="voice-bar hidden" role="status" aria-live="polite">
+        <span class="voice-dot" aria-hidden="true"></span>
+        <span id="voice-state" class="voice-state"></span>
+        <span id="voice-interim" class="voice-interim"></span>
+        <button type="button" id="voice-lang" class="btn-ghost voice-lang" title="切換辨識語言"></button>
+        <button type="button" id="voice-stop" class="btn-ghost">停止</button>
+      </div>
       <div id="quote-bar" class="quote-bar hidden">
         <div id="quote-text" class="quote-text"></div>
         <button id="quote-clear" class="btn-ghost" type="button" title="移除引用">✕</button>
@@ -195,6 +204,7 @@
       <form id="composer" class="composer hidden">
         <input id="file-pick" type="file" multiple class="hidden-input">
         <button id="attach" class="btn-ghost" type="button" title="附加檔案（也可拖放或貼上）">📎</button>
+        <button id="mic" class="btn-ghost hidden" type="button" title="語音輸入" aria-label="語音輸入" aria-pressed="false">🎙</button>
       <!-- Prompt 快捷庫(工單 #30 P2-3):輸入框打 "/" 叫出來。定位在 composer
            之上,所以它蓋住的是卡片流的最底一點點,不是輸入框本身。 -->
       <div id="tpl-menu" class="tpl-menu hidden" role="listbox" aria-label="Prompt 模板"></div>
