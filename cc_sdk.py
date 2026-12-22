@@ -276,6 +276,7 @@ def _live_session_ids() -> set:
 _RC_AUTOSWAP = str(os.environ.get("POCKET_CC2_RC_AUTOSWAP", "1")).strip() != "0"
 _RC_HANDBACK_DELAY_S = float(os.environ.get("POCKET_CC2_RC_HANDBACK_DELAY", "") or 180)
 _RC_IDLE_GRACE_S = float(os.environ.get("POCKET_CC2_RC_IDLE_GRACE", "") or 10)
+_RC_HANDBACK_HOLD_WAIT_S = 0.5   # 歸還時等自己的持有登記消失的單步間隔
 _RC_CLI = os.path.expanduser(os.environ.get("POCKET_CC2_RC_CLI", "")
                              or "~/.local/bin/claude")
 
@@ -321,6 +322,76 @@ def _rc_holder(sid: str, name: str) -> int:
     except Exception as e:  # noqa: BLE001
         _log("cc2_rc_holder_scan_failed", error=str(e)[:120])
     return 0
+
+
+def _transcript_tool_pending(tp: str) -> bool:
+    """transcript 尾端是否停在「工具呼叫已送出、結果未回」= 回合進行中。
+
+    互動 CLI 跑長工具(一支幾分鐘的 Bash)期間 transcript 可以安靜很久,
+    光看 mtime 會把進行中的回合誤判成閒置 —— 12-22 實戰:官方 app 正在跑的
+    合併回合被收回腰斬(_RC_IDLE_GRACE_S 判準在長工具期間必然誤判)。
+    判法:從尾端往回找最近一筆 assistant/user 訊息 ——
+      assistant 且含 tool_use 區塊 → 還在等工具結果(進行中)
+      其他(user 的 tool_result、純文字 assistant)→ 不確定進行中,交回
+        mtime 判準(思考/串流期間 transcript 寫得很勤,mtime 擋得住)
+    讀不懂一律回 False:這個檢查只**加**保護,不准反過來癱瘓收回。
+    """
+    try:
+        size = os.path.getsize(tp)
+        with open(tp, "rb") as fh:
+            fh.seek(max(0, size - 65536))
+            tail = fh.read().decode("utf-8", "replace")
+        for line in reversed(tail.splitlines()):
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:  # noqa: BLE001
+                continue
+            typ = row.get("type")
+            if typ not in ("assistant", "user"):
+                continue
+            content = ((row.get("message") or {}).get("content")) or []
+            return (typ == "assistant" and isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "tool_use"
+                for b in content))
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _rc_cleanup_wrappers(sid: str, name: str) -> None:
+    """收掉 RC 的外層管線殘骸(sh / script / tail 哨兵)。
+
+    `script` 在 pty 裡開了**新 session**,claude 的 pgid 跟外層 sh 不同 ——
+    killpg(claude 的 pgid) 殺不到外層,殘骸會累積(12-22 實戰:每收回一次
+    留一組 sh+script+tail)。外層 sh 是 start_new_session 的 group leader,
+    對它 killpg 連 tail 一起收。只動 cmdline 同時帶 `--resume <sid>` 與
+    `--remote-control <name>` 的行程 —— 跟 _rc_holder 同一個「自家」判準。
+    """
+    if not sid:
+        return
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="],
+                             capture_output=True, text=True, timeout=5)
+        for ln in (out.stdout or "").splitlines():
+            ln = ln.strip()
+            if f"--resume {sid}" not in ln or f"--remote-control {name}" not in ln:
+                continue
+            try:
+                wpid = int(ln.split(None, 1)[0])
+            except Exception:  # noqa: BLE001
+                continue
+            try:
+                os.killpg(os.getpgid(wpid), signal.SIGKILL)
+            except Exception:  # noqa: BLE001
+                try:
+                    os.kill(wpid, signal.SIGKILL)
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception as e:  # noqa: BLE001
+        _log("cc2_rc_wrapper_cleanup_failed", session=name, error=str(e)[:120])
 
 
 def newest_session_for(workdir: str) -> str:
@@ -1358,8 +1429,13 @@ class CCSdkSession:
                 return False
         except OSError:
             pass
-        # 殺整個 process group:RC 是 start_new_session 拉起的
-        # (sh → stdin 哨兵 + script → claude 同一群),只殺 claude 會留殭屍。
+        # 長工具執行期間 transcript 會安靜很久,mtime 擋不住 —— 再驗一道
+        # 「最後一筆是不是懸著的 tool_use」(12-22 腰斬事故的補刀)。
+        if tp and _transcript_tool_pending(tp):
+            _log("cc2_rc_busy_tool_pending", session=self.name, pid=pid)
+            return False
+        # 殺 claude 的 process group(script 的 pty 裡是獨立 session/group);
+        # 外層 sh/script/tail 另一群,殺完由 _rc_cleanup_wrappers 收。
         try:
             pgid = os.getpgid(pid)
         except Exception:  # noqa: BLE001
@@ -1391,6 +1467,7 @@ class CCSdkSession:
             else:
                 _log("cc2_rc_unkillable", session=self.name, pid=pid)
                 return False
+        _rc_cleanup_wrappers(self.sdk_session_id, self.name)
         self._rc_reclaimed = True
         _log("cc2_rc_reclaimed", session=self.name, pid=pid)
         return True
@@ -1442,13 +1519,34 @@ class CCSdkSession:
         except asyncio.CancelledError:
             return
         if self.busy or self.queue or self.archived or not self._rc_reclaimed:
+            _log("cc2_rc_handback_aborted", session=self.name,
+                 reason="busy_or_stale")
             return
-        # 延遲期間使用者可能手動 yield 給了終端機 —— 對話已有人持有就不再
-        # spawn(兩個寫入者 = transcript 分岔),flag 一併清掉。
-        if self.sdk_session_id and self.sdk_session_id in _live_session_ids():
-            self._rc_reclaimed = False
-            return
+        # ⚠️ 順序是命門:必須**先收掉自己的 client 再檢查持有者**。bridge 的
+        # SDK CLI 子行程同樣在 ~/.claude/sessions 登記 —— 先檢查後收的話,
+        # 永遠把自己誤判成「別人持有」而縮手,歸還一次都不會發生。
+        # (12-22 實戰:部署當天官方 app 入口全滅,日誌零筆 handback,就是這個。)
         await self._teardown_client()
+        held = True
+        for _ in range(10):                 # 等自己的登記檔隨 CLI 退出消失
+            if not (self.sdk_session_id and
+                    self.sdk_session_id in _live_session_ids()):
+                held = False
+                break
+            await asyncio.sleep(_RC_HANDBACK_HOLD_WAIT_S)
+        if held:
+            # 收掉自己之後還有人拿著 → 使用者手動接走了(終端機)。
+            # 不做第二個寫入者(兩個寫入者 = transcript 分岔),flag 一併清掉。
+            self._rc_reclaimed = False
+            _log("cc2_rc_handback_aborted", session=self.name,
+                 reason="held_elsewhere")
+            return
+        if self.busy or self.queue or self.client is not None:
+            # teardown 到這裡之間 Pocket 又來訊息重連了 —— 對話有人用,不歸還。
+            _log("cc2_rc_handback_aborted", session=self.name,
+                 reason="reconnected")
+            return
+        _rc_cleanup_wrappers(self.sdk_session_id, self.name)
         self._spawn_rc()
         self._rc_reclaimed = False
         _log("cc2_rc_handback", session=self.name)

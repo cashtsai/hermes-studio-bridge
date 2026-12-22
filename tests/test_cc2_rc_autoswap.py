@@ -138,6 +138,7 @@ class TestReclaim(unittest.TestCase):
         with patch.object(cc_sdk, "_RC_AUTOSWAP", True), \
              patch.object(cc_sdk, "_rc_holder", return_value=12345), \
              patch.object(cc_sdk, "transcript_path", return_value=tf.name), \
+             patch.object(cc_sdk, "_rc_cleanup_wrappers"), \
              patch.object(cc_sdk.os, "getpgid", return_value=12345), \
              patch.object(cc_sdk.os, "killpg", side_effect=fake_killpg), \
              patch.object(cc_sdk.os, "kill", side_effect=fake_kill), \
@@ -145,6 +146,65 @@ class TestReclaim(unittest.TestCase):
             self.assertTrue(self._run(s._try_reclaim_from_rc()))
         self.assertTrue(s._rc_reclaimed)
         self.assertEqual(killed, [cc_sdk.signal.SIGTERM])
+
+    def test_pending_tool_call_blocks_reclaim(self):
+        """mtime 已閒置但 transcript 尾端懸著 tool_use → 回合進行中,不搶。
+        (12-22 實戰:長 Bash 期間 transcript 安靜 >10s,官方 app 回合被腰斬。)"""
+        s = FakeSess()
+        tf = tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl",
+                                         delete=False, encoding="utf-8")
+        tf.write(json.dumps({"type": "user", "message": {
+            "content": [{"type": "text", "text": "merge it"}]}}) + "\n")
+        tf.write(json.dumps({"type": "assistant", "message": {
+            "content": [{"type": "tool_use", "id": "tu_1",
+                         "name": "Bash", "input": {}}]}}) + "\n")
+        tf.close()
+        old = time.time() - 120
+        os.utime(tf.name, (old, old))   # mtime 看起來閒置
+        with patch.object(cc_sdk, "_RC_AUTOSWAP", True), \
+             patch.object(cc_sdk, "_rc_holder", return_value=12345), \
+             patch.object(cc_sdk, "transcript_path", return_value=tf.name), \
+             patch.object(cc_sdk, "_log"):
+            self.assertFalse(self._run(s._try_reclaim_from_rc()))
+        self.assertFalse(s._rc_reclaimed)
+
+
+class TestTranscriptToolPending(unittest.TestCase):
+    """_transcript_tool_pending:只認懸著的 tool_use,讀不懂不擋路。"""
+
+    def _write(self, rows):
+        tf = tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl",
+                                         delete=False, encoding="utf-8")
+        for r in rows:
+            tf.write(json.dumps(r) + "\n")
+        tf.close()
+        return tf.name
+
+    def test_trailing_tool_use_is_pending(self):
+        p = self._write([
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "tu_1", "name": "Bash"}]}},
+        ])
+        self.assertTrue(cc_sdk._transcript_tool_pending(p))
+
+    def test_plain_assistant_text_is_idle(self):
+        p = self._write([
+            {"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "done"}]}},
+        ])
+        self.assertFalse(cc_sdk._transcript_tool_pending(p))
+
+    def test_tool_result_delivered_is_not_pending(self):
+        p = self._write([
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "tu_1", "name": "Bash"}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "tu_1"}]}},
+        ])
+        self.assertFalse(cc_sdk._transcript_tool_pending(p))
+
+    def test_unreadable_file_is_not_pending(self):
+        self.assertFalse(cc_sdk._transcript_tool_pending("/no/such/file.jsonl"))
 
 
 class TestHandback(unittest.TestCase):
@@ -163,10 +223,36 @@ class TestHandback(unittest.TestCase):
         self._run(go())
 
     def test_handback_spawns_rc_after_delay(self):
+        """歸還鐵律:先收自己的 client,再檢查持有者,然後 spawn。"""
         s = FakeSess()
         s._rc_reclaimed = True
         with patch.object(cc_sdk, "_RC_HANDBACK_DELAY_S", 0.01), \
              patch.object(cc_sdk, "_live_session_ids", return_value=set()), \
+             patch.object(cc_sdk, "_rc_cleanup_wrappers"), \
+             patch.object(cc_sdk, "_log"):
+            self._run(s._rc_handback_after_delay())
+        self.assertEqual(s.torn_down, 1)
+        self.assertEqual(s.spawned, 1)
+        self.assertFalse(s._rc_reclaimed)
+
+    def test_handback_spawns_even_while_own_client_registered(self):
+        """命門回歸測試:歷史 bug 是「先檢查後收自己」—— bridge 自己的 CLI
+        也在 sessions 登記,於是永遠誤判成別人持有、一次都沒歸還過
+        (12-22 部署當天官方 app 入口全滅)。現在 teardown 之後登記消失,
+        必須照常 spawn。"""
+        s = FakeSess()
+        s._rc_reclaimed = True
+        live = {"held": {SID}}
+
+        async def teardown():
+            s.torn_down += 1
+            live["held"] = set()   # 收掉自己 → 登記隨 CLI 退出消失
+        s._teardown_client = teardown
+        with patch.object(cc_sdk, "_RC_HANDBACK_DELAY_S", 0.01), \
+             patch.object(cc_sdk, "_RC_HANDBACK_HOLD_WAIT_S", 0.01), \
+             patch.object(cc_sdk, "_live_session_ids",
+                          side_effect=lambda: live["held"]), \
+             patch.object(cc_sdk, "_rc_cleanup_wrappers"), \
              patch.object(cc_sdk, "_log"):
             self._run(s._rc_handback_after_delay())
         self.assertEqual(s.torn_down, 1)
@@ -174,13 +260,15 @@ class TestHandback(unittest.TestCase):
         self.assertFalse(s._rc_reclaimed)
 
     def test_handback_aborts_if_held_elsewhere(self):
-        """醒來發現對話已被接走(例如手動 yield 給終端機)→ 不 spawn。"""
+        """收掉自己之後**仍**有人持有(使用者終端機接走)→ 不 spawn。"""
         s = FakeSess()
         s._rc_reclaimed = True
         with patch.object(cc_sdk, "_RC_HANDBACK_DELAY_S", 0.01), \
-             patch.object(cc_sdk, "_live_session_ids", return_value={SID}):
+             patch.object(cc_sdk, "_RC_HANDBACK_HOLD_WAIT_S", 0.01), \
+             patch.object(cc_sdk, "_live_session_ids", return_value={SID}), \
+             patch.object(cc_sdk, "_log"):
             self._run(s._rc_handback_after_delay())
-        self.assertEqual(s.torn_down, 0)
+        self.assertEqual(s.torn_down, 1)   # 自己的 client 有收(本來就該收)
         self.assertEqual(s.spawned, 0)
         self.assertFalse(s._rc_reclaimed)
 
