@@ -324,9 +324,18 @@ class MediaAttachEndToEndTests(unittest.IsolatedAsyncioTestCase):
 class MediaSessionCwdTests(unittest.TestCase):
     """`_media_session_cwd`:各 provider 的工作目錄解析(查不到一律 "")。"""
 
-    def test_claude_code_prefix_reads_sessions_conf(self):
-        with patch.object(bridge, "_cc_conf_rows",
-                          lambda: [("flip", "/Users/you/apps/fliper")]):
+    def test_claude_code_prefix_reads_the_cc2_registry(self):
+        """⚠️ P6(2026-12-22):`claude_code:` 前綴的 workdir 從 ccsess 設定檔
+        改讀 cc2 registry —— 同一支 `_cc_workdir`(原 `_cc_conf_workdir`)。
+        裸名(沒有前綴)也要走同一條,附件的來源路徑才不會解析成空字串。"""
+        class _S:
+            workdir = "/Users/you/apps/fliper"
+
+        class _R:
+            def get(self, name):
+                return _S() if name == "flip" else None
+
+        with patch.object(bridge.cc_sdk, "registry", lambda: _R()):
             self.assertEqual(bridge._media_session_cwd("claude_code:flip"),
                              "/Users/you/apps/fliper")
             self.assertEqual(bridge._media_session_cwd("flip"),

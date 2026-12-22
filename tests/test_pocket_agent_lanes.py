@@ -25,6 +25,41 @@ class FakeRequest:
         return self.body
 
 
+class _FakeCc2Session:
+    """只長出 `v2_cc2_resume_history` 會碰到的那幾個面 —— 刻意不碰真的 SDK。"""
+
+    def __init__(self, name, workdir):
+        self.name = name
+        self.workdir = workdir
+        self.sdk_session_id = ""
+        self.seeded = False
+        self.hinted = False
+
+    def _seed_history(self):
+        self.seeded = True
+
+    def _upsert_resume_hint_card(self):
+        self.hinted = True
+
+
+class _FakeCc2Registry:
+    def __init__(self):
+        self.sessions = {}
+        self.saved = 0
+
+    def get(self, name):
+        return self.sessions.get(name)
+
+    def ensure(self, name, workdir=""):
+        sess = self.sessions.get(name)
+        if sess is None:
+            sess = self.sessions[name] = _FakeCc2Session(name, workdir)
+        return sess
+
+    def save(self):
+        self.saved += 1
+
+
 class TestPocketAgentLanes(unittest.IsolatedAsyncioTestCase):
     async def test_activate_cc_lane_resumes_history_sid_into_fixed_tmux(self):
         cwd = tempfile.mkdtemp(prefix="pocket-cc-cwd-")
@@ -203,22 +238,34 @@ class TestPocketAgentLanes(unittest.IsolatedAsyncioTestCase):
         replace.assert_not_awaited()
         note.assert_called_once_with("codex", "", "thread-123", os.path.realpath(cwd), "CX")
 
-    async def test_cc_history_resume_registers_without_unpacking_ccsess_output(self):
+    async def test_cc_history_resume_接回成_cc2_而不是開一個_tmux(self):
+        """P6(2026-12-22):`/cchistory/{sid}/resume` 改接成 cc2。
+
+        退役掉的是「開一個新 tmux session 跑 `claude --resume <id>`、寫進
+        CCSESS_CONF、再落一份 resume pin」那整條路。對 app 的回傳形狀
+        (`{ok, name, cwd}`)**一個位元都不准變** —— 那是它唯一的客戶。
+        """
         cwd = tempfile.mkdtemp(prefix="pocket-history-cwd-")
         sid = "87654321-4321-4321-4321-cba987654321"
+        reg = _FakeCc2Registry()
         with (
             patch.object(bridge, "_check_auth"),
             patch.object(bridge, "_cchist_find", return_value="/tmp/session.jsonl"),
             patch.object(bridge, "_cchist_meta", return_value={"cwd": cwd}),
-            patch.object(bridge, "_cc_conf_rows", return_value=[]),
-            patch.object(bridge, "_tmux_alive", AsyncMock(return_value=False)),
-            patch.object(bridge, "_tmux_run", AsyncMock(return_value=(0, "", ""))),
-            patch.object(bridge, "_run_ccsess", AsyncMock(return_value="registered")),
+            patch.object(bridge.cc_sdk, "enabled", lambda: True),
+            patch.object(bridge.cc_sdk, "registry", lambda: reg),
+            patch.object(bridge.cc_sdk, "_live_session_ids", lambda: set()),
         ):
             res = await bridge.cc_history_resume(sid, FakeRequest({}))
 
         self.assertTrue(res["ok"])
         self.assertEqual(res["name"], f"cc-{sid[:8]}")
+        self.assertEqual(res["cwd"], cwd)
+        # 真的建在 cc2 registry 裡,而且綁回原本那條 transcript。
+        sess = reg.get(f"cc-{sid[:8]}")
+        self.assertIsNotNone(sess, "沒建進 cc2 registry = 接回其實沒發生")
+        self.assertEqual(sess.sdk_session_id, sid)
+        self.assertEqual(sess.workdir, cwd)
 
 
 if __name__ == "__main__":

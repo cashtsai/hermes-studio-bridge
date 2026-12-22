@@ -125,3 +125,53 @@ status|key|stream|history|interrupt` / `cc_history_resume` / `cc_set_app_owned` 
 | B6 | 測試、`_V2_OPS_KNOWN_GAPS`、棘輪 |
 
 每批跑 `scripts/run-tests.sh`(271 檔),branch 紅名單必須 ⊆ 動刀前基線紅名單。
+
+> **基線更正(✅已驗,2026-12-22)**:交辦單寫「既有紅基線見 main 近況」。動刀前
+> 在本分支跑 `scripts/run-tests.sh` 實測是 **271 綠 / 0 紅**。先前流傳的「33 檔紅」
+> 是**直接跑 `pytest tests/` 的產物**(有一支測試模組在 import 時 `sys.exit(1)`),
+> 不是這個 repo 的真實基線。所以每批的門檻是**全綠**,不是「⊆ 某份紅名單」。
+> ⚠️ 沙箱內跑會多出偽紅(測試要在 `$HOME` 底下建暫存目錄 → `Operation not
+> permitted`),全量驗證一律在沙箱外跑。
+
+## A-5 B1 施工紀錄(2026-12-22)
+
+**範圍**:`/ccsessions` 生命週期端點 + 列表來源 + 儀表板/health 的 CC 計數。
+
+改了什麼(bridge.py):
+
+- `cc_list` → `_cc2_rows_for_cc_list()` 單一來源;`_cc2_rows_for_cc_list` 拿掉
+  `CC_LIST_INCLUDES_CC2` 閘與 `taken`/`cc_name_collision` 去重。
+- `_cc_backend` → 只回 `"cc2"` / `""`。`rename`/`archive`/`compress` 改成
+  「非 cc2 → 404」後直接委派 `v2_cc2_*`;`compress` 連同 `_CC_COMPRESS_RUNNING`
+  與 fire-and-forget 的 `ccsess compress` 子行程一起刪。
+- `login` → 恆 409 `CC2_LOGIN_UNSUPPORTED`（**刻意保留路由**：舊版 app 按下去要
+  看到可行動的說明，不是誤導的 404）。
+- `create` → 恆走 `_cc_create_via_cc2`;`stream`/`history` 改讀 cc2 registry 與
+  `cc_sdk.transcript_path`;`cc_history_resume` 改委派 `v2_cc2_resume_history`
+  並維持 `{ok, name, cwd}` 形狀。
+- `_cc_conf_workdir` → `_cc_workdir`(讀 registry),`_media_session_cwd` 跟著改。
+- 刪 `_cc_sessions` / `_cc_row_build` / `_cc_row_task` / `_cc_row_fallback` /
+  `_CC_ROW_CACHE` / `_CC_ROW_TASKS` / `_CC_LIST_BUDGET` / `_cc_new_backend`。
+- `_dashboard_sessions`:CC 段改純記憶體讀,連同 `_DASH_CC_TIMEOUT` 一起刪
+  (理由寫在碼內:同步讀包 wait_for 只能丟 to_thread,而 to_thread 取消不掉)。
+- `_host_capabilities`:`agents_in_flight.cc` 恆 0(**鍵不可拿掉**,
+  `scripts/bridge-safe-restart.sh` 讀 `a.get('cc', 0)`),真相在 `cc2`。
+- `CC_LIST_INCLUDES_CC2` / `CC_NEW_SESSIONS_BACKEND` 定義保留(env 還在 plist)
+  但不再有分流作用;`CC_LIST_INCLUDES_CC2` 的最後一個消費點(`_v2_card_source`)
+  已拿掉對它的判斷。
+
+**刻意沒做(推遲到 B5)**:`_v2_card_source` 裡「conf 列勝出」那條 tmux 分支。
+先拆它會讓 `/app/v2/sessions` 列得出來、點進去 404(console-remote 的 pane 守門
+與 v2 CC 列都還讀 `_cc_conf_rows`)—— 正是 12-21 shan-ops 那起實案的鏡像。
+因此**寫入面(`_cc_backend`)已 cc2-only、卡片流仍認 conf 列**,這個不同步是
+過渡態,測試裡有一條 `test_tmux_conf_row_still_wins_until_b5` 明寫著它。
+
+測試側:刪 `tests/test_cc_list_budget.py`(整檔都是 tmux 列表預算);改寫
+`test_health_agents_in_flight`(改釘 cc2)、`test_dashboard_v1`(逾時組改成
+「出錯要 degraded 且不影響其他欄位」+ `_tmux_run` 取消那條獨立成類)、
+`test_ccsession_login`(改釘 409)、`test_cc_media_attach_e2e`(workdir 改讀
+registry)、`test_pocket_agent_lanes`(resume 改接 cc2)、
+`test_cc_sdk_provider`(刪旗標閘與撞名那幾條)、`test_cc_busy_truth`
+(`SharedVerdictTest` → 只留結構防線 `SingleVerdictCopyTest`)、
+`test_openclaw_provider`(假件改 `_cc2_rows_for_cc_list`)。
+`test_async_blocking_open` 的 `BASELINE` 21→20(刪碼還的債)。

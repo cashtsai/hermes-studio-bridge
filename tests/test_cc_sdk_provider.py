@@ -169,13 +169,6 @@ class FakeRequest:
         return self._body
 
 
-def _async_const(value):
-    """把一個值包成 async 函式(patch `_cc_sessions` 這種 awaitable 用)。"""
-    async def _f(*a, **k):
-        return value
-    return _f
-
-
 def _events(store, *types):
     return [e for e in store.events if e["type"] in types]
 
@@ -1046,34 +1039,28 @@ class TestApprovalParity(CC2Base):
         self.assertNotIn("The user declined", res.message)
 
 
-class TestCcListMergesCc2(CC2Base):
-    """遷移階段 1:`/ccsessions` 併入 cc2 列(2026-10-30)。
+class TestCcListIsCc2Only(CC2Base):
+    """`/ccsessions` = cc2 列(2026-10-30 併入 → 2026-12-22 P6 成為唯一來源)。
 
-    cc2 的目標是取代 tmux,但兩個 app 的 CC 分頁都只讀 `/ccsessions`
-    (tmux 專屬)→ cc2 session 在使用者眼前整個不存在。
-    守三件:旗標關時零行為改變、開了之後列得出來且形狀對、撞名不出兩條。
+    兩個 app 的 CC 分頁都只讀 `/ccsessions`(當年是 tmux 專屬)→ cc2 session
+    在使用者眼前整個不存在,所以先做「併入」。P6 刪掉 tmux lane 之後這支端點
+    恆等於 cc2 列:守的是**形狀**(app 零改動的前提)與 archived 查詢。
+
+    ⚠️ 原本還有兩條「旗標關 → 逐字不變」與「撞名時 tmux 勝」的測試,
+    隨 tmux lane 一起刪 —— 名字空間只剩一個來源,沒有可以撞的第二邊。
     """
 
     def _rows(self):
         return asyncio.run(bridge.cc_list(FakeRequest()))["sessions"]
 
-    def test_flag_off_changes_nothing(self):
-        """最重要的一條:旗標預設關 → 與 2026-10-30 之前**逐字相同**。"""
-        cc_sdk.registry().ensure("merged1", workdir=_TMP)
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", False), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
-            self.assertEqual(self._rows(), [],
-                             "旗標關著卻把 cc2 列塞進去了 —— 那不是可回退的改動")
-
-    def test_flag_on_lists_cc2_in_cc_shape(self):
+    def test_lists_cc2_in_cc_shape(self):
         sess = cc_sdk.registry().ensure("merged2", workdir=_TMP)
         sess.sdk_session_id = "sdk-m2"
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", True), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
-            rows = self._rows()
+        rows = self._rows()
         self.assertEqual([r["name"] for r in rows], ["merged2"])
         r = rows[0]
-        # `status` 要照 tmux 的約定:status 是「這條在」,忙碌看 busy。
+        # `status` 要照 tmux 年代的約定:status 是「這條在」,忙碌看 busy。
+        # app 還在吃這個形狀,所以約定跟著留下來。
         self.assertEqual(r["status"], "running")
         self.assertFalse(r["busy"], "閒置的 session 不該標 busy")
         self.assertEqual(r["workdir"], _TMP)
@@ -1082,81 +1069,78 @@ class TestCcListMergesCc2(CC2Base):
                           "cc2 沒有 pane title —— 不可以拿 session 名充當")
         self.assertEqual(r["backend"], "cc2", "診斷要分得出後端")
 
-    def test_name_collision_keeps_tmux_and_logs(self):
-        """同名時保守選既有的 tmux 那條,不讓使用者看到兩個一樣的名字。
+    def test_retired_flag_no_longer_hides_cc2(self):
+        """`CC_LIST_INCLUDES_CC2` 已退休:設 0 **不可以**再把 cc2 列藏起來。
 
-        兩邊是獨立命名空間(tmux 來自 ccsess 設定檔、cc2 來自自己的 registry),
-        遷移期間真的會撞。撞名代表有歷史殘留要清,所以要 log,不能安靜吞掉。
-        """
-        cc_sdk.registry().ensure("dup", workdir=_TMP)
-        events = []
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", True), \
-             patch.object(bridge, "_cc_conf_rows",
-                          lambda: [("dup", "/tmp/x", "1")]), \
-             patch.object(bridge, "_cc_sessions",
-                          _async_const([{"name": "dup", "workdir": "/tmp/x",
-                                         "status": "running", "busy": False}])), \
-             patch.object(bridge, "_log_event",
-                          lambda ev, **kw: events.append(ev)):
-            rows = self._rows()
-        self.assertEqual([r["name"] for r in rows], ["dup"],
-                         "撞名出了兩條 —— 使用者會看到兩個一樣的 session")
-        self.assertNotIn("backend", rows[0], "撞名時該留 tmux 那條")
-        self.assertIn("cc_name_collision", events, "撞名必須留痕")
+        env 還寫在 LaunchAgent plist 裡,讀取點刻意留著;但它若還有分流作用,
+        下一個人清 plist 時就會把整個 CC 分頁關掉。"""
+        cc_sdk.registry().ensure("merged3", workdir=_TMP)
+        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", False):
+            self.assertEqual([r["name"] for r in self._rows()], ["merged3"],
+                             "退休旗標還在擋 cc2 列 —— 它不該有任何作用")
 
     def test_archived_query_includes_cc2(self):
         gone = cc_sdk.registry().ensure("arch1", workdir=_TMP)
         gone.archived = True
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", True), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
-            rows = asyncio.run(bridge.cc_list(FakeRequest(),
-                                              archived=True))["sessions"]
+        rows = asyncio.run(bridge.cc_list(FakeRequest(),
+                                          archived=True))["sessions"]
         self.assertEqual([r["name"] for r in rows], ["arch1"])
         self.assertEqual(rows[0]["status"], "archived")
 
 
 class TestCcIdResolvesToCc2(CC2Base):
-    """遷移階段 2:`claude_code:{name}` 解析到 cc2 後端(2026-10-30)。
+    """`claude_code:{name}` 解析到 cc2 後端(2026-10-30 → P6 成為唯一規則)。
 
-    階段 1 讓 cc2 出現在 `/ccsessions` 列表,但 app 點進去送的是
-    `claude_code:{name}` —— 解析不到就 404,使用者看到「列表上有、點進去說
-    找不到」,**比完全看不到更糟**。
+    列表讓 cc2 出現在 `/ccsessions`,但 app 點進去送的是 `claude_code:{name}`
+    —— 解析不到就 404,使用者看到「列表上有、點進去說找不到」,**比完全看不到
+    更糟**。
+
+    ⚠️ P6 批次註記(2026-12-22):`_v2_card_source` 裡的 tmux 分支**還在**,
+    它要跟 v2 門面(`/app/v2/sessions` 的 CC 列、console-remote 的 pane 守門)
+    同一批拆 —— 先拆這裡會變成「v2 列得出來、點進去 404」。所以下面那條撞名
+    測試留著。退休的只有 `CC_LIST_INCLUDES_CC2` 這個旗標:它若還有分流作用,
+    清 plist 的人會把整個 CC 分頁關掉。
     """
 
     def test_claude_code_id_falls_through_to_cc2(self):
         cc_sdk.registry().ensure("r2a", workdir=_TMP)
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", True), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
+        with patch.object(bridge, "_cc_conf_rows", lambda: []):
             self.assertEqual(bridge._v2_card_source("claude_code:r2a"),
                              ("cc2", "r2a"))
 
-    def test_tmux_wins_on_collision_same_rule_as_list(self):
-        """撞名時 tmux 勝 —— **必須與階段 1 的列表去重同一條規則**。
+    def test_retired_flag_does_not_gate_resolution(self):
+        """旗標關著也要解析得到 —— 否則清 plist = CC 分頁整個不見。"""
+        cc_sdk.registry().ensure("r2c", workdir=_TMP)
+        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", False), \
+             patch.object(bridge, "_cc_conf_rows", lambda: []):
+            self.assertEqual(bridge._v2_card_source("claude_code:r2c"),
+                             ("cc2", "r2c"))
 
-        不一致的話會變成「列表顯示 tmux 那條、點進去開到 cc2」,那是最難查的
-        一種錯:兩邊各自看起來都對。
-        """
+    def test_tmux_conf_row_still_wins_until_b5(self):
+        """⚠️ 過渡態:conf 列還在時仍由它勝出(見 class docstring)。
+
+        這條與 `_cc_backend()`(已經是 cc2-only)**刻意不同步** —— 寫入面先走、
+        卡片流後走,是為了不讓 v2 出現「列得出來、點進去 404」。B5 拆掉 conf
+        層時這條測試要一起刪。"""
         cc_sdk.registry().ensure("dup2", workdir=_TMP)
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", True), \
-             patch.object(bridge, "_cc_conf_rows",
+        with patch.object(bridge, "_cc_conf_rows",
                           lambda: [("dup2", "/tmp/y", "1")]):
             self.assertEqual(bridge._v2_card_source("claude_code:dup2"),
                              ("cc", "dup2", "/tmp/y"))
 
-    def test_flag_off_keeps_404(self):
-        """旗標關 → 與今天逐字相同(不解析、照樣 404)。"""
+    def test_unknown_name_still_404(self):
+        with patch.object(bridge, "_cc_conf_rows", lambda: []):
+            with self.assertRaises(HTTPException) as cm:
+                bridge._v2_card_source("claude_code:never-existed")
+        self.assertEqual(cm.exception.status_code, 404)
+
+    def test_cc2_disabled_keeps_404(self):
+        """provider 整個關掉時 → 404(id 空間不存在),不是 500。"""
         cc_sdk.registry().ensure("r2b", workdir=_TMP)
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", False), \
+        with patch.object(cc_sdk, "enabled", lambda: False), \
              patch.object(bridge, "_cc_conf_rows", lambda: []):
             with self.assertRaises(HTTPException) as cm:
                 bridge._v2_card_source("claude_code:r2b")
-            self.assertEqual(cm.exception.status_code, 404)
-
-    def test_unknown_name_still_404(self):
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", True), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
-            with self.assertRaises(HTTPException) as cm:
-                bridge._v2_card_source("claude_code:never-existed")
             self.assertEqual(cm.exception.status_code, 404)
 
 
@@ -1170,23 +1154,20 @@ class TestCcWriteEndpointsDispatch(CC2Base):
 
     def setUp(self):
         super().setUp()
-        self._flag = patch.object(bridge, "CC_LIST_INCLUDES_CC2", True)
-        self._conf = patch.object(bridge, "_cc_conf_rows", lambda: [])
-        self._flag.start(); self._conf.start()
         cc_sdk.registry().ensure("w1", workdir=_TMP)
 
-    def tearDown(self):
-        self._conf.stop(); self._flag.stop()
-        super().tearDown()
+    def test_backend_resolver_is_cc2_only(self):
+        """`_cc_backend()` 只回 `"cc2"` 或 `""` —— 寫入面已經沒有第二個後端。
 
-    def test_backend_resolver_matches_list_and_card_rules(self):
-        """三處規則必須一致:列表去重、`_v2_card_source`、`_cc_backend`。"""
+        ⚠️ 這條原本還驗「撞名時 tmux 勝,與列表/卡片流同一條規則」。P6 把寫入面
+        切成 cc2-only,卡片流(`_v2_card_source`)的 conf 分支留到 B5 —— 兩者
+        在這個 PR 中間**刻意不同步**,理由見 TestCcIdResolvesToCc2 的 docstring。"""
         self.assertEqual(bridge._cc_backend("w1"), "cc2")
         self.assertEqual(bridge._cc_backend("never"), "")
         with patch.object(bridge, "_cc_conf_rows",
                           lambda: [("w1", "/tmp/z", "1")]):
-            self.assertEqual(bridge._cc_backend("w1"), "cc",
-                             "撞名時 tmux 勝 —— 與列表/卡片流同一條規則")
+            self.assertEqual(bridge._cc_backend("w1"), "cc2",
+                             "conf 列不該再影響寫入面的後端判定")
 
     def test_mode_and_model_go_to_cc2_compat(self):
         # 2026-12-22 選單修之後,mode/model 不再直轉 v2_cc2_settings
@@ -1246,16 +1227,19 @@ class TestCcWriteEndpointsDispatch(CC2Base):
 
 
 class TestNewSessionBackend(CC2Base):
-    """遷移階段 4:新建的 CC session 走哪個後端(2026-10-30)。
+    """新建的 CC session 一律走 cc2(2026-10-30 階段 4 → 2026-12-22 P6 定案)。
 
-    這是**真正的切換點** —— 翻成 cc2 之後新開的每一條都是 SDK 後端。
-    與階段 1-3 的本質差別:那三階段關旗標就全回原狀,這一階段已經建出來的
-    cc2 session 不會變回 tmux。
+    階段 4 當年是**真正的切換點**:翻成 cc2 之後新開的每一條都是 SDK 後端,
+    而且已經建出來的 cc2 session 不會變回 tmux。P6 把 tmux 那條路整支刪掉,
+    `_cc_new_backend()` 與它的退回邏輯一起退休 —— 沒有可以分流的第二個後端,
+    就沒有「旗標寫錯要退回哪裡」這個問題。
+
+    `CC_NEW_SESSIONS_BACKEND` 的讀取點刻意保留(env 還在 plist 裡),
+    但不再有任何分流作用,所以這裡也不再對它斷言。
     """
 
-    # ⚠️ workdir 必須在 home 底下 —— `/ccsessions` 有這條檢查(沒有它,
-    # 不存在的路徑會讓 ccsess 悄悄退回 $HOME 並帶 --continue,劫持家目錄那條
-    # 對話)。`_TMP` 在 /var/folders,所以這組測試要自己的 home 內目錄。
+    # ⚠️ workdir 必須在 home 底下 —— `/ccsessions` 有這條檢查。`_TMP` 在
+    # /var/folders,所以這組測試要自己的 home 內目錄。
     def setUp(self):
         super().setUp()
         self.wd = tempfile.mkdtemp(prefix="cc2-stage4-",
@@ -1272,40 +1256,9 @@ class TestNewSessionBackend(CC2Base):
         return asyncio.run(bridge.cc_session_create(
             FakeRequest({"name": name, "workdir": self.wd, **extra})))
 
-    def test_default_still_tmux(self):
-        """最重要的一條:**預設不改變任何行為**。
-
-        ⚠️ 這條原本寫成 `with patch.object(..., "tmux")` 再斷言結果是 tmux ——
-        那是**空綠**:它 patch 掉了要測的那個值,所以把模組預設改成 cc2 也照樣
-        通過(鑑別力驗證當場抓到)。要測「預設」就不能 patch 它,
-        直接讀模組常數 + 確認沒設 env 時的解析結果。
-        """
-        self.assertEqual(bridge.CC_NEW_SESSIONS_BACKEND, "tmux",
-                         "模組預設不是 tmux —— 那就不是「可選擇啟用」的遷移")
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CC_NEW_SESSIONS_BACKEND", None)
-            self.assertEqual(
-                (os.environ.get("CC_NEW_SESSIONS_BACKEND", "")
-                 .strip().lower() or "tmux"), "tmux")
-
-    def test_bad_flag_value_falls_back_to_tmux(self):
-        """旗標寫錯不該讓「開新 session」整個壞掉。"""
-        for bad in ("", "sdk", "CC2 ", "tmux2"):
-            with patch.object(bridge, "CC_NEW_SESSIONS_BACKEND", bad):
-                self.assertEqual(bridge._cc_new_backend(), "tmux",
-                                 f"旗標 {bad!r} 應退回 tmux")
-
-    def test_cc2_requires_cc2_enabled(self):
-        with patch.object(bridge, "CC_NEW_SESSIONS_BACKEND", "cc2"), \
-             patch.dict(os.environ, {"CC_SDK_PROVIDER": ""}):
-            self.assertEqual(bridge._cc_new_backend(), "tmux",
-                             "cc2 本身沒啟用時不該把新 session 丟給它")
-
     def test_creates_cc2_and_returns_tmux_shape(self):
-        """app 零改動是整個遷移策略的前提 —— 回傳必須是 tmux 的形狀。"""
-        with patch.object(bridge, "CC_NEW_SESSIONS_BACKEND", "cc2"), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []), \
-             patch.object(bridge, "_registry_precheck_or_429", lambda *a, **k: None), \
+        """app 零改動是整個遷移策略的前提 —— 回傳必須是舊的(tmux 年代)形狀。"""
+        with patch.object(bridge, "_registry_precheck_or_429", lambda *a, **k: None), \
              patch.object(bridge, "_registry_register", lambda *a, **k: None):
             out = self._create("n4a")
         self.assertTrue(out["ok"])
@@ -1319,31 +1272,19 @@ class TestNewSessionBackend(CC2Base):
         # 真的建在 cc2 registry 裡
         self.assertIsNotNone(cc_sdk.registry().get("n4a"))
 
-    def test_name_collision_across_backends_is_409(self):
-        """命名空間互斥(規格 §4 規則 1):名字存在於**任一**後端就 409。
-        從源頭擋撞名,比事後在列表/解析/寫入三處各自去重可靠。"""
+    def test_name_collision_is_409(self):
+        """名字已存在就 409。從源頭擋撞名,比事後在列表/解析/寫入三處各自
+        去重可靠(規格 §4 規則 1)。"""
         cc_sdk.registry().ensure("taken1", workdir=self.wd)
-        with patch.object(bridge, "CC_LIST_INCLUDES_CC2", True), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
-            with self.assertRaises(HTTPException) as cm:
-                self._create("taken1")
+        with self.assertRaises(HTTPException) as cm:
+            self._create("taken1")
         self.assertEqual(cm.exception.status_code, 409)
 
-        with patch.object(bridge, "CC_NEW_SESSIONS_BACKEND", "cc2"), \
-             patch.object(bridge, "_cc_conf_rows",
-                          lambda: [("taken2", "/tmp/q", "1")]):
-            with self.assertRaises(HTTPException) as cm:
-                self._create("taken2")
-        self.assertEqual(cm.exception.status_code, 409,
-                         "tmux 已有同名,cc2 不該硬建一條")
-
     def test_cc2_rejects_names_tmux_would_accept(self):
-        """tmux 只擋 `/|:` 與空白,cc2 限英數/底線/連字號 —— 提前講清楚,
+        """cc2 限英數/底線/連字號(tmux 年代只擋 `/|:` 與空白)—— 提前講清楚,
         而不是讓它在 v2 端點 400 時回一個 app 沒預期的錯誤碼。"""
-        with patch.object(bridge, "CC_NEW_SESSIONS_BACKEND", "cc2"), \
-             patch.object(bridge, "_cc_conf_rows", lambda: []):
-            with self.assertRaises(HTTPException) as cm:
-                self._create("has.dot")
+        with self.assertRaises(HTTPException) as cm:
+            self._create("has.dot")
         self.assertEqual(cm.exception.status_code, 400)
 
 

@@ -392,9 +392,9 @@ class IdleSampleFloorTest(_StatusHarness):
     def test_same_cached_pane_twice_counts_as_one_sample(self):
         """同一張快取 pane 被看兩次只算一個樣本。
 
-        首頁列表(`_cc_row_build`)與 status 共用這份狀態,也共用 `_PANE_CACHE`
-        的那張 pane —— 不按擷取戳去重的話,兩條路徑會互相幫對方湊樣本數,
-        「兩次獨立取樣」就退化成「兩次呼叫」。
+        當年首頁列表(`_cc_row_build`,P6 已刪)與 status 共用這份狀態,也共用
+        `_PANE_CACHE` 的那張 pane —— 不按擷取戳去重的話,兩條路徑會互相幫對方
+        湊樣本數,「兩次獨立取樣」就退化成「兩次呼叫」。
         """
         self.busy_hook(age=120.0)
         bridge._CC_PANE_IDLE_SINCE[NAME] = time.time() - 9999
@@ -537,71 +537,19 @@ class BusySinceSurvivesTest(_StatusHarness):
         self.assertNotIn(NAME, bridge._CC_TURN_STARTED_AT)
 
 
-class SharedVerdictTest(_StatusHarness):
-    """BLOCKER 2:`_cc_status_core` 與 `_cc_row_build` 必須得到**相同**結論。
+class SingleVerdictCopyTest(unittest.TestCase):
+    """BLOCKER 2 的結構防線:hook 遮蔽的判斷只准有**一份**。
 
-    第一輪只修了 status。`_cc_row_build`(首頁列表那一行的 running 動畫)有一份
-    與修前 status 一模一樣的遮蔽邏輯(`if hook_state: busy = bool(...)`,完全
-    不看 pane),所以列表照樣假忙碌到 `_CC_HOOK_TTL` 到期。
-    現在兩處都走 `_cc_busy_verdict`;這個 class 釘的是「同一份輸入、兩條路徑、
-    同一個結論」—— 日後誰再拷一份出去就會先紅。
+    第一輪只修了 `_cc_status_core`。首頁列表那條路(當年的 `_cc_row_build`)
+    有一份一模一樣的遮蔽邏輯(`if hook_state: busy = bool(...)`,完全不看
+    pane),所以列表照樣假忙碌到 `_CC_HOOK_TTL` 到期 —— 同一個 bug 修了一邊。
+
+    ⚠️ 2026-12-22(P6):`_cc_row_build` 隨 tmux 列表一起刪了,「兩條路徑同一個
+    結論」那組行為測試也跟著走(只剩一條路徑,沒有可比的第二邊)。**這條結構
+    防線留著**:它擋的是「誰再拷一份出去」,而那個風險與有幾條路徑無關。
     """
 
-    def setUp(self):
-        super().setUp()
-        self._saved_row = {k: getattr(bridge, k) for k in
-                           ("_cc_session_jsonl", "_cc_last_activity",
-                            "_cc_session_head", "_cc_pane_title",
-                            "_cc_context_usage_cached")}
-
-        async def _jsonl_stub(name, workdir):
-            return None
-
-        async def _pane_title_stub(name):
-            return None
-
-        bridge._cc_session_jsonl = _jsonl_stub
-        bridge._cc_pane_title = _pane_title_stub
-        bridge._cc_last_activity = lambda jsonl: (None, None)
-        bridge._cc_session_head = lambda jsonl: (None, None)
-        bridge._cc_context_usage_cached = lambda jsonl: None
-
-    def tearDown(self):
-        for k, v in self._saved_row.items():
-            setattr(bridge, k, v)
-        super().tearDown()
-
-    def row(self):
-        row, _reliable = asyncio.run(bridge._cc_row_build(NAME, "/tmp"))
-        return row
-
-    def both(self):
-        """兩條路徑各跑一次。狀態(連續閒置計時/張數)刻意共用 —— 生產上它們
-        就是共用的,分開重置會把「互相湊樣本數」這個坑藏起來。"""
-        return self.status()["busy"], self.row()["busy"]
-
-    def test_fake_busy_hook_is_overridden_on_both_paths(self):
-        self.busy_hook(age=120.0)
-        self.pane_idle_since(bridge._CC_PANE_IDLE_GRACE + 2)
-        s, r = self.both()
-        self.assertEqual((s, r), (False, False),
-                         "hook 漏發終止事件時,首頁列表不准還在轉")
-
-    def test_real_busy_agrees_on_both_paths(self):
-        self.busy_hook(age=5.0)
-        self.pane = BUSY_PANE
-        s, r = self.both()
-        self.assertEqual((s, r), (True, True))
-
-    def test_blocked_pane_agrees_on_both_paths(self):
-        self.busy_hook(age=120.0)
-        self.pane_idle_since(9999)
-        self.pane = BLOCKED_PANE
-        s, r = self.both()
-        self.assertEqual((s, r), (True, True))
-
-    def test_row_build_has_no_second_copy_of_the_masking_logic(self):
-        """結構防線:整份 bridge.py 只准有一個地方做這個判斷。"""
+    def test_masking_logic_has_exactly_one_home(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "bridge.py"), encoding="utf-8") as f:
             src = f.read()
@@ -617,9 +565,6 @@ class SharedVerdictTest(_StatusHarness):
             self.assertTrue(v0 < at < v1,
                             "hook 遮蔽的判斷只准住在 _cc_busy_verdict 裡 —— "
                             "外面多一份就是下次「又只修一邊」的種子")
-        i = src.find("async def _cc_row_build(")
-        j = src.find("async def _cc_row_task(", i)
-        self.assertIn("_cc_busy_verdict(", src[i:j])
 
 
 class InterruptSoftIdleTest(unittest.TestCase):
