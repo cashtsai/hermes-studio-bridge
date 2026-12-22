@@ -23485,6 +23485,10 @@ async def _cc_status_core(name: str) -> dict:
 @app.get("/ccsessions/{name}/status")
 async def cc_session_status(name: str, request: Request):
     _check_auth(request)
+    if _cc_backend(name) == "cc2":
+        # app 的 CC 卡片 loadRuntimeState 走這條讀當前 mode/model;cc2 名字
+        # 以前直接 404 → 選單永遠不知道現況(顯示的選中格對不上實際)。
+        return _cc2_status_compat(name)
     if not any(r[0] == name for r in _cc_conf_rows()):
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
     st = await _cc_status_core(name)
@@ -24689,7 +24693,9 @@ async def cc_session_mode(name: str, request: Request):
     bar after each press; replies with the mode actually reached."""
     _check_auth(request)
     if _cc_backend(name) == "cc2":
-        return await v2_cc2_settings(name, request)
+        # 不能直轉 v2_cc2_settings:app 這條路送的是 {"mode": …},settings 只讀
+        # `permission_mode` → 200 空轉(畫面切了、實際沒改)。走專用轉接。
+        return await _v2_cc2_mode_compat(name, request)
     if not any(r[0] == name for r in _cc_conf_rows()):
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
     if not await _tmux_alive(name):
@@ -24859,7 +24865,9 @@ async def cc_session_model(name: str, request: Request):
     text — see the note on _CC_MODEL_CONFIRM_POLL_SECS."""
     _check_auth(request)
     if _cc_backend(name) == "cc2":
-        return await v2_cc2_settings(name, request)
+        # app 期待 {model, confirmed};settings 的回應缺這兩欄 → app 端
+        # decode 失敗把成功當失敗回滾。走專用轉接補形狀。
+        return await _v2_cc2_model_compat(name, request)
     if not any(r[0] == name for r in _cc_conf_rows()):
         raise http_err(404, "SESSION_NOT_FOUND", "unknown session")
     if not await _tmux_alive(name):
@@ -28606,6 +28614,108 @@ async def v2_cc2_settings(name: str, request: Request):
     return {"ok": True, "session_id": f"cc2:{name}", **res}
 
 
+def _cc2_mode_app_vocab(mode: str) -> str:
+    """SDK 字彙 → app/tmux 字彙。app 的 CC 審核選單用 tmux 字彙(「一般」的
+    tag 是 `normal`),SDK 叫 `default` —— 回 SDK 字彙的話 app 的選中格永遠
+    對不上。其餘模式兩邊同名,原樣通過。"""
+    return "normal" if mode == "default" else mode
+
+
+def _cc2_require(name: str):
+    sess = cc_sdk.registry().get(name) if cc_sdk.enabled() else None
+    if sess is None:
+        raise http_err(404, "SESSION_NOT_FOUND", f"cc2 session {name} 不存在")
+    return sess
+
+
+async def _v2_cc2_mode_compat(name: str, request: Request):
+    """v1 `/ccsessions/{name}/mode` 的 cc2 落點(2026-12-22 選單案)。
+
+    病根:舊轉接把整包 body 丟給 v2_cc2_settings,但 app 這條路送的是
+    {"mode": …} 而 settings 只讀 `permission_mode` → **HTTP 200 空轉**,
+    機主在選單裡切模式看起來成功、實際什麼都沒改。這支收 `mode` 或
+    `permission_mode`,並回 app 期待的 {mode, presses} 形狀。"""
+    sess = _cc2_require(name)
+    body = await _json_body(request)
+    raw = str(body.get("mode") or body.get("permission_mode") or "").strip()
+    mode = cc_sdk.normalize_mode(raw)
+    if not mode:
+        raise http_err(400, "BAD_PERMISSION_MODE",
+                       f"mode 必須是 {list(cc_sdk.PERMISSION_MODES)} 或 "
+                       f"{list(cc_sdk.MODE_ALIASES)} 之一")
+    res = await sess.apply_runtime_settings(permission_mode=mode)
+    return {"ok": True, "mode": _cc2_mode_app_vocab(mode), "presses": 0,
+            "permission_mode": mode, "applied_live": res.get("applied_live"),
+            "note": res.get("note", "")}
+
+
+async def _v2_cc2_model_compat(name: str, request: Request):
+    """v1 `/ccsessions/{name}/model` 的 cc2 落點。app 期待 {model, confirmed};
+    舊轉接雖然有生效,但回應缺這兩欄 → app 端 decode 失敗,把成功當失敗
+    回滾畫面。`confirmed`=設定已被收下(熱改與否看 applied_live;沒在線的
+    client 下次連線生效,語意與 tmux 的「確認框按掉」一致:值已成交)。"""
+    sess = _cc2_require(name)
+    body = await _json_body(request)
+    model = str(body.get("model") or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="model required")
+    res = await sess.apply_runtime_settings(model=model)
+    return {"ok": True, "model": sess.model or model, "confirmed": True,
+            "applied_live": res.get("applied_live"),
+            "note": res.get("note", "")}
+
+
+def _cc2_status_compat(name: str) -> dict:
+    """v1 `/ccsessions/{name}/status` 的 cc2 落點。app 的 CC 卡片用這條讀
+    當前 mode/model(loadRuntimeState);cc2 名字以前 404 → 選單顯示的
+    選中格永遠是瞎猜。只回 app 會讀的欄位,mode 用 app 字彙。"""
+    sess = _cc2_require(name)
+    running = not bool(getattr(sess, "archived", False))
+    out = {"running": running, "busy": bool(sess.busy), "backend": "cc2",
+           "mode": _cc2_mode_app_vocab(sess.permission_mode),
+           "permission_mode": sess.permission_mode,
+           "model": sess.model or None}
+    return out
+
+
+async def _cc2_op_config_read(rest: str, request: Request):
+    """統一控制面(SessionControlSheet)的 cc2 讀格。形狀照 app 的
+    SpawnConfigDTO:扁平、snake_case、缺欄不給 —— 與 codex/opencode 的
+    config_read 同一約定。寫入那格早就接在 v2_cc2_settings(欄名相容),
+    以前獨缺讀格 → app 的 GET 404 把整個設定區藏起來。"""
+    sess = _cc2_require(rest)
+    out: dict = {"permission_mode": sess.permission_mode}
+    if sess.model:
+        out["model"] = sess.model
+    for k in ("effort", "fallback_model", "max_budget_usd"):
+        v = (sess.spawn_opts or {}).get(k)
+        if v not in (None, ""):
+            out[k] = v
+    return out
+
+
+async def _cc_op_config_read(rest: str, request: Request):
+    """config_read 的 claude_code 格。app 的統一控制面對 CC 卡片用的 id 是
+    `claude_code:<name>`(不分 tmux/cc2),而 `_v2_op_provider` 保留原始
+    provider 字串 —— 只登記 cc2 格的話 app 永遠打不到。這裡按 `_cc_backend`
+    分流:cc2 → 讀格;tmux → 404(模型/權限走 live TUI,維持原 graceful
+    absence,理由同 config 端點 docstring)。"""
+    if _cc_backend(rest) == "cc2":
+        return await _cc2_op_config_read(rest, request)
+    raise http_err(404, "PROVIDER_OP_UNSUPPORTED",
+                   "CC(tmux)的模型/權限走 live TUI"
+                   "(/ccsessions/{name}/model|mode),沒有 config 讀格")
+
+
+async def _cc_op_config_write(rest: str, request: Request):
+    """config_write 的 claude_code 格,分流規則同 _cc_op_config_read。"""
+    if _cc_backend(rest) == "cc2":
+        return await v2_cc2_settings(rest, request)
+    raise http_err(404, "PROVIDER_OP_UNSUPPORTED",
+                   "CC(tmux)的模型/權限走 live TUI"
+                   "(/ccsessions/{name}/model|mode),沒有 config 寫格")
+
+
 @app.post("/app/v2/cc2/_resume/{sid}")
 async def v2_cc2_resume_history(sid: str, request: Request):
     """把 `/cchistory` 列出的某條過去對話接回成一條 **cc2** session。
@@ -29061,6 +29171,11 @@ _V2_SESSION_OPS: dict = {
     # 不是沒接線,是那一家的設定根本不住在 per-session 層。
     "config_read": {
         "codex": lambda rest, req: v2_session_config_read(f"codex:{rest}", req),
+        # 2026-12-22 選單案:cc2 的寫格(settings)早就在,獨缺讀格 →
+        # app 的統一控制面 GET 404 把整個設定區藏起來。claude_code 格是
+        # 分流包裝(app 對 CC 卡片一律送 claude_code:<name>,不分 tmux/cc2)。
+        "claude_code": _cc_op_config_read,
+        "cc2": _cc2_op_config_read,
         # S7:opencode 的 per-session 設定是協定一級公民
         # (session/new|load 回 configOptions、set_config_option 可寫)——
         # 這是 codex 之外第一家真的填得起這兩格的 provider。
@@ -29068,6 +29183,7 @@ _V2_SESSION_OPS: dict = {
     },
     "config_write": {
         "codex": lambda rest, req: v2_session_config_write(f"codex:{rest}", req),
+        "claude_code": _cc_op_config_write,
         "cc2":   lambda rest, req: v2_cc2_settings(rest, req),
         "opencode": _oce_op_config_write,
     },

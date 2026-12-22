@@ -258,7 +258,9 @@ def _live_session_ids() -> set:
                 out.add(sid)                  # 判斷不了 → 當成佔用(fail-safe)
                 continue
             out.add(sid)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        # 回空集合=「沒人持有」,這是會引來雙寫入者的那種錯 —— 必須留痕。
+        _log("cc2_live_sids_scan_failed", error=type(e).__name__)
         return set()
     return out
 
@@ -290,7 +292,8 @@ def _holder_cmdline(pid: int) -> str:
         out = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
                              capture_output=True, text=True, timeout=5)
         return (out.stdout or "").strip()
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        _log("cc2_ps_cmdline_failed", pid=pid, error=type(e).__name__)
         return ""
 
 
@@ -360,7 +363,9 @@ def _transcript_tool_pending(tp: str) -> bool:
                 isinstance(b, dict) and b.get("type") == "tool_use"
                 for b in content))
         return False
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        # 判不出來 → 回 False(可收回);但讀檔炸掉值得知道。
+        _log("cc2_transcript_pending_check_failed", error=type(e).__name__)
         return False
 
 
@@ -384,15 +389,20 @@ def _rc_cleanup_wrappers(sid: str, name: str) -> None:
                 continue
             try:
                 wpid = int(ln.split(None, 1)[0])
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                _log("cc2_rc_wrapper_pid_parse_failed", error=type(e).__name__)
                 continue
             try:
                 os.killpg(os.getpgid(wpid), signal.SIGKILL)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                _log("cc2_rc_wrapper_killpg_failed", pid=wpid,
+                     error=type(e).__name__)
                 try:
                     os.kill(wpid, signal.SIGKILL)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e2:  # noqa: BLE001
+                    # 殘骸殺不掉會變殭屍 wrapper,之後保母/收回都會撞 —— 留痕。
+                    _log("cc2_rc_wrapper_kill_failed", pid=wpid,
+                         error=type(e2).__name__)
     except Exception as e:  # noqa: BLE001
         _log("cc2_rc_wrapper_cleanup_failed", session=name, error=str(e)[:120])
 
@@ -644,7 +654,9 @@ def sanitize_spawn_opts(raw) -> dict:
             try:
                 out[k] = int(v)
             except (TypeError, ValueError):
-                pass
+                # 壞值跳過是刻意的(pin 檔手改打錯不該炸整個 spawn),
+                # 但要留痕 —— 不然使用者釘了值卻沒生效,查不出為什麼。
+                _log("cc2_spawn_pin_bad_value", key=k, value=str(v)[:40])
         elif k == "max_budget_usd":
             try:
                 out[k] = float(v)
@@ -1487,8 +1499,11 @@ class CCSdkSession:
             if tp and (time.time() - os.path.getmtime(tp)) < _RC_IDLE_GRACE_S:
                 _log("cc2_rc_busy_not_reclaimed", session=self.name, pid=pid)
                 return False
-        except OSError:
-            pass
+        except OSError as e:
+            # transcript 消失/不可讀 → 當作「沒有閒置證據」繼續往下驗,
+            # 但留痕:這通常代表 projects 目錄出了怪事,值得查。
+            _log("cc2_rc_transcript_stat_failed", session=self.name,
+                 error=type(e).__name__)
         # 長工具執行期間 transcript 會安靜很久,mtime 擋不住 —— 再驗一道
         # 「最後一筆是不是懸著的 tool_use」(12-22 腰斬事故的補刀)。
         if tp and _transcript_tool_pending(tp):
@@ -1498,7 +1513,8 @@ class CCSdkSession:
         # 外層 sh/script/tail 另一群,殺完由 _rc_cleanup_wrappers 收。
         try:
             pgid = os.getpgid(pid)
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            _log("cc2_rc_getpgid_failed", pid=pid, error=type(e).__name__)
             pgid = 0
         def _alive() -> bool:
             try:
@@ -1518,8 +1534,10 @@ class CCSdkSession:
         else:
             try:
                 os.killpg(pgid, signal.SIGKILL) if pgid else os.kill(pid, signal.SIGKILL)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                # SIGKILL 都失敗=行程殺不死(殭屍/權限),下一步的等待會逾時
+                # 並留殘骸 —— 這裡不留痕就查不到源頭。
+                _log("cc2_rc_sigkill_failed", pid=pid, error=type(e).__name__)
             for _ in range(8):
                 await asyncio.sleep(0.25)
                 if not _alive():
@@ -1957,7 +1975,9 @@ class CCSdkSession:
             return
         try:
             sink = MEDIA_SINK(f"cc2:{self.name}")
-        except Exception:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001
+            _log("cc2_media_sink_failed", session=self.name,
+                 error=type(e).__name__)
             return
         if sink is None:
             return
@@ -2189,8 +2209,9 @@ class CCSdkSession:
                 q0 = (tool_input.get("questions") or [{}])[0]
                 header = str(q0.get("header") or q0.get("question")
                              or header)[:60]
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                _log("cc2_question_header_parse_failed",
+                     error=type(e).__name__)
             # multiSelect 題:Pocket 的審批卡一次只收一顆,所以只送一個答案。
             # 明講「只選了這一項」而不是假裝涵蓋全部,模型才不會以為使用者
             # 放棄其餘選項而自行補齊。
@@ -2198,7 +2219,9 @@ class CCSdkSession:
             msg_text = f"[User answered {header}]: {answer}"
             try:
                 n_q = len(tool_input.get("questions") or [])
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                _log("cc2_question_count_parse_failed",
+                     error=type(e).__name__)
                 n_q = 1
             if n_q > 1:
                 # D9:Pocket 的審批卡一次一題,只答得了第一題。不講的話模型會
@@ -2486,8 +2509,10 @@ class CCSdkRegistry:
         sess.digest.name = new
         try:
             sess.digest.store.media_session_id = f"cc2:{new}"
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            # 失敗=媒體歸檔還掛在舊名下,之後對帳會失聯 —— 留痕。
+            _log("cc2_rename_media_sid_failed", session=new,
+                 error=type(e).__name__)
         for w in self.pending_approvals.values():
             if w.get("session") == old:
                 w["session"] = new

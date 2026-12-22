@@ -40,12 +40,6 @@ _V2_OPS_KNOWN_GAPS = {
     ("history", "openclaw"): "事件表就是歷史(/app/v2/…/events 已涵蓋),無另一份逐字稿",
     ("history", "hermes"): "persona 走 canonical store 的訊息分頁,不在這張表",
     # ── config(C6 收尾,2026-10-31):缺格全是架構理由,不是沒接線 ──
-    ("config_read", "claude_code"):
-        "CC 的模型/權限走 live TUI(/ccsessions/{name}/model|mode),"
-        "第二套入口只會多一條會漂移的真相(config 端點 docstring 原話)",
-    ("config_write", "claude_code"): "同 config_read:live TUI 是唯一寫入面",
-    ("config_read", "cc2"):
-        "settings 是寫入面;現值由 cc2 列的 meta 回報,沒有獨立讀端點",
     ("config_read", "gemini"):
         "模型是單一常駐 ACP 子程序的 spawn 參數(gemini --acp -m),"
         "per-session 模型 = 每會話一顆行程,是架構題不是接線題;"
