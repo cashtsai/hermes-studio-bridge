@@ -60,7 +60,7 @@ class TestHermesKeyWrite(unittest.TestCase):
         self.assertEqual(bridge._hermes_read_key("nonexistent"), "")
 
     def test_missing_env_returns_false(self):
-        self.assertFalse(bridge._hermes_write_key("pantianqing", "k"),
+        self.assertFalse(bridge._hermes_write_key("caozhi", "k"),
                          "沒有 .env 的 profile 要回 False,不是生一個殘缺檔")
 
 

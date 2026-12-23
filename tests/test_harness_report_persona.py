@@ -52,7 +52,7 @@ class HarnessReportPersonaTests(unittest.TestCase):
 
     def test_other_personas_get_nothing(self):
         """這就是回報的 bug:四個人格各收一份相同報告。"""
-        for p in ("yuanfang", "pantianqing", "shuijing"):
+        for p in ("yuanfang", "caozhi", "shuijing"):
             with self.subTest(persona=p):
                 self.assertEqual(
                     bridge._persona_harness_reports(p), [],

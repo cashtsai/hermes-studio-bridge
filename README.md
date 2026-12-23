@@ -23,7 +23,7 @@ gateways; nothing about Telegram changes.
 | **bridge.py** | FastAPI app. `GET /v1/models` (personas), `POST /v1/chat/completions` (SSE streaming). Token-gated (`BRIDGE_TOKEN`). Runs `hermes -z` per turn. |
 | **bridge LaunchAgent** | `deploy/ai.studio.hermes-bridge.plist` → `~/Library/LaunchAgents/`. KeepAlive, RunAtLoad, port 8081, injects `BRIDGE_TOKEN`. |
 | **Open WebUI** | Docker (`deploy/run-openwebui.sh`), port 3000, points at `host.docker.internal:8081/v1`. Login required (first user = admin). |
-| **Personas** | `yuanfang` 袁方(main)· `pantianqing` 潘天晴(fliper)· `xcash` 善彰 · `shuijing` 水鏡. Mapped to Hermes profile homes in `bridge.py` → `PERSONAS`. |
+| **Personas** | `yuanfang` 袁方(main)· `caozhi` 曹植(fliper)· `xcash` 善彰 · `shuijing` 水鏡. Mapped to Hermes profile homes in `bridge.py` → `PERSONAS`. |
 
 ## Quickstart (this host = cashcamp)
 

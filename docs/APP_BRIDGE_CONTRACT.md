@@ -296,7 +296,7 @@ Returns bridge liveness and persona ids.
 Expected shape:
 
 ```json
-{"ok": true, "personas": ["yuanfang", "pantianqing", "xcash", "shuijing"]}
+{"ok": true, "personas": ["yuanfang", "caozhi", "xcash", "shuijing"]}
 ```
 
 ### `GET /capabilities`
@@ -711,7 +711,7 @@ Creates a provider-native child session and records its Hermes ownership.
 
 Required fields:
 
-- `parent_persona`: `xcash`, `pantianqing`, `shuijing`, or `yuanfang`.
+- `parent_persona`: `xcash`, `caozhi`, `shuijing`, or `yuanfang`.
 - `provider`: `codex`/`cx` or `claude_code`/`cc`.
 - `objective`: the task.
 - `cwd`: the local project path.

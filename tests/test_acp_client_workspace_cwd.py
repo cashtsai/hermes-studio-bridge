@@ -28,7 +28,7 @@ class TestACPWorkspaceCwd(unittest.TestCase):
             f"{USER_HOME}/apps/lobster-tg/xcash-workspace",
         )
         self.assertEqual(
-            acp_client.workspace_cwd_for("pantianqing", home),
+            acp_client.workspace_cwd_for("caozhi", home),
             f"{USER_HOME}/apps/lobster-tg/fliper-workspace",
         )
 

@@ -129,9 +129,9 @@ con.execute(
 con.commit()
 con.close()
 
-bridge.PERSONAS["pantianqing"] = ("潘天晴", home)
+bridge.PERSONAS["caozhi"] = ("曹植", home)
 
-reports = bridge._sync_persona_reports("pantianqing", 20)
+reports = bridge._sync_persona_reports("caozhi", 20)
 tool_reports = [r for r in reports
                 if r.get("external_source") == bridge.TOOL_ERROR_REPORT_SOURCE]
 check("同步產生 TG 與 cron tool 錯誤報告", len(tool_reports) == 2)
@@ -160,7 +160,7 @@ db.close()
 check("report_events 寫入兩筆", count1 == 2)
 check("錯誤報告不建立通知中心 notice", notice1 == 0)
 
-bridge._sync_persona_reports("pantianqing", 20)
+bridge._sync_persona_reports("caozhi", 20)
 db = sqlite3.connect(bridge.CANON_DB)
 count2 = db.execute(
     "SELECT COUNT(*) FROM report_events WHERE external_source=?",

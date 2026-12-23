@@ -26,11 +26,11 @@ class TestReportMessagesNewestFirst(unittest.TestCase):
             con.execute(
                 "INSERT OR REPLACE INTO report_events"
                 "(id,session,label,name,content,ts,ingested_at) VALUES (?,?,?,?,?,?,?)",
-                (f"r{i}", "pantianqing", "測試報告", "", f"內容 {i}",
+                (f"r{i}", "caozhi", "測試報告", "", f"內容 {i}",
                  1000.0 + i, 1000.0 + i))
         con.commit()
         con.close()
-        msgs = bridge._report_messages("pantianqing", 10)
+        msgs = bridge._report_messages("caozhi", 10)
         ts = [m["ts"] for m in msgs]
         # 舊版 ASC LIMIT 10 只會拿 ts=1000..1009;修復後必須含最新一筆。
         self.assertIn(1029.0, ts)
