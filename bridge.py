@@ -2630,6 +2630,11 @@ def _canon_init():
             # WHERE 子句(見 `_delegation_insert` 的 max_running_siblings)——
             # json_extract 要 JSON1 擴充,而且索引不到,不能當熱路徑的守門。
             "parent_delegation": "ALTER TABLE delegations ADD COLUMN parent_delegation TEXT",
+            # archived(2026-12-23,工單 #36):人格頁「任務」區列的就是這張表,
+            # 之前沒有任何收納機制 —— 在 CX 封存底下的 codex thread 也收不掉
+            # delegation 本體,舊工單永遠掛著。只有 app 列表濾它;機制面
+            # (完成回流/watcher/配額記帳/同父閘門)一律照看 archived 列。
+            "archived": "ALTER TABLE delegations ADD COLUMN archived INTEGER DEFAULT 0",
         }.items():
             if name not in delegation_cols:
                 con.execute(ddl)
@@ -4835,13 +4840,18 @@ def _delegation_public(row, runtime_status: str | None = None) -> dict:
 
 
 def _delegation_rows(limit: int = 50, parent_persona: str = "", status: str = "",
-                      task_code: str = "") -> list:
+                      task_code: str = "", include_archived: bool = True) -> list:
+    # include_archived 預設 True:機制面(完成回流/watcher/配額/同父閘門)
+    # 必須看得到 archived 列,否則封存一張 running 單它就永遠收不了尾。
+    # 只有 app 的兩個列表與 v1 路由明確傳 False 把它藏起來(工單 #36)。
     import sqlite3
     try:
         con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
         try:
             con.row_factory = sqlite3.Row
             where, args = [], []
+            if not include_archived:
+                where.append("COALESCE(archived,0)=0")
             if parent_persona:
                 where.append("parent_persona=?")
                 args.append(parent_persona)
@@ -4973,7 +4983,7 @@ def _delegation_update(delegation_id: str, *, expect_status: str = "",
         return False
     import sqlite3
     allowed = {"status", "updated_at", "last_error", "provider_session_id",
-               "codex_thread_id", "cc_session_name", "meta"}
+               "codex_thread_id", "cc_session_name", "meta", "archived"}
     sets, args = [], []
     for key, val in fields.items():
         if key not in allowed:
@@ -5021,7 +5031,8 @@ async def _delegation_runtime_status(row) -> str:
 
 async def _delegation_app_sessions() -> list:
     out = []
-    for row in (await asyncio.to_thread(_delegation_rows, limit=50)):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=50,
+                                        include_archived=False)):
         st = await _delegation_runtime_status(row)
         d = _delegation_public(row, st)
         out.append({
@@ -5041,9 +5052,28 @@ async def _delegation_app_sessions() -> list:
     return out
 
 
+def _delegation_archived_v2_rows(cap: int = 50) -> list:
+    """封存的 delegation 列(工單 #36)。給 `/app/v2/archived` 用 ——
+    封存了卻列不出來就沒有復原入口,又變回單程票(P1-2 的教訓)。"""
+    out = []
+    for row in _delegation_rows(limit=cap):
+        d = dict(row)
+        if not d.get("archived"):
+            continue
+        out.append({
+            "id": f"delegation:{d['id']}",
+            "provider": "delegation",
+            "title": _delegation_display_title(d),
+            "archived": True,
+            "last_event_at": d.get("updated_at"),
+        })
+    return out
+
+
 async def _delegation_v2_sessions() -> list:
     out = []
-    for row in (await asyncio.to_thread(_delegation_rows, limit=50)):
+    for row in (await asyncio.to_thread(_delegation_rows, limit=50,
+                                        include_archived=False)):
         st = await _delegation_runtime_status(row)
         d = _delegation_public(row, st)
         caps = ["input", "attachments", "replay", "follow"]
@@ -24593,6 +24623,26 @@ async def _gm_op_rename(rest: str, request: Request):
     return {"ok": True, "session_id": f"gemini:{rest}", "title": row.get("title")}
 
 
+async def _dlg_op_archive(rest: str, request: Request):
+    """delegation 的收納(工單 #36)。人格頁「任務」區列 delegations 表,
+    在 CX 封存底下的 provider thread 不會動到 delegation 本體 —— 這格就是
+    讓那張單收得掉。只影響 app 列表;機制面照看 archived 列(見
+    `_delegation_rows` 的 include_archived 註解)。"""
+    body = await _json_body(request)
+    archived = bool(body.get("archived", True))
+    row = await asyncio.to_thread(_delegation_get, rest)
+    if row is None:
+        raise http_err(404, "SESSION_NOT_FOUND", f"找不到 delegation {rest}")
+    did = dict(row).get("id") or rest
+    # _delegation_update 不帶 expect_status:封存/復原不管單子處於什麼狀態
+    # 都要成立(idle/failed/done 的舊單正是主要客戶)。
+    await asyncio.to_thread(_delegation_update, did,
+                            archived=1 if archived else 0,
+                            updated_at=time.time())
+    _log_event("delegation_archived", delegation=str(did)[:40], archived=archived)
+    return {"ok": True, "session_id": f"delegation:{did}", "archived": archived}
+
+
 async def _gm_op_archive(rest: str, request: Request):
     body = await _json_body(request)
     archived = bool(body.get("archived", True))
@@ -24881,6 +24931,8 @@ _V2_SESSION_OPS: dict = {
         "grok":        _gk_op_archive,
         "opencode":    _oce_op_archive,
         "muse":        _mu_op_archive,
+        # delegation(工單 #36):人格頁任務單的收納。
+        "delegation":  _dlg_op_archive,
     },
     "history": {
         "claude_code": _cc_op_history,
@@ -25035,6 +25087,16 @@ _PROVIDER_CAPS: dict = {
         "interrupt": False, "queued_messages": True, "streaming": "live",
         "terminal_status_quality": "strong", "approvals": True,
         "approval_callbacks_live_only": False, "native_id_strength": "strong",
+    },
+    "delegation": {
+        # 工單 #36:delegation 上了對齊矩陣(archive 一格),按
+        # test_provider_caps 的鐵則就得有能力宣告。它不是真 provider,
+        # 是薄殼:輸入/中斷/審批都轉發給底下的 provider session
+        # (_delegation_v2_sessions 逐列算 caps),所以這裡全部保守宣告 ——
+        # app 讀這張表時不該因此畫出任何 delegation 自己的死按鈕。
+        "interrupt": False, "queued_messages": False, "streaming": "poll",
+        "terminal_status_quality": "weak", "approvals": False,
+        "approval_callbacks_live_only": True, "native_id_strength": "strong",
     },
 }
 
@@ -26128,6 +26190,10 @@ def _failover_availability() -> dict:
         "muse": {"installed": MUSE.configured(), "logged_in": True},
         "openclaw": {"installed": OPENCLAW.configured(), "logged_in": True},
         "hermes": {"installed": True, "logged_in": True},
+        # delegation(工單 #36)不是真 provider,是 delegations 表的薄殼
+        # (上能力表只為 archive 一格)。installed=False = 永遠不會被選為
+        # 備援 —— 往一張派工單「交棒」沒有意義,它自己底下才是真 session。
+        "delegation": {"installed": False, "logged_in": None},
     }
 
 
@@ -31843,6 +31909,11 @@ async def v2_archived(request: Request, limit: int = 50):
         except Exception as e:  # noqa: BLE001
             _log_exc("v2_archived." + provider, e, expected=True)
             degraded.append(provider)
+    try:
+        out.extend(await asyncio.to_thread(_delegation_archived_v2_rows, cap))
+    except Exception as e:  # noqa: BLE001
+        _log_exc("v2_archived.delegation", e, expected=True)
+        degraded.append("delegation")
     out.sort(key=lambda r: _roster_ts_epoch(r.get("last_event_at")), reverse=True)
     return {"sessions": out[:cap],
             "gaps": [{"provider": p, "reason": why}
@@ -33727,11 +33798,12 @@ async def app_sessions(request: Request):
 
 @app.get("/app/v1/delegations")
 async def app_delegations(request: Request, parent_persona: str = "",
-                          status: str = "", task_code: str = "", limit: int = 50):
+                          status: str = "", task_code: str = "", limit: int = 50,
+                          include_archived: bool = False):
     _check_auth(request)
     rows = await asyncio.to_thread(
         _delegation_rows, limit=limit, parent_persona=parent_persona,
-        status=status, task_code=task_code)
+        status=status, task_code=task_code, include_archived=include_archived)
     out = []
     for row in rows:
         out.append(_delegation_public(row, await _delegation_runtime_status(row)))
