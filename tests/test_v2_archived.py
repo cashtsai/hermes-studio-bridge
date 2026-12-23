@@ -90,14 +90,22 @@ class TestArchivedGaps(unittest.TestCase):
     def test_gaps_and_listers_do_not_overlap(self):
         """同一家不能「既列得出來、又宣告列不出來」—— 那表示有人加了實作卻
         忘了把缺格拿掉,清單底下會永遠掛一條假的「不支援」。"""
-        listers = {p for p, _g, _m in bridge._V2_ARCHIVED_SDK} | {"cc2"}
+        listers = ({p for p, _g, _m in bridge._V2_ARCHIVED_SDK}
+                   # cc2 與 delegation 是 inline 列法(不走 _V2_ARCHIVED_SDK
+                   # 名錄表):cc2 讀 registry、delegation 讀 delegations 表
+                   # (_delegation_archived_v2_rows,工單 #36)。
+                   | {"cc2", "delegation"})
         self.assertEqual(listers & set(bridge._V2_ARCHIVED_GAPS), set())
 
     def test_every_archive_capable_provider_is_listed_or_excused(self):
         """`_V2_SESSION_OPS["archive"]` 有格 = 封得起來 → 就必須「列得出來」
         或「在 gaps 裡有理由」。少了這條,下一家接上 archive 的 provider 會
         安靜地變成單程票。"""
-        listers = {p for p, _g, _m in bridge._V2_ARCHIVED_SDK} | {"cc2"}
+        listers = ({p for p, _g, _m in bridge._V2_ARCHIVED_SDK}
+                   # cc2 與 delegation 是 inline 列法(不走 _V2_ARCHIVED_SDK
+                   # 名錄表):cc2 讀 registry、delegation 讀 delegations 表
+                   # (_delegation_archived_v2_rows,工單 #36)。
+                   | {"cc2", "delegation"})
         for provider in bridge._V2_SESSION_OPS["archive"]:
             with self.subTest(provider=provider):
                 self.assertTrue(
