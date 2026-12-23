@@ -93,7 +93,7 @@ def workspace_cwd_for(key: str, home: str) -> str:
     """
     candidates = {
         "yuanfang": os.path.join(LOBSTER_ROOT, "workspace"),
-        "pantianqing": os.path.join(LOBSTER_ROOT, "fliper-workspace"),
+        "caozhi": os.path.join(LOBSTER_ROOT, "fliper-workspace"),
         "xcash": os.path.join(LOBSTER_ROOT, "xcash-workspace"),
         # shuijing-workspace is not fully populated yet; the shared workspace
         # contains the current absolute routing to ShuiJing's Hermes profile.

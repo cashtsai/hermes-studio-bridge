@@ -1427,7 +1427,7 @@ MEMORYD_URL = os.environ.get("MEMORYD_URL", "http://127.0.0.1:8082")
 # 改寫,所以既有消費端不用動、CRUD 也不必重啟。
 #
 # 2026-08-23:**移除寫死的四個人格**。原本這裡直接放
-#   yuanfang「袁方 (幕僚長/main)」、pantianqing「潘天晴 (FLiPER)」、
+#   yuanfang「袁方 (幕僚長/main)」、caozhi「曹植 (FLiPER;2026-12-23 前 id 為 pantianqing)」、
 #   xcash「XCash (PocketAgent 協調)」、shuijing「水鏡 (shuijing)」
 # —— 那是開發者本人的人格名、事業名(FLiPER)與組織稱謂(幕僚長),卻是**每一台安裝
 # 桌面端的機器**開機就有的預設。既是隱私外洩(審查機一連上第一眼就是這四個真名),
@@ -1442,7 +1442,7 @@ MEMORYD_URL = os.environ.get("MEMORYD_URL", "http://127.0.0.1:8082")
 #   3. 都沒有 → 空 dict(沒接 Hermes 就沒有人格,由 app 端顯示未配置,不假造)。
 #
 # ⚠️ 為什麼要有 (1) 而不是只做 (2):現役機器上目錄名與 id **對不起來**
-# (FLiPER 的 id 是 `pantianqing`,目錄卻叫 `fliper`)。只做掃描會把 id 換掉,而歷史
+# (FLiPER 的 id 是 `caozhi`,目錄卻叫 `fliper`)。只做掃描會把 id 換掉,而歷史
 # 是按 id 存的 —— 會直接打斷既有對話。升級路徑:第一次啟動若偵測到舊的四人格佈局
 # 且沒有 personas.json,就照舊 id 產一份(見 _personas_seed_legacy_config)。
 def _personas_from_config() -> dict:
@@ -1504,7 +1504,7 @@ def _personas_from_disk() -> dict:
 def _personas_seed_legacy_config() -> None:
     """升級路徑:偵測到「舊四人格佈局」且還沒有 personas.json → 照**舊 id** 產一份。
 
-    現役機器的目錄名與 id 對不起來(FLiPER 的 id 是 `pantianqing`、目錄叫 `fliper`),
+    現役機器的目錄名與 id 對不起來(FLiPER 的 id 是 `caozhi`、目錄叫 `fliper`),
     純掃描會換掉 id 而歷史是按 id 存的。這裡在第一次啟動時把既有對應固化成設定檔,
     之後就走設定檔那條,升級無感、歷史不斷。**只在確定是那個佈局時才寫**,別人的
     機器不會被塞進不屬於他的人格。
@@ -1513,7 +1513,9 @@ def _personas_seed_legacy_config() -> None:
     if os.path.exists(path) or not os.path.isdir(HOME_ROOT):
         return
     prof = os.path.join(HOME_ROOT, "profiles")
-    legacy = {"fliper": "pantianqing", "xcash": "xcash", "shuijing": "shuijing"}
+    # 2026-12-23 persona id 改名 pantianqing→caozhi(工單 #40):seed 跟著用新 id,
+    # 與 canonical.db 遷移後的歷史一致;舊 id 不再有任何機器 seed 得出來。
+    legacy = {"fliper": "caozhi", "xcash": "xcash", "shuijing": "shuijing"}
     if not all(os.path.isdir(os.path.join(prof, d)) for d in legacy):
         return                      # 不是那個佈局 → 不碰
     names = {}
@@ -4666,7 +4668,7 @@ def _subsession_hydrate(sid: str) -> bool:
 
 _WORK_ORDER_PREFIX = {
     "xcash": "XW",
-    "pantianqing": "PT",
+    "caozhi": "CZ",
     "shuijing": "SJ",
     "yuanfang": "YF",
 }
@@ -32254,7 +32256,7 @@ NOTIFY_LABELS = {
 # / 限動 cron) here is all it takes for it to surface in-chat automatically.
 PERSONA_REPORTS = {
     "yuanfang": NOTIFY_LABELS,
-    "pantianqing": {
+    "caozhi": {
         "fliper-editorial-brief-0715": "編輯台晨報",
         "TNH 名家觀點自動建稿": "台北文創名家觀點掃描",
     },
@@ -37574,7 +37576,7 @@ _WX_LABEL_MAX = 32
 # 四個 hermes gateway 的 launchd label ↔ persona(健康卡)。
 _DASH_GATEWAYS = (
     ("ai.hermes.gateway", "yuanfang"),
-    ("ai.hermes.gateway-fliper", "pantianqing"),
+    ("ai.hermes.gateway-fliper", "caozhi"),
     ("ai.hermes.gateway-shuijing", "shuijing"),
     ("ai.hermes.gateway-xcash", "xcash"),
 )
@@ -38000,7 +38002,7 @@ POCKET_AGENT_LOGIN_IN_APP = os.environ.get("POCKET_AGENT_LOGIN_IN_APP", "0") != 
 # POCKET_AGENT_LOGIN_IN_APP 旗標(預設關 → 合併不改變現行行為)。
 
 _HERMES_PROFILE_ROOT = os.path.expanduser("~/apps/hermes-agent/home/profiles")
-_HERMES_KEY_PROFILES = ("xcash", "fliper", "shuijing")   # pantianqing 無 .env,跳過
+_HERMES_KEY_PROFILES = ("xcash", "fliper", "shuijing")   # caozhi 無 .env,跳過
 _HERMES_GATEWAY_FMT = "ai.hermes.gateway-%s"
 
 def _hermes_env_path(profile: str) -> str:
