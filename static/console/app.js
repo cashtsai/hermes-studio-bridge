@@ -1552,6 +1552,51 @@ async function decide(id, aid, index, choice, btn) {
   }
 }
 
+// 卡片流放行鍵的送出路徑(2026-12-26)。
+//
+// 與 `decide()` 的差別只有一處,但那一處就是全部:**不看 `actionable(session)`**。
+// `actionable` 讀的是 `/app/v2/sessions` 回來的 `meta.approval` 與
+// `capabilities` —— 那條路斷掉的時候(清單沒列到、provider 標 degraded、
+// 借用機的能力守門把 approve 拿掉),卡片還在、還是 pending、bridge 也還等著,
+// 但畫面上沒有任何一顆能按的鍵。這顆鍵的 identity 全部來自卡片本身,
+// 所以清單壞了它照樣成交;真的不該放行時,由 bridge 的授權守門回 403/409
+// 並且**說出理由**,而不是在前端靜默消失 —— 看得見的錯誤遠比看不見的空白便宜。
+async function decideFromCard(aid, index, key, btn) {
+  const id = state.current;
+  if (!aid || !key || !id || signingOut || deciding.has(id)) return;
+  if (resolvedApprovals.has(String(aid))) { toast("這項核准已處理"); return; }
+  deciding.add(id);
+  const box = btn?.closest(".apc-actions");
+  box?.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  btn?.classList.add("ap-busy");
+  const body = { key: String(key), approval_id: String(aid) };
+  if (Number.isInteger(index)) body.expected_q_index = index;
+  try {
+    const r = await api("/app/v2/sessions/" + encodeURIComponent(id) + "/approve", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) {
+      const e = await r.json().catch(() => ({}));
+      // 別的端先答了 / 題目換了 → 這張卡就地收掉,不要留一顆按下去再吃一次 409 的鍵。
+      if (["STALE_QUESTION", "APPROVAL_NOT_PENDING"].includes(e.error?.code))
+        noteApprovalResolved(aid);
+      throw new Error((e.error && e.error.message) || ("HTTP " + r.status));
+    }
+    const receipt = await r.json();
+    if (["approved", "denied", "rejected", "answered", "acknowledged", "expired"]
+        .includes(receipt.status)) noteApprovalResolved(aid);
+    if (!signingOut && state.current === id)
+      toast(receipt.status === "next_question" ? "已送出，請接著答下一題"
+        : receipt.idempotent ? "這項核准已處理" : "已送出決定");
+  } catch (err) {
+    if (!signingOut && state.current === id) toast("無法確認決定：" + err.message, true);
+  } finally {
+    deciding.delete(id);
+    if (!signingOut) { renderCards(); renderApproval(); renderAwaiting(); renderHome(); loadSessions(); }
+  }
+}
+
 // 跨 session 彙總:本機從 hub 計算 approval 數;借用機僅看授權 session,不讀全域 hub。
 function renderAwaiting() {
   if (window.PocketSessionOps?.renderAwaiting()) return;
@@ -2491,6 +2536,17 @@ function wire() {
     if (act) {
       const id = act.closest(".msg-actions")?.dataset.card;
       if (id) handleMessageAction(act.dataset.act, id);
+      return;
+    }
+    // 卡片流裡的放行鍵(transcript.js approvalCardHtml)。identity 全部從卡片
+    // 的 data- 屬性讀 —— 刻意不回頭查 state.sessions,那條路斷掉正是這顆鍵
+    // 存在的理由。
+    const apBtn = e.target.closest(".apc-actions .ap-btn[data-approve-key]");
+    if (apBtn) {
+      const box = apBtn.closest(".apc-actions");
+      const qi = box?.dataset.qindex;
+      void decideFromCard(box?.dataset.approval, qi === "" || qi === undefined ? null : Number(qi),
+                          apBtn.dataset.approveKey, apBtn);
       return;
     }
     const img = e.target.closest("img.att-img");
