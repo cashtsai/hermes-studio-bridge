@@ -207,12 +207,18 @@ function renderTurnContent(turn, node) {
         (c.kind === "text" && /^💭\s/u.test(text)))) { steps.push(c); continue; }
     flush();
     if (turn.role !== "user" && /<(?:details|think)\b/i.test(text)) {
-      const visual = visualReplyHtml(c);
-      if (visual) bubble(c, visual, false);
+      // 2026-12-26(#49):人格回覆常見形狀=視覺卡 + 思考 <details>,散文段為零。
+      // 原本視覺泡 actions=false、動作列只掛「最後一個散文段」,於是整個回合
+      // 連一顆 回覆/複製/分享 都沒有(機主實錘)。改成:動作列掛最後一個散文
+      // 泡;一個散文段都沒有時,掛到視覺泡上(cardText 對視覺卡本來就會吐
+      // fallback_text,三顆按鈕都有東西可拿)。
       const parts = replySegments(text);
+      const lastProse = parts.reduce((acc, p, i) => (p.label ? acc : i), -1);
+      const visual = visualReplyHtml(c);
+      if (visual) bubble(c, visual, lastProse < 0);
       parts.forEach((p, i) => {
         if (p.label) details(c.id + ":" + i, p.label, () => p.text);
-        else bubble(c, proseHtml(c, p.text.trim()), i === parts.length - 1);
+        else bubble(c, proseHtml(c, p.text.trim()), i === lastProse);
       });
     } else if (turn.role === "user") {
       // 手機版同款:引文渲染成泡泡上方小卡,不把 "> " 原文牆糊進泡泡;
