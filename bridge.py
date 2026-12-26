@@ -21144,6 +21144,10 @@ async def tg_mirror_event(request: Request):
         return {"ok": True, "ignored": True, "reason": "role"}
     if not telegram_scope.allows_chat(body.get("chat_id"), body.get("chat_type")):
         return {"ok": True, "ignored": True, "reason": "telegram_owner_scope"}
+    # ops #47:gateway 的指令核可提示(approval:request 事件)不落純文字氣泡,
+    # 改走 Approval Center —— Pocket 才有「可按」的 approval 卡與鎖屏動作鈕。
+    if str(body.get("event_type") or "") == "approval:request":
+        return await _tg_mirror_approval(session, body)
     # 兩個 role 都先過媒體萃取(#36:assistant 的 MEDIA:<path> / [Sent …]
     # 鏡射佔位也要還原/翻譯)—— 與 _persona_history 的 state.db 路徑同一套,
     # 兩條路落出同一種文字+附件,合併端同文壓重才對得上(不然 canonical
@@ -21177,6 +21181,69 @@ async def tg_mirror_event(request: Request):
                mid=mid, event_type=str(body.get("event_type") or ""),
                content_chars=len(content), attachment_count=len(attachments))
     return {"ok": ok, "session": session, "id": mid, "stored": ok}
+
+
+async def _tg_mirror_approval(session: str, body: dict) -> dict:
+    """TG 指令核可提示 → Pocket 可按的 approval 卡(ops ticket #47)。
+
+    gateway 的 pocket_mirror hook 對 `approval:request` hook 事件 POST 進來
+    (gateway/run_turn_runner.py 的本地補丁發的,command/description 已去敏)。
+    這裡完全走 Approval Center 既有機制:與 POST /app/v1/approvals 同款 row、
+    `_hp_cards_feed_approval` 餵 persona 卡片流、`_approval_push` 推播(含鎖屏
+    once/deny 動作鈕)。決定後 `_approval_fire_callback` 的 `hermes-exec:`
+    分支把 key 送回該 persona gateway 的 approval.sock(approval_control hook),
+    由官方 `resolve_gateway_approval()` 解鎖等待中的 agent thread —— 與 TG
+    按鈕/`/approve` 同一條路,已結案的請求 resolve 0,不會誤解下一筆。
+
+    冪等:aid 由 (session|session_key|request_id) 決定;row 已存在(不論
+    pending/decided)直接略過 —— `_approval_insert_db` 是 INSERT OR REPLACE,
+    hook 重放絕不能把已決定的 row 洗回 pending。"""
+    request_id = str(body.get("request_id") or "")
+    session_key = str(body.get("session_key") or "")
+    command = str(body.get("command") or "").strip()
+    desc = str(body.get("description") or "").strip()
+    if not request_id or not session_key:
+        # 舊版 gateway 補丁(沒帶 request_id)→ 沒法對準單一請求,寧可不出卡,
+        # 退回 pocket_mirror 的純文字氣泡也比按錯對象好。這裡直接忽略;文字
+        # 氣泡由 hook 的 content 欄位走原路(本函式的呼叫端已 return,不會
+        # 落文字 —— 所以記一筆 log 讓斷鏈可見)。
+        _log_event("tg_mirror_approval_skip", session=session,
+                   reason="missing_ids")
+        return {"ok": True, "ignored": True, "reason": "missing_ids"}
+    basis = f"{session}|{session_key}|{request_id}"
+    aid = "hxa-" + hashlib.sha1(basis.encode("utf-8")).hexdigest()[:24]
+    existing = await asyncio.to_thread(_approval_get_row, aid)
+    if existing:
+        return {"ok": True, "id": aid, "dedup": True}
+    options = [{"key": "once", "label": "允許一次", "style": "primary"}]
+    if body.get("allow_session", True):
+        options.append({"key": "session", "label": "本次會話", "style": "secondary"})
+    if body.get("allow_permanent", True):
+        options.append({"key": "always", "label": "永久允許", "style": "secondary"})
+    options.append({"key": "deny", "label": "拒絕", "style": "danger"})
+    cb = "hermes-exec:" + urllib.parse.urlencode(
+        {"persona": session, "session_key": session_key,
+         "request_id": request_id})
+    title = "Hermes 等你核可指令"
+    detail = command + (f"\n\n原因:{desc}" if desc else "")
+    now = time.time()
+    # gateway 端約 60s 逾時;多留緩衝讓「app 看到但 gateway 已逾時」的視窗
+    # 短一點 —— 逾時後 row 過期、卡片收合,晚到的 tap 由 gateway resolve 0 兜底。
+    ttl = 90.0
+    sid = f"hermes:{session}"
+    await asyncio.to_thread(_approval_insert_db, aid, title, sid, "high",
+                            detail[:2000], now, ttl, cb, "permission", options)
+    try:
+        row = await asyncio.to_thread(_approval_get_row, aid)
+        _hp_cards_feed_approval(sid, row or {})
+    except Exception as e:  # noqa: BLE001
+        _log_event("hp_cards_feed_error", error=str(e)[:160])
+    _approval_push(aid, title, (command or "點開查看並決定")[:120], sid,
+                   persona=session)
+    _log_event("tg_mirror_approval", session=session, id=aid,
+               command_chars=len(command),
+               request_id_hash=_short_hash(request_id))
+    return {"ok": True, "id": aid}
 
 
 # ⚠️ P6(2026-12-22):`_cc_status_core`(v1 status 與卡片流 follower 共用的
@@ -36973,6 +37040,15 @@ async def _approval_fire_callback(aid: str, callback: str, status: str, result,
             _log_event("approval_relay_failed", id=aid, status=status,
                        error=type(e).__name__, error_message=str(e)[:160])
         return
+    # ops #47:hermes-exec: → 把決定送回該 persona gateway 的 approval.sock
+    # (approval_control hook),解鎖等待核可的 agent thread。不走 HTTP。
+    if callback.startswith("hermes-exec:"):
+        try:
+            await _approval_hermes_exec(aid, callback, status, key)
+        except Exception as e:  # noqa: BLE001
+            _log_event("approval_hermes_exec_failed", id=aid, status=status,
+                       error=type(e).__name__, error_message=str(e)[:160])
+        return
     try:
         import httpx
         async with httpx.AsyncClient(timeout=10) as client:
@@ -37009,6 +37085,50 @@ async def _approval_persona_relay(aid: str, status: str, key: str):
         session,
         f"【審核決定 · {d.get('title') or aid}】{text}",
         via="approval_relay")
+
+
+async def _approval_hermes_exec(aid: str, callback: str, status: str, key: str):
+    """決定 → gateway approval.sock(ops ticket #47)。
+
+    callback 形如 `hermes-exec:persona=xcash&session_key=…&request_id=…`。
+    只在 approved/denied 時送(expired 不送 —— gateway 自己會逾時拒絕,再送
+    只是對一個已結案的請求 resolve 0)。choice 直接用選項 key(once/session/
+    always),denied 一律送 deny。socket 端是 gateway 的 approval_control hook,
+    呼叫官方 resolve_gateway_approval() —— 已結案/對不上的請求回 resolved=0,
+    這裡只記 log,不回滾 app 端的決定顯示(真相以 gateway 為準,TG 卡片的
+    「resolved elsewhere」文案會補充)。"""
+    if status not in ("approved", "denied") or not key:
+        return
+    q = dict(urllib.parse.parse_qsl(callback.split(":", 1)[1]))
+    persona = q.get("persona") or ""
+    entry = PERSONAS.get(persona)
+    if not entry:
+        _log_event("approval_hermes_exec_skip", id=aid,
+                   reason="unknown_persona", persona=persona[:40])
+        return
+    sock = os.path.join(entry[1], "run", "approval.sock")
+    choice = key if status == "approved" else "deny"
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_unix_connection(sock), timeout=5)
+    try:
+        writer.write((json.dumps({
+            "op": "resolve",
+            "session_key": q.get("session_key") or "",
+            "request_id": q.get("request_id") or "",
+            "choice": choice,
+        }) + "\n").encode())
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=10)
+        resp = json.loads(line or b"{}")
+    finally:
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _log_event("approval_hermes_exec", id=aid, persona=persona,
+               choice=choice, sock_ok=bool(resp.get("ok")),
+               resolved=int(resp.get("resolved") or 0),
+               error=str(resp.get("error") or "")[:120] or None)
 
 
 async def _persona_inject_turn(session: str, content: str, via: str):
