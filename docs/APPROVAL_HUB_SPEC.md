@@ -169,3 +169,62 @@ body {title, session_id, kind, risk?, detail?, options?, ttl_seconds?, callback_
 4. 舊 client(現行 build)在 A1 上線後不壞:v1 舊欄位仍在、三種舊 v2 body 仍收。
 5. hermes persona 有 pending 時,v2 sessions 該列 `status=waiting_approval`
    且 capabilities 動態含 `approve`。
+
+## 8. 2026-12-26 補:Web Console 的放行鍵
+
+§4 早就寫了「卡上的 `options` 與 §1 同物;**卡片內一鍵決定與中心決定等價**」,
+§7-2 也把「session 內 approval 卡」列為四個等價入口之一。手機版做到了
+(`CardStreamView.swift` 的 `case .approval`);**Web Console 從來沒做**。
+
+病徵(機主 2026-12-26 回報):console 上看到 CX 的
+「🔐 cua_repl 需要你的確認」,但沒有任何可以按的鍵,只能回手機 App 點。
+
+### 查出來的兩個獨立缺陷
+
+1. **卡片沒有被渲染成卡片。** console 的 `cardBodyHtml()` 沒有 approval 分支,
+   一路掉到 `cardText()` → 只吐 `fallback_text`,`options` 被靜默丟掉。
+   於是 console 唯一能按的地方是頂部那條 `#approval` bar —— 而它讀的是
+   **另一條資料路**(`/app/v2/sessions` 的 `meta.approval` + `capabilities`)。
+   那條路一斷(清單沒列到、provider 標 degraded、借用機能力守門收回 approve),
+   畫面上就只剩一張沒有按鈕的卡:看得見「它在等我」,卻動不了。
+
+2. **codex 的 MCP elicitation 在借用機 console 上必定拿不到 `approve`。**
+   `_console_remote_list()` 對 `kind == "question"` 要求 `q_index` 是 int,
+   而 `mcpServer/elicitation/request` 這條建卡分支從來不寫 q_index
+   (只有 `item/tool/requestUserInput` 會寫)。守門是對的(多題問卷不能讓
+   另一台裝置拿舊題號答新題),錯的是建卡時沒把「只有一題」說出來。
+
+### 修法
+
+- **卡片自己成交。** console 卡片流新增 approval 分支
+  (`transcript.js approvalCardHtml` + `app.js decideFromCard`):
+  identity(`approval_id`)、選項、題號全部讀自**卡片 body**,不回頭查清單 ——
+  清單那條路正是出事時斷掉的那條。真的不該放行時由 bridge 的授權守門回
+  403/409 並說出理由,而不是在前端靜默消失。
+  - 複選題(CC AskUserQuestion)**刻意不在卡片上成交**:它要「勾好整組再送」,
+    單鍵即送會把使用者已勾的項 toggle 掉。卡片明講去哪裡答。
+- **卡片 body 補題號。** codex 把 `q_index/q_total/multiselect` 放在 record
+  頂層(CC 放 `meta` 巢),`handle_approval` 原本只讀巢 → codex 卡一直沒有
+  題號。改成巢優先、頂層補洞。這不只是顯示:卡片上的鍵送決定要帶
+  `expected_q_index`,而卡片是它唯一的來源。
+- **elicitation 明寫 `q_index: 0, q_total: 1`。** `q_total == 1` → UI 不畫
+  「第 N/M 題」籤,純粹讓守門看得到題號。
+- **新增 persisted 事件 `approval.requested`。** console 的待審 hub
+  (`static/console/ops.js`)**早就在聽**這個型別,bridge 卻從來沒發過 ——
+  終局(`approval.resolved`)有廣播,誕生沒有。建卡路徑只做了四件事
+  (記憶體、approvals 表、卡片流、APNs 推播),沒有一筆落進全域 event_log,
+  所以 console 只能靠 `session.status` 的側滑間接知道有新待審。
+  發射點搭 `_approval_push()` 的便車(九個 provider 的建卡路徑都會經過它,
+  不必改十一個 INSERT 點);payload 只帶識別欄位,不帶 title/detail。
+
+### 驗收
+
+- `tests/test_console_approval_card_reachable.py`(後端:題號、借用機能力、
+  卡片 body 自足、誕生廣播)
+- `tests/console_approval_card.test.cjs`(前端:有鍵/已決無鍵/複選指路/轉義)
+
+### 已知仍缺(**沒有**在這一輪修掉)
+
+- `tests/*.test.cjs` 這 17 支前端測試 **CI 完全沒跑**(`.github/workflows/
+  tests.yml` 只跑 `scripts/run-tests.sh`,那支只收 `tests/*.py`)。本輪在本機
+  跑過全部 184 個 case 全綠,但下一個人改 console 不會有任何東西擋他。

@@ -1364,6 +1364,17 @@ class ApprovalCardMixin:
             for _k in ("multiselect", "q_index", "q_total", "q_headers"):
                 if meta.get(_k) is not None:
                     body[_k] = meta[_k]
+        # codex 把同樣這幾欄放在 record **頂層**(`_build_question_record` /
+        # `answer_question` 的換題路徑),不在 `meta` 巢裡 —— 所以 codex 的
+        # approval 卡一直沒有題號,只有 CC 有。meta 優先、頂層補洞。
+        #
+        # 2026-12-26:這不只是「少顯示一個籤」。卡片上的放行鍵送決定時要帶
+        # `expected_q_index`(借用機 console 的授權守門比對 body 欄位集合,
+        # 少一欄直接 403),而卡片是它唯一的來源 —— 清單那條路正是出事時斷掉
+        # 的那條。卡片自己帶齊,按鈕才不依賴清單有沒有跟上。
+        for _k in ("multiselect", "q_index", "q_total"):
+            if body.get(_k) is None and record.get(_k) is not None:
+                body[_k] = record[_k]
         store.upsert_card(make_card(
             f"{self._appr_prefix}{record['id']}", store.turn_id, "system",
             "approval", body, final=False))

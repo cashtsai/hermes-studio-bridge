@@ -563,6 +563,21 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 }
 .ap-neutral{color:inherit;}
 
+/* 卡片流裡的放行卡(transcript.js approvalCardHtml)。與頂部那條 #approval
+   bar 共用整套 .ap-* 子元素樣式 —— 同一件事不該長成兩個樣子;差別只在它
+   跟著對話的時間軸走,所以留在泡泡家族裡、靠左、不浮在最上面。
+   刻意不帶 .streaming:approval 卡的 final 恆為 false(它要等人決定才算完),
+   套上去會掛一顆永遠在閃的 ▍游標,看起來像還在打字。 */
+.card.card-approval{
+  align-self:flex-start;display:flex;flex-direction:column;gap:9px;
+  padding:11px 13px;
+  border:1px solid color-mix(in srgb,var(--accent) 45%,transparent);
+  background:color-mix(in srgb,var(--accent) 10%,transparent);
+  box-shadow:var(--shadow-1);
+}
+.card.card-approval .ap-head{font-size:15px;}
+.card.card-approval .ap-detail{max-height:220px;}
+
 /* 複選(AskUserQuestion multiselect):勾選不打網路,底下一顆送出才成交。 */
 .ap-check{border-radius:var(--field-radius);font-variant-numeric:tabular-nums;}
 .ap-check.on{border-color:color-mix(in srgb,var(--accent) 60%,transparent);

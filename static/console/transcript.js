@@ -73,6 +73,74 @@ function messageActionsHtml(c) {
     '<button type="button" class="msg-act" data-act="share" title="分享/複製全文">分享</button></div>';
 }
 
+// ── 卡片流裡的放行卡(kind === "approval")───────────────────────────────
+//
+// 2026-12-26 排查:bridge 的 approval 卡 **body 裡本來就帶著 options**
+// (carddigest.handle_approval),手機版 `CardStreamView.swift` 的
+// `case .approval` 會把它畫成按鈕;console 這邊卻沒有任何 approval 分支,
+// 一路掉到 `cardBodyHtmlCached` → `cardText` → 只吐 `fallback_text`,
+// 於是整張卡退化成一行「🔐 xxx 需要你的確認」,選項被靜默丟掉。
+//
+// 後果不是「少一個入口」而是「沒有入口」:console 唯一能按的地方是頂部那條
+// `#approval` bar,而它讀的是 **另一條資料路**(`/app/v2/sessions` 的
+// `meta.approval`)。那條路一斷(清單沒這列、provider 標 degraded、借用機的
+// 能力守門把 approve 拿掉…),畫面上就只剩這張沒有按鈕的卡 —— 使用者看得到
+// 「它在等我」,卻只能改用手機 App 點。
+//
+// 所以卡片要能自己成交:identity(approval_id)、選項、題號全在 body 裡,
+// 不向清單借。按鈕走 #cards 的事件代理(app.js wire()),這裡只畫靜態結構。
+const APPROVAL_CARD_DONE = {
+  approved: "已允許", rejected: "已拒絕", denied: "已拒絕", answered: "已作答",
+  acknowledged: "已知道了", expired: "已失效", cancelled: "已取消",
+};
+function approvalCardHtml(c) {
+  const b = c.body || {};
+  const aid = String(b.approval_id || c.id);
+  const title = String(b.title || b.fallback_text || "等待你放行");
+  const opts = (Array.isArray(b.options) ? b.options : []).filter(
+    (o) => o && o.key !== undefined && o.key !== null && String(o.key) !== "");
+  // 已決:resolve_approval 會把同一張卡 upsert 成 options:[] + resolved:<status>;
+  // 別的端答掉時 `approval.resolved` 事件也會把 aid 記進 resolvedApprovals。
+  const resolved = String(b.resolved || "");
+  const done = !!resolved || resolvedApprovals.has(aid);
+  const icon = APPROVAL_ICON[String(b.kind || "")] || "🔐";
+  const progress = Number.isInteger(b.q_total) && b.q_total > 1
+    ? (Number.isInteger(b.q_index) ? "第 " + (b.q_index + 1) + "/" + b.q_total + " 題"
+                                   : "共 " + b.q_total + " 題")
+    : "";
+  const tag = done ? (APPROVAL_CARD_DONE[resolved] || "已處理") : progress;
+  // 複選(CC 的 AskUserQuestion)不在這裡成交:它要「勾好整組再送」,
+  // 送出走的是 `/ccsessions/{name}/answer`,語意與單鍵即送完全不同。
+  // 盲接成單選會把使用者勾的其他項 toggle 掉(ap-check 那段註解記的就是
+  // 這個教訓),所以這裡誠實地指路,不畫一顆會答錯的鍵。
+  const multi = b.multiselect === true;
+  const head = '<div class="ap-head"><span class="ap-icon">' + icon + "</span>" +
+    '<span class="ap-title">' + esc(title) + "</span>" +
+    (tag ? '<span class="ap-progress">' + esc(tag) + "</span>" : "") + "</div>";
+  const detail = b.detail
+    ? '<pre class="ap-detail">' + esc(String(b.detail)) + "</pre>" : "";
+  if (done) return head + detail;
+  if (!opts.length)
+    return head + detail +
+      '<p class="ap-hint">這項核准沒有附選項，請用上方待審核列或 App 作答</p>';
+  if (multi)
+    return head + detail +
+      '<p class="ap-hint">這是複選題 —— 請用上方待審核列或 App 作答</p>';
+  const qi = Number.isInteger(b.q_index) ? String(b.q_index) : "";
+  // 送出中整排停用 —— 決定在途時 SSE 可能先推一次無關的 upsert 把卡重畫,
+  // 沒有這個旗標,按鈕會在收據回來前自己復活,連點就是送出兩個決定。
+  const busy = deciding.has(state.current) ? " disabled" : "";
+  const buttons = opts.map((o) =>
+    '<button type="button"' + busy + ' class="ap-btn ' + approvalStyleClass(String(o.style || "")) +
+    '" data-approve-key="' + esc(String(o.key)) + '"' +
+    (o.description ? ' title="' + esc(String(o.description)) + '"' : "") + ">" +
+    esc(approvalOptionLabel({ key: String(o.key), label: String(o.label == null || o.label === "" ? o.key : o.label) })) +
+    "</button>").join("");
+  return head + detail +
+    '<div class="ap-actions apc-actions" data-approval="' + esc(aid) +
+    '" data-qindex="' + esc(qi) + '">' + buttons + "</div>";
+}
+
 // 一張步驟卡 → 語意圖示:讀=👁 改=✎ 跑=▸ 查網=🌐 思考=🧠 其他工具=🔧。
 function stepIcon(c) {
   const k = String(c.kind || "");
@@ -123,8 +191,18 @@ function renderTurnContent(turn, node) {
       body.append(row.firstElementChild);
     }
   }
+  function approvalBubble(c) {
+    const div = document.createElement("div");
+    div.className = "card agent card-approval";
+    div.dataset.card = c.id;
+    div.innerHTML = approvalCardHtml(c);
+    body.append(div);
+  }
   for (const c of turn.cards) {
     const text = cardText(c);
+    // 放行卡:自己一張,不走泡泡、不掛 回覆/複製/分享 尾列(那三顆對一張
+    // 「要你決定」的卡沒有意義,而且會把按鈕擠到看起來像在討論)。
+    if (c.kind === "approval") { flush(); approvalBubble(c); continue; }
     if (turn.role !== "user" && (["tool_call","tool_result","thinking","reasoning"].includes(c.kind) ||
         (c.kind === "text" && /^💭\s/u.test(text)))) { steps.push(c); continue; }
     flush();

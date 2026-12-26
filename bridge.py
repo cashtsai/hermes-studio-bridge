@@ -3677,6 +3677,8 @@ EVENT_PERSISTED = {
     "read_cursor.update": "已讀游標伺服器真相 — 多裝置未讀一致性",
     "approval.resolved": "審批終局廣播(B2)— A 端答了/waiter 消亡,"
                          "所有端收到即收卡,不留懸空",
+    "approval.requested": "審批誕生廣播 — 待審 hub / 清單即時長出那一列,"
+                          "不必等 session.status 側滑或下一次輪詢",
 }
 EVENT_PERSIST_ONLY = {
     "thread.rebound": "app thread 重綁軌跡 — 審計/除錯,不推活流",
@@ -6328,6 +6330,22 @@ def _approval_push(aid: str, title: str, body: str, session_id: str = "",
         thread_id=session_id or "approvals"))
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
+    # 誕生廣播搭這班車:九個 provider 的建卡路徑各自 INSERT 進 approvals 表
+    # (全檔十一處),但**全部都會經過這裡**推播 —— 這是現成的交會點,不必為了
+    # 一顆鈴去改十一個寫入點。
+    #
+    # 丟進 to_thread 而不是就地跑:`_event_append` 是同步 sqlite,而多數呼叫端
+    # 剛 commit 完自己的 approvals 寫入(`_approval_resolved_broadcast` 的
+    # docstring 就警告過「夾在未 commit 的寫交易中間會等鎖」)。排到背景既不
+    # 卡事件圈,也讓呼叫端的交易先走完。
+    #
+    # 沒有 running loop 的情況**不在這裡**處理:上面那行 `create_task` 會先
+    # 炸,呼叫端本來就得接。多包一層 `except RuntimeError: pass` 只是把同一個
+    # 失敗吞第二次(ratchet 的 py-silent-except 規則擋的正是這個形狀)。
+    ev = asyncio.create_task(
+        asyncio.to_thread(_approval_requested_broadcast, aid, session_id))
+    _BG_TASKS.add(ev)
+    ev.add_done_callback(_BG_TASKS.discard)
 
 
 def _push_persona_reply(session: str, content: str) -> None:
@@ -8465,7 +8483,22 @@ class CodexAppServerClient:
                                            if params.get("mode") else ""] if x)
             options = [{"key": "approve", "label": "允許", "style": "primary"},
                        {"key": "deny", "label": "拒絕", "style": "deny"}]
-            extra = {"requested_schema": params.get("requestedSchema")}
+            # q_index/q_total 要**明寫**,即使 elicitation 永遠只有一題。
+            #
+            # 2026-12-26 排查:借用機 console 的 `_console_remote_list()` 對
+            # codex 的 `kind == "question"` 有一道守門 ——
+            # `if question and type(index) is not int: caps.discard("approve")`
+            # —— 而這條分支從來不寫 q_index,於是 **codex 的 MCP elicitation
+            # 在借用機 console 上一定拿不到放行鍵**,使用者只能回手機 App 點。
+            # 守門本身是對的(多題問卷不能讓另一台裝置拿舊題號答新題),錯的是
+            # 這裡沒把「只有一題」這件事說出來。寫成 0/1 之後:
+            #   ‧ `_approval_public` 會把它帶進 v2 `meta.approval`,守門過關;
+            #   ‧ console 送 `expected_q_index: 0`,決議路由比對
+            #     `live.get("q_index")` 也是 0,一致;
+            #   ‧ q_total == 1 → UI 的「第 N/M 題」籤不會出現(只在 >1 時畫)。
+            # 多題推進那段只對 `item/tool/requestUserInput` 生效,不會動到這裡。
+            extra = {"requested_schema": params.get("requestedSchema"),
+                     "q_index": 0, "q_total": 1}
         else:
             return None
         record = {
@@ -36598,16 +36631,54 @@ def _approval_resolved_broadcast(aid: str, status: str, *, key: str = "",
                    "kind": str(d.get("kind") or "")}
         if key:
             payload["key"] = key
-        # event_log 的 session 鍵:persona 走裸 mid(對齊 /app/v2/events
-        # 全域訂閱只收 PERSONAS 的過濾);其他 provider 用完整 v2 id
-        # (對齊各自 store 的 media_session_id,per-session durable 補洞
-        # 才撈得到)。session_id 缺席的舊列落 "approvals" 桶,至少可稽核。
-        ev_session = (sid.split(":", 1)[1] if sid.startswith("hermes:")
-                      else (sid or "approvals"))
-        _event_append(ev_session, "approval.resolved", payload,
-                      external_id=f"apr:{aid}:{status}")
+        # event_log 的 session 鍵見 `_approval_event_session`(誕生/終局兩條
+        # 廣播共用同一條規則 —— 分開寫過一次就會分開漂)。
+        _event_append(_approval_event_session(sid), "approval.resolved",
+                      payload, external_id=f"apr:{aid}:{status}")
     except Exception as _exc:  # noqa: BLE001
         _log_exc("approval_resolved_broadcast", _exc, expected=True)
+
+
+def _approval_event_session(session_id: str) -> str:
+    """approvals 列的 session_id → event_log 的 session 鍵。
+
+    persona 走裸 mid(對齊 /app/v2/events 全域訂閱只收 PERSONAS 的過濾);
+    其他 provider 用完整 v2 id(對齊各自 store 的 media_session_id,
+    per-session durable 補洞才撈得到)。缺席的舊列落 "approvals" 桶。
+    """
+    sid = str(session_id or "")
+    if sid.startswith("hermes:"):
+        return sid.split(":", 1)[1]
+    return sid or "approvals"
+
+
+def _approval_requested_broadcast(aid: str, session_id: str = "") -> None:
+    """審批誕生 → persisted `approval.requested` 事件。
+
+    2026-12-26 排查補的缺口:console 的待審 hub(static/console/ops.js)**早就
+    在聽**這個型別,但 bridge 從來沒發過它 —— 建卡這條路徑只做了四件事
+    (記憶體、approvals 表、卡片流、APNs 推播),沒有任何一筆落進全域
+    event_log。於是 console 只能靠 `session.status` 的側滑(digest 把
+    prompt 翻成 phase=waiting 時順便鏡射的那一筆)間接知道有新待審;provider
+    若沒有 digest、或狀態剛好沒變,那條側滑就不存在,放行鍵要等下一次
+    輪詢/手動重整才長出來。
+
+    對稱於 `_approval_resolved_broadcast`:終局有廣播,誕生也要有。
+
+    payload **刻意只帶識別欄位,不帶 title/detail** —— 它的用途是「有新待審,
+    去重抓」這個鈴,不是內容投影;標題常含使用者內容,沒必要多一份副本。
+    external_id 以 aid 去重(同一張卡重複 push 不會灌出第二筆)。絕不 raise。
+    """
+    try:
+        d = _approval_get_row(aid) or {}
+        sid = str(session_id or d.get("session_id") or "")
+        payload = {"approval_id": aid, "session_id": sid,
+                   "provider": str(d.get("provider") or ""),
+                   "kind": str(d.get("kind") or "")}
+        _event_append(_approval_event_session(sid), "approval.requested",
+                      payload, external_id=f"apq:{aid}")
+    except Exception as _exc:  # noqa: BLE001
+        _log_exc("approval_requested_broadcast", _exc, expected=True)
 
 
 def _hermes_pending_by_session() -> dict:
