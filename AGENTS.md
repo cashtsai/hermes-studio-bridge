@@ -22,7 +22,16 @@ Treat it as infrastructure, not as an experiment scratchpad.
 ## Runtime Rules
 
 - Restart through launchd from outside the bridge process:
-  `launchctl kickstart -k gui/501/ai.studio.hermes-bridge`
+  `launchctl kickstart -k gui/$(id -u)/ai.studio.hermes-bridge`
+  **Never hardcode the uid.** This line used to say `gui/501`, which is wrong on
+  the production box (`id -u` → 502; 501 is the unused `migrationadmin` account,
+  so that domain has no GUI session). Measured 2026-12-26: the wrong uid fails
+  loudly — `Could not find domain for user gui: 501`, **exit 112** — and the real
+  service is not touched. It is still worth pinning down, because the failure is
+  easy to skim past: the message says nothing about a restart, and a wrapper
+  script that ignores the exit code will march on and print its own "done".
+  Whatever you restart with, verify **state, not exit code**: the pid must have
+  actually changed and `/health` must return 200.
 - Do not make the gateway restart itself from inside a request handler.
 - Keep production mutations behind approval or dry-run.
 
