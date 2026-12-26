@@ -7,6 +7,12 @@ name: tests
 # 的東西,是「本機綠、CI 紅」這類爭論的來源。
 #   · `scripts/run-tests.sh` 逐檔跑 tests/*.py(詳見該檔開頭:這個 repo 的測試
 #     有兩種血統,discover 收不全)
+#   · `node --test tests/*.test.cjs` 跑 console 前端那一套(2026-12-26 補 ——
+#     在那之前這 17 支**完全沒有人跑**:workflow 只呼叫 run-tests.sh,而那支
+#     只收 tests/*.py。查 PR #179 的 console 放行鍵時才發現:前端有測試、
+#     有在維護、寫的人也以為它被守著,實際上改壞 console 不會有任何東西擋。
+#     零依賴(node 內建 test runner + vm,沒有 node_modules),所以 CI 這一步
+#     只要一個 setup-node。)
 #   · 出鏡守門 `tests/test_no_private_infra_leak.py` 也在裡面,所以 PR 帶進
 #     tailnet 名/家目錄路徑會在這裡被擋下來
 #
@@ -38,6 +44,19 @@ jobs:
           python-version: '3.12'
           cache: pip
 
+      # console 前端測試用 node 內建的 test runner(node:test + node:vm),
+      # 沒有 package.json、沒有 node_modules —— 只需要有 node。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # 擺在 pip 安裝前面:這一步零依賴、跑完不到一秒,改壞 console 的 PR
+      # 可以在 job 開始後十幾秒就紅,不必等後面那六分鐘的 python 全套。
+      # glob 沒中會讓 node 吃到字面字串而報錯 —— 那也是我們要的(測試被整批
+      # 搬走或改名時,這一步會出聲,而不是靜靜地什麼都沒跑)。
+      - name: Run console JS tests
+        run: node --test tests/*.test.cjs
+
       # bridge 透過 tmux 驅動 Claude Code / Codex。測試幾乎都把 tmux 攔掉用
       # 假的,但有幾支會探測 binary 存不存在,裝了比較不容易出現平台差異。
       - name: Install tmux
@@ -51,7 +70,10 @@ jobs:
       - name: Validate replay manifest
         run: python scripts/validate-replay-fixtures.py
 
+      # 前面那步紅了也照跑:一次 CI 要能同時回答「前端壞了嗎」「後端壞了嗎」,
+      # 否則修完前端還要再等一輪才知道後端的狀況。
       - name: Run test suite
+        if: ${{ !cancelled() }}
         run: ./scripts/run-tests.sh
         env:
           # runner 預設指向維護者的 venv;CI 用 runner 自己的 python。
