@@ -509,7 +509,14 @@ window.PocketSessionOps = (() => {
       renderSessions(); renderHome();
       r.sent=Math.max(r.sent,ts); scheduleRead();
     } catch(err) {
-      if (!r.warned) { r.warned=true; notice("已讀狀態同步失敗："+err.message,()=>{r.warned=false;scheduleRead();},"重試",true); }
+      // 2026-12-26(#49):失敗閂不再永久鎖死。一次 400/網路閃斷就停掉整條
+      // read-sync 的後果是「未讀永遠清不掉」(機主實錘);30 秒後自動解閂重試,
+      // notice 仍然只彈一次(warned 期間 reportRead 直接 return,不會洗版)。
+      if (!r.warned) {
+        r.warned=true;
+        notice("已讀狀態同步失敗："+err.message,()=>{r.warned=false;scheduleRead();},"重試",true);
+        setTimeout(()=>{ if (r.warned) { r.warned=false; scheduleRead(); } }, 30000);
+      }
     } finally { r.inflight=false; }
   }
   function init() {

@@ -35420,9 +35420,17 @@ async def v2_session_read(session_id: str, request: Request):
     except (ValueError, TypeError, OverflowError):
         ts = 0
     snapshot = await asyncio.to_thread(_persona_read_state, session)
-    if not math.isfinite(ts) or ts <= 0 or snapshot is None or ts > snapshot["last_message_ts"] + 0.001:
+    if not math.isfinite(ts) or ts <= 0 or snapshot is None:
         raise http_err(400, "CURSOR_INVALID", "timestamp is not in this conversation")
+    # 2026-12-26(#49):超前的 ts **鉗制**而不是 400。console 在「剛送出一則話」
+    # 的瞬間會拿本地時鐘的樂觀卡片 ts 來回報,常比伺服器落庫的 message.ts 快
+    # 幾十毫秒;下一行本來就把游標鉗在 last_message_ts,拒絕它只會讓前端的
+    # 失敗閂鎖死整條 read-sync(機主實錘:未讀永遠清不掉)。游標依舊不可能
+    # 超過真實訊息,安全性不變。
     ts = min(ts, snapshot["last_message_ts"])
+    if ts <= 0:
+        # 對話裡還沒有任何訊息 → 沒有東西可標已讀,維持舊語意。
+        raise http_err(400, "CURSOR_INVALID", "timestamp is not in this conversation")
     # A browser cannot overwrite another device's cursor or choose a persona.
     device = "console-" + hashlib.sha256(_request_token(request).encode()).hexdigest()[:24]
     result = await asyncio.to_thread(_read_cursor_write, {
@@ -37115,8 +37123,8 @@ async def _approval_hermes_exec(aid: str, callback: str, status: str, key: str):
     finally:
         try:
             writer.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001 — close 失敗不影響結果,但留痕(棘輪)
+            _log_exc("approval_sock_close", e, expected=True)
     _log_event("approval_hermes_exec", id=aid, persona=persona,
                choice=choice, sock_ok=bool(resp.get("ok")),
                resolved=int(resp.get("resolved") or 0),

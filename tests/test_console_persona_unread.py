@@ -72,12 +72,27 @@ class PersonaReadTest(unittest.TestCase):
         self.message("first", 100)
         self.assertEqual(self.post().status_code, 403)
         self.grant()
-        for body in [{"session": "someone-else"}, {"last_read_ts": 10000}, {"last_read_seq": 900}]:
+        for body in [{"session": "someone-else"}, {"last_read_seq": 900},
+                     {"last_read_ts": 0}, {"last_read_ts": "nan"}]:
             self.assertEqual(self.post(**body).status_code, 400)
         self.assertEqual(self.http.post("/app/v2/read", headers=self.headers,
                                        json={"session": "reader"}).status_code, 403)
         self.assertEqual(self.http.get("/app/v2/events", headers=self.headers).status_code, 403)
         self.assertEqual(bridge._read_cursor_rows("reader"), [])
+
+    def test_future_timestamp_is_clamped_not_rejected(self):
+        """2026-12-26(#49):console 送話瞬間的樂觀卡片 ts 常比伺服器落庫快幾十
+        毫秒,拒絕它會讓前端失敗閂鎖死整條 read-sync(未讀永遠清不掉)。超前的
+        ts 鉗到 last_message_ts;游標永遠不可能超過真實訊息。"""
+        self.message("first", 100)
+        self.grant()
+        response = self.post(last_read_ts=100.05)   # 典型 race:快 50ms
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["global"]["last_read_ts"], 100)
+        response = self.post(last_read_ts=10000)    # 離譜超前也只是鉗制,不鎖前端
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["global"]["last_read_ts"], 100)
+        self.assertEqual(bridge._persona_read_state("reader")["last_read_ts"], 100)
 
     def test_timestamp_read_does_not_clear_newer_message(self):
         self.message("first", 100)
