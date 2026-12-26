@@ -385,10 +385,11 @@ function stickyRank(s, now) {
 //
 // localStorage **留著當本機快取**,不是備份:
 //   ‧ 開頁的第一幀就要畫對 —— 等伺服器回來才畫會看到釘選列「跳一下」。
-//   ‧ 遠端(relay/console-remote)授權**讀不到也寫不到** prefs 端點
-//     (`_console_remote_allowed` 的白名單不含它,這是刻意的:借來的瀏覽器
-//     不該改主機的偏好)。那種情況下 localStorage 就是唯一的真相,功能照舊
-//     只是不跨裝置 —— 比整個不能釘好。
+//   ‧ 遠端(relay/console-remote)授權 2026-12-26 起(工單 #55)**讀得到、
+//     寫不到** prefs 端點:GET 進了 `_CONSOLE_GET` 白名單,所以借來的瀏覽器
+//     看得到主機的釘選/資料夾/模板;POST 仍然 403(刻意的:借來的瀏覽器
+//     不該改主機的偏好)。遠端做的改動由下面 savePrefs 的 403 靜默分支
+//     退回 localStorage —— 只活在那台瀏覽器,功能照舊只是不回寫主機。
 const PIN_KEY = "pocket-console-pins";
 let pinnedIds = null;
 let prefsReady = false;        // 伺服器那份是否已經接手

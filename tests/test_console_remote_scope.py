@@ -86,6 +86,49 @@ class ConsoleRemoteScopeTest(unittest.TestCase):
         r = self.http.get("/health", headers=self._hdr())
         self.assertEqual(r.status_code, 200, r.text)
 
+    # ── 偏好:唯讀(工單 #55,機主 2026-12-26 拍板 #30 待裁決②)──
+
+    def _patch_prefs_file(self, content: str | None) -> str:
+        path = os.path.join(_TMP, "remote-prefs.json")
+        if content is None:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+        else:
+            with open(path, "w") as f:
+                f.write(content)
+        p = patch.object(bridge, "_CONSOLE_PREFS_FILE", path)
+        p.start()
+        self.addCleanup(p.stop)
+        return path
+
+    def test_prefs_get_allowed_and_returns_content(self):
+        """遠端讀得到主機偏好 —— 不只 200,內容也要是主機那份。
+
+        只驗 200 的話,「打到一個回空殼的 handler」也會綠;這條釘的是
+        釘選/資料夾真的跨裝置看得到。
+        """
+        self._patch_prefs_file(
+            '{"pins": ["hermes:caozhi"], '
+            '"folders": [{"id": "f1", "name": "工作", "workdir": ""}]}')
+        r = self.http.get("/app/v2/console/prefs", headers=self._hdr())
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["pins"], ["hermes:caozhi"])
+        self.assertEqual([f["name"] for f in d["folders"]], ["工作"])
+
+    def test_prefs_post_still_denied_and_file_untouched(self):
+        """寫入仍然 403,而且主機上的偏好檔**一個位元組都不能動** ——
+        「借來的瀏覽器不該改主機的偏好」是這條白名單唯讀的全部理由。"""
+        path = self._patch_prefs_file('{"pins": ["hermes:caozhi"]}')
+        before = open(path).read()
+        r = self.http.post("/app/v2/console/prefs", headers=self._hdr(),
+                           json={"pins": ["evil"]})
+        self.assertEqual(r.status_code, 403, r.text)
+        self.assertIn("SCOPE_FORBIDDEN", r.text)
+        self.assertEqual(open(path).read(), before)
+
     # ── 有效期(一般 device token 沒有,這是新行為)──
 
     def test_expired_token_is_401(self):
