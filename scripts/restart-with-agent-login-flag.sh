@@ -4,7 +4,11 @@
 # ⚠️ 請在 Mac 本機終端機跑,不要透過 Pocket 的 `!`(重啟期間 `!` 管道會斷)。
 set -u
 PLIST=~/Library/LaunchAgents/ai.studio.hermes-bridge.plist
-LABEL=gui/502/ai.studio.hermes-bridge
+# uid 不寫死:這台是 502,但錯的 domain(例如 gui/501,那是沒有 GUI session
+# 的 migrationadmin)會以 exit 112「Could not find domain」收場 —— 錯誤訊息裡
+# 完全不會提到重啟,很容易被略過,然後以為自己重啟過了。
+DOMAIN=gui/$(id -u)
+LABEL=$DOMAIN/ai.studio.hermes-bridge
 BACKUP=$(mktemp /tmp/hermes-bridge-plist-backup.XXXXXX)   # macOS mktemp:X 必須在結尾
 
 cp "$PLIST" "$BACKUP" || { echo "❌ 備份 plist 失敗,中止(什麼都沒動)"; exit 1; }
@@ -29,7 +33,7 @@ verify() {  # 驗「狀態」:launchctl 看得到 + /health 真的 200
 
 launchctl bootout "$LABEL" 2>/dev/null
 sleep 4   # bootout 是異步的:不等它收乾淨,bootstrap 會吃 I/O error(11-21 connect 正名教訓)
-launchctl bootstrap gui/502 "$PLIST"
+launchctl bootstrap "$DOMAIN" "$PLIST"
 if verify; then
   rm -f /tmp/hermes-bridge-watchdog.fails "$BACKUP"
   echo "✅ bridge 已帶新旗標重啟,/health 200,watchdog 計數已清"
@@ -40,11 +44,11 @@ echo "⚠️ 新 plist 啟不來,回滾原 plist 重新 bootstrap…"
 cp "$BACKUP" "$PLIST"
 launchctl bootout "$LABEL" 2>/dev/null
 sleep 4
-launchctl bootstrap gui/502 "$PLIST"
+launchctl bootstrap "$DOMAIN" "$PLIST"
 if verify; then
   rm -f /tmp/hermes-bridge-watchdog.fails
   echo "🟡 已回滾到原設定並復活(/health 200);旗標沒開成,plist 備份在 $BACKUP"
   exit 1
 fi
-echo "❌ 回滾後仍起不來!手動處理:launchctl bootstrap gui/502 $PLIST;備份在 $BACKUP"
+echo "❌ 回滾後仍起不來!手動處理:launchctl bootstrap $DOMAIN $PLIST;備份在 $BACKUP"
 exit 2
