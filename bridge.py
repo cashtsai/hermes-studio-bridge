@@ -1122,7 +1122,13 @@ _CONSOLE_GET = {"/console", "/console/manifest.json", "/console/sw.js", "/health
                 # 新的資料面,是既有 /app/v2/sessions 過濾結果的差分推播,只省掉
                 # client 每 10 秒重抓整包的延遲。千萬別把 /app/v2/events(全域、
                 # 跨 session、無過濾)也加進來 —— 那才是會洩漏的那條。
-                "/app/v2/sessions/roster/events"}
+                "/app/v2/sessions/roster/events",
+                # 2026-12-26(工單 #55,機主拍板 #30 待裁決②):偏好**唯讀**。
+                # 借來的瀏覽器讀得到釘選/資料夾/模板(跨裝置一致),但寫入
+                # 仍然擋 —— POST 不在這張 GET 白名單裡,自然 403。前端對
+                # 寫入 403 本來就靜默退回本機(app.js savePrefs),所以遠端
+                # 的改動只活在那台瀏覽器,不會改主機的偏好。
+                "/app/v2/console/prefs"}
 _CONSOLE_SESSION_OPS = {
     ("POST", "read"): "read_cursor",
     ("GET", "reports"): "replay",
