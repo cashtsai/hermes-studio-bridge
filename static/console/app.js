@@ -1910,17 +1910,32 @@ function cardBodyHtmlCached(c) {
 }
 
 // ── 圖片/檔案的 authed 載入 ──────────────────────────────────────────────
-// /app/v2/artifacts/* 只認 Bearer header,<img src> 帶不了 → fetch 轉 blob。
-// blob URL 以 download_url 為鍵快取,重畫回合不重抓;上限內先進先出回收。
+// Borrowed browsers download through the current session's replay grant.
+// Never send credentials to an attachment-supplied external URL.
+function attachmentRequestUrl(url) {
+  const match = /^\/app\/v2\/artifacts\/(med_[a-f0-9]{32})$/.exec(String(url || ""));
+  if (!match) throw new Error("附件網址無效");
+  if (!borrowed()) return url;
+  if (!state.current) throw new Error("請先開啟對話");
+  return "/app/v2/sessions/" + encodeURIComponent(state.current) +
+    "/attachments?media_id=" + match[1];
+}
+
+async function attachmentBlob(url) {
+  const r = await api(url, { cache: "no-store" });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.blob();
+}
+
+// Image cache keys include session identity. Downloads always recheck access.
 const mediaCache = new Map();
 const MEDIA_CACHE_MAX = 48;
 async function mediaBlobUrl(url) {
+  url = attachmentRequestUrl(url);
   const hit = mediaCache.get(url);
   if (hit) return hit.promise;
   const promise = (async () => {
-    const r = await api(url, { cache: "no-store" });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return URL.createObjectURL(await r.blob());
+    return URL.createObjectURL(await attachmentBlob(url));
   })();
   mediaCache.set(url, { promise });
   if (mediaCache.size > MEDIA_CACHE_MAX) {
@@ -1953,10 +1968,11 @@ function hydrateCardMedia() {
 
 async function downloadAttachment(url, name) {
   try {
-    const blobUrl = await mediaBlobUrl(url);
+    const blobUrl = URL.createObjectURL(await attachmentBlob(attachmentRequestUrl(url)));
     const a = document.createElement("a");
     a.href = blobUrl; a.download = name || "attachment";
     document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
   } catch (err) { toast("下載失敗:" + err.message, true); }
 }
 

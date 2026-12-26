@@ -1126,6 +1126,7 @@ _CONSOLE_GET = {"/console", "/console/manifest.json", "/console/sw.js", "/health
 _CONSOLE_SESSION_OPS = {
     ("POST", "read"): "read_cursor",
     ("GET", "reports"): "replay",
+    ("GET", "attachments"): "replay",
     ("GET", "cards"): "replay", ("GET", "events"): "follow",
     ("GET", "changes"): "changes", ("GET", "diff"): "changes",
     ("POST", "input"): "input", ("POST", "interrupt"): "interrupt", ("POST", "approve"): "approve",
@@ -32067,6 +32068,42 @@ async def v2_session_reports(session_id: str, request: Request, media_id: str | 
         raise http_err(404, "REPORT_UNAVAILABLE", "報告未封存或來源已失效")
     path, _mime, filename = opened
     return FileResponse(path, media_type="text/plain; charset=utf-8", filename=filename, headers=headers)
+
+
+@app.get("/app/v2/sessions/{session_id}/attachments")
+async def v2_session_attachment(session_id: str, request: Request, media_id: str):
+    """Download only archived attachments present on this session's cards.
+
+    Borrowed Console uses the replay grant, never the unrestricted artifact
+    index or caller-supplied filesystem paths. Keep the global route private.
+    """
+    _check_auth(request)
+    store = await _v2_card_store(session_id)
+    delivered = False
+    for card in list(store.cards.values()):
+        body = card.get("body") or {}
+        if not isinstance(body, dict):
+            continue
+        for att in body.get("attachments") or []:
+            if isinstance(att, dict) and att.get("media_id") == media_id:
+                delivered = True
+                break
+        if delivered:
+            break
+    if not delivered:
+        raise http_err(404, "ARTIFACT_UNAVAILABLE", "附件未交付到此對話或已不在保留歷史內")
+    item = await io_guard.run_sqlite_io(
+        _media_store().find_session_artifact, _store_media_sid(store, session_id),
+        media_id=media_id, op="media.find_session_artifact")
+    opened = None
+    if item and item.get("available"):
+        opened = await io_guard.run_sqlite_io(
+            _media_store().open_media, media_id, op="media.open_media")
+    if opened is None:
+        raise http_err(404, "ARTIFACT_UNAVAILABLE", "檔案未封存或來源已失效")
+    path, mime, filename = opened
+    return FileResponse(path, media_type=mime or "application/octet-stream", filename=filename,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/app/v2/artifacts/{media_id}")
