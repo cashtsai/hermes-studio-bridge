@@ -37123,8 +37123,8 @@ async def _approval_hermes_exec(aid: str, callback: str, status: str, key: str):
     finally:
         try:
             writer.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001 — close 失敗不影響結果,但留痕(棘輪)
+            _log_exc("approval_sock_close", e, expected=True)
     _log_event("approval_hermes_exec", id=aid, persona=persona,
                choice=choice, sock_ok=bool(resp.get("ok")),
                resolved=int(resp.get("resolved") or 0),
