@@ -1515,9 +1515,21 @@ async function answerMulti(id, name, keys, btn) {
 
 async function decide(id, aid, index, choice, btn) {
   const session = window.PocketSessionOps?.approvalSession() || currentSession();
-  if (!id || id !== state.current || deciding.has(id) || signingOut || !actionable(session)) return;
-  if (["not_resumable", "none"].includes(session.meta?.approval?.response_capability)) return;
-  if (!aid && document.body.dataset.consoleAccess === "remote") return;
+  if (!id || id !== state.current || deciding.has(id) || signingOut) return;
+  // 工單 #75:下面三個守門原本**靜默 return** —— 使用者按了什麼都沒發生,
+  // 體感是「console 壞掉」(12-27 機主實錘:過期提問卡按了沒反應)。守門
+  // 照舊,但要說出口,並且順手重新對帳把殭屍卡收掉。
+  if (!actionable(session)) {
+    toast("這張卡現在答不了（可能已過期或已被處理），正在重新同步…", true);
+    loadSessions(); return;
+  }
+  if (["not_resumable", "none"].includes(session.meta?.approval?.response_capability)) {
+    toast("這張卡已無法作答（多半已過期）——需要的話請 agent 重新問一次", true);
+    loadSessions(); return;
+  }
+  if (!aid && document.body.dataset.consoleAccess === "remote") {
+    toast("遠端唯讀連線無法代答這張卡", true); return;
+  }
   deciding.add(id);
   const body = Object.assign({}, choice, aid ? { approval_id: aid } : {});
   if (Number.isInteger(index)) body.expected_q_index = index;
@@ -4172,11 +4184,17 @@ async function main() {
       handleListEvent(data);
     },
     onError: () => setConn(false, "事件流斷線,重連中…"),
-    onOpen: () => {},
+    // 重連成功必須**主動對帳**(工單 #75):斷線窗口裡的 approval.resolved
+    // 理論上由 since_seq 補發,但 bridge 整個重啟(或垂死瞬間)那幾秒的
+    // 廣播可能根本沒落地 —— 機主 12-27 實錘:重啟腰斬的提問卡在畫面上
+    // 殘留成「按了沒反應」的殭屍。重連即重拉 sessions(meta.approval 一併
+    // 回來),殭屍卡在 renderApproval 時自然收掉。首連跳過:main() 已載過。
+    onOpen: () => { if (opsLaneOpened) { clearTimeout(listTimer); loadSessions(); } opsLaneOpened = true; },
     onDenied: code => { if (code === 401) void leaveConsole(); else setConn(false, "無權讀取事件"); },
   });
 }
 let listTimer = null;
+let opsLaneOpened = false;   // 工單 #75:首連不重拉,重連才對帳
 function scheduleListRefresh() { clearTimeout(listTimer); listTimer = setTimeout(loadSessions, 800); }
 
 // 全域事件分派。舊版**連 `data.type` 都沒讀**,每一種型別都塌縮成同一個
