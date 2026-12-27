@@ -446,6 +446,41 @@ class TestApprovals(CC2Base):
         self.assertEqual(appr[1]["body"]["resolved"], "expired")
         self.assertEqual(appr[1]["body"]["options"], [])
 
+    def test_question_uses_long_ttl_not_approval_timeout(self):
+        """工單 #75:提問卡吃 question_timeout(人答題要時間),權限卡吃
+        approval_timeout(fail-closed 短限)。110s 掐死慢答的病根釘死在這:
+        answer 比 approval_timeout 慢,但在 question_timeout 內 → 必須成交。"""
+        q_input = {"questions": [{"question": "選一個?", "header": "測試",
+                                  "options": [{"label": "甲"}, {"label": "乙"}]}]}
+
+        async def run():
+            sess = cc_sdk.registry().ensure("a1q", workdir=_TMP)
+
+            async def answer_late():
+                while not cc_sdk.registry().pending_approvals:
+                    await asyncio.sleep(0.005)
+                aid = next(iter(cc_sdk.registry().pending_approvals))
+                rec = cc_sdk.registry().pending_approvals[aid]["record"]
+                await asyncio.sleep(0.3)   # 比 approval_timeout(0.05s)慢 6 倍
+                cc_sdk.registry().decide_approval(aid, "ask:1")
+                return rec
+
+            with patch.dict(os.environ, {"CC_SDK_APPROVAL_TIMEOUT": "0.05",
+                                         "CC_SDK_QUESTION_TIMEOUT": "30"}):
+                task = asyncio.get_event_loop().create_task(answer_late())
+                res = await sess._can_use_tool("AskUserQuestion", q_input,
+                                               type("Ctx", (), {})())
+                rec = await task
+            return res, rec
+
+        res, rec = asyncio.run(run())
+        # 慢答仍成交:答案(乙)走 deny-message 管道送回模型,不是「沒人回答」
+        self.assertEqual(res.behavior, "deny")
+        self.assertIn("乙", res.message)
+        self.assertNotIn("did not answer", res.message)
+        # 卡片的 expires 與等待者同一顆鐘:跟著 question_timeout 走
+        self.assertGreater(rec["expires_at"] - rec["created_at"], 29)
+
     def test_decision_approve_allows_via_decide_endpoint_contract(self):
         async def run():
             sess = cc_sdk.registry().ensure("a2", workdir=_TMP)
@@ -984,7 +1019,8 @@ class TestApprovalParity(CC2Base):
         """app 要畫得出「複選」與「第 N/M 題」—— record 原本根本沒有 meta 鍵。"""
         async def run():
             sess = cc_sdk.registry().ensure("ap1", workdir=_TMP)
-            with patch.dict(os.environ, {"CC_SDK_APPROVAL_TIMEOUT": "0.05"}):
+            # 工單 #75 之後提問走自己的鐘:等逾時的 ask 測試要 patch 這顆
+            with patch.dict(os.environ, {"CC_SDK_QUESTION_TIMEOUT": "0.05"}):
                 await sess._can_use_tool("AskUserQuestion", self.ASK,
                                          type("Ctx", (), {})())
             return sess
@@ -997,7 +1033,9 @@ class TestApprovalParity(CC2Base):
         self.assertTrue(b.get("multiselect"),
                         "複選題沒標 multiselect → app 只能當單選畫,使用者在盲選")
         self.assertEqual(b.get("q_total"), 2, "看不出總共幾題")
-        self.assertEqual(b.get("q_index"), 1)
+        # 0-based 契約(console/app 都畫 q_index+1):cc2 每次 call 只呈現
+        # 該 call 的第一題 → 恆 0。原本寫死 1 = 永遠顯示「第 2/M 題」(工單 #75)
+        self.assertEqual(b.get("q_index"), 0)
         # 選項說明必須保留(原本只取 label → 說明空白)
         opt = next(o for o in b["options"] if o["label"] == "Postgres")
         self.assertEqual(opt.get("detail"), "預設",
@@ -1010,7 +1048,7 @@ class TestApprovalParity(CC2Base):
         async def run():
             sess = cc_sdk.registry().ensure("ap2", workdir=_TMP)
             with patch.object(cc_sdk, "APPROVAL_DB_UPSERT", captured.append), \
-                 patch.dict(os.environ, {"CC_SDK_APPROVAL_TIMEOUT": "0.05"}):
+                 patch.dict(os.environ, {"CC_SDK_QUESTION_TIMEOUT": "0.05"}):
                 await sess._can_use_tool("AskUserQuestion", self.ASK,
                                          type("Ctx", (), {})())
         asyncio.run(run())

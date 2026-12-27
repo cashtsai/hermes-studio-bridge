@@ -122,12 +122,30 @@ def max_buffer_size() -> int:
 
 
 def approval_timeout() -> float:
-    """can_use_tool 等決議的上限秒數。110s < CLI 端 stdio 審批的預設逾時,
-    先於上游放棄 → 我們能保證送回明確 deny(fail-closed,鏡像 Cindy)。"""
+    """can_use_tool 等**權限**決議的上限秒數(fail-closed,鏡像 Cindy)。
+
+    ⚠️ 只管 permission;AskUserQuestion 走 `question_timeout()`。
+    原註解宣稱「110s < CLI 端 stdio 審批的預設逾時」—— 2026-12-27 以真
+    CLI 2.1.358 + SDK 實測推翻:can_use_tool 睡 240s 再回,答案完整送達、
+    模型正確引用(工單 #75)。110s 對 permission 仍保留,理由改為:危險
+    工具不該懸著等人幾小時,無人決=快速 fail-closed 才是對的。"""
     try:
         return float(os.environ.get("CC_SDK_APPROVAL_TIMEOUT", "") or 110.0)
     except ValueError:
         return 110.0
+
+
+def question_timeout() -> float:
+    """AskUserQuestion 等**作答**的上限秒數(工單 #75)。
+
+    提問不是危險操作(沒答=模型被告知「沒人回答」,不會執行任何東西),
+    fail-closed 的急迫性不存在;而人答題——尤其多題逐題推進——110s 根本
+    不夠(上線三個月 26 張提問卡有 8 張 110s 整過期=靜默吃掉答案)。
+    CLI 端沒有硬限(見 approval_timeout 的實測註記),放到 1 小時。"""
+    try:
+        return float(os.environ.get("CC_SDK_QUESTION_TIMEOUT", "") or 3600.0)
+    except ValueError:
+        return 3600.0
 
 
 def context_usage_timeout() -> float:
@@ -2067,8 +2085,13 @@ class CCSdkSession:
         # 第四個回傳值 = 卡片 meta。app 靠它決定「畫單選還是複選」、
         # 以及顯示「第 N/M 題」——缺了就只能當單選題盲畫(契約見
         # carddigest.ApprovalCardMixin:multiselect/q_index/q_total/q_headers)。
+        # q_index 是 **0-based**(契約同 codex 的統一 approval 物件;console
+        # transcript.js 與 app 都畫 `q_index+1`)。原本寫死 1 → 每張提問卡
+        # 永遠顯示「第 2/M 題」,機主 12-27 的「答了第一題沒切去第二題」
+        # 有一半體感來自這裡:他看到的「第 2/4 題」其實是新一輪的第 1 題
+        # (工單 #75)。cc2 每次 call 只呈現該 call 的第一題 → 恆為 0。
         meta = {"multiselect": bool(q0.get("multiSelect")),
-                "q_index": 1, "q_total": len(qs),
+                "q_index": 0, "q_total": len(qs),
                 "q_headers": [str((q.get("header") if isinstance(q, dict) else "")
                                   or "")[:40] for q in qs][:8]}
         return out, title, bool(q0.get("multiSelect")), meta
@@ -2098,10 +2121,13 @@ class CCSdkSession:
         title = ask_title or str(getattr(_ctx, "title", "") or
                                  f"Claude Code 要使用 {tool}")[:200]
         now = time.time()
+        # 工單 #75:提問與權限分流 —— 提問給人 1 小時慢慢答(CLI 實測無硬限),
+        # 權限維持 110s fail-closed。expires_at 跟著同一顆,卡片倒數才對得上。
+        wait_s = question_timeout() if ask_opts else approval_timeout()
         record = {
             "id": aid, "title": title, "source": f"cc2:{self.name}",
             "risk": "medium", "detail": _tool_summary(tool, tool_input),
-            "created_at": now, "expires_at": now + approval_timeout() + 5.0,
+            "created_at": now, "expires_at": now + wait_s + 5.0,
             "status": "pending", "decided_at": None, "result": None,
             "session_id": f"cc2:{self.name}", "provider": "cc2",
             "turn_id": self.digest.store.turn_id,
@@ -2135,8 +2161,7 @@ class CCSdkSession:
         _log("cc2_approval_pending", session=self.name, approval_id=aid,
              tool=tool)
         try:
-            await asyncio.wait_for(waiter["event"].wait(),
-                                   timeout=approval_timeout())
+            await asyncio.wait_for(waiter["event"].wait(), timeout=wait_s)
         except asyncio.TimeoutError:
             pass
         except BaseException:
@@ -2256,12 +2281,13 @@ class CCSdkSession:
         # (bridge 的 `_cc2_approval_db_upsert` 抄漏了那一行),症狀就是
         # 「工具莫名被拒,沒人知道為什麼」。
         #
-        # 逾時的上限(110s)**不能放寬** —— 它必須早於 CLI 端 stdio 審批的
-        # 逾時,我們才保證得了送回一個明確的 deny(fail-closed)。所以解法
-        # 不是等久一點,是:推播讓人及時知道(已補)+ 這裡把原因講清楚。
+        # 權限逾時上限維持 110s:危險工具不該懸著等人幾小時,無人決=快速
+        # fail-closed。(原註解說「必須早於 CLI 端 stdio 審批逾時」—— 工單
+        # #75 實測推翻,CLI 無此硬限;短限留下純粹是 fail-closed 哲學。)
+        # 解法不是等久一點,是:推播讓人及時知道(已補)+ 這裡把原因講清楚。
         if not decision:
             return sdk.PermissionResultDeny(
-                message=(f"No one answered within {int(approval_timeout())}s, "
+                message=(f"No one answered within {int(wait_s)}s, "
                          "so Pocket auto-declined this tool call (fail-closed). "
                          "The user was notified; ask again if you still need it."))
         return sdk.PermissionResultDeny(
