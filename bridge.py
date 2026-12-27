@@ -351,6 +351,13 @@ _PAIR_LOCK = threading.Lock()
 _PAIR_CODES: dict = {}          # code -> {expiry, apple_user_id} or legacy expiry
 _PAIR_CODE_TTL = 600.0          # a pairing code is valid for 10 minutes
 APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys"
+# Apple 公鑰(JWKS)的磁碟快取。放 pocket-agent 的狀態目錄(與 canonical.db
+# 同鄰),讓「網路抓不到公鑰」不等於「登入全死」—— 2026-12-27 實案(#97):
+# 使用者的防毒在攔截 HTTPS,bridge 一直抓不到 JWKS,三個 app 版本登入全滅。
+APPLE_JWKS_CACHE_PATH = os.path.expanduser(
+    os.environ.get("POCKET_APPLE_JWKS_CACHE",
+                   "~/.local/share/pocket-agent/apple-jwks.json"))
+APPLE_JWKS_CACHE_TTL = 24 * 3600.0  # 快取 24h 內直接用;過期先試網路,網路死再用舊的
 APPLE_ID_ISSUER = "https://appleid.apple.com"
 APPLE_WEB_PUBLIC_AUDIENCE = os.environ.get(
     "APPLE_WEB_PUBLIC_AUDIENCE", "com.pocketagent.web"
@@ -380,7 +387,8 @@ APPLE_WEB_START_RATE_LIMIT = 10
 APPLE_WEB_START_RATE_WINDOW = 60.0
 ACCOUNT_SESSION_PREFIX = "paacct."
 ACCOUNT_SESSION_TTL = 60 * 60 * 24 * 90
-_APPLE_JWK_CLIENT = None
+_APPLE_JWKS_MEM: dict = {}  # {"data": jwks dict, "ts": float} —— 行程內快取
+_APPLE_JWKS_LOCK = threading.Lock()
 _APPLE_WEB_FLOWS: dict = {}
 _APPLE_WEB_STARTS: dict[str, collections.deque] = {}
 _APPLE_WEB_FLOW_LOCK = threading.Lock()
@@ -3354,12 +3362,117 @@ def _account_user_from_request(request: Request, body: dict | None = None,
     return user
 
 
-def _apple_jwk_client():
-    global _APPLE_JWK_CLIENT
-    if _APPLE_JWK_CLIENT is None:
-        import jwt as pyjwt
-        _APPLE_JWK_CLIENT = pyjwt.PyJWKClient(APPLE_JWKS_URL, cache_keys=True)
-    return _APPLE_JWK_CLIENT
+def _apple_ssl_context():
+    """抓 Apple 公鑰用的 SSL context —— 走**系統信任鏈**(truststore)。
+
+    2026-12-27 實案(#97):使用者的 Mac 裝了會攔截 HTTPS 的軟體(防毒的
+    HTTPS 掃描/企業代理),憑證鏈被換成自簽根、根憑證裝在系統鑰匙圈。
+    Safari/URLSession 讀鑰匙圈所以一切正常;python.org 直譯器只認 OpenSSL
+    的 CA bundle,抓 JWKS 一律 CERTIFICATE_VERIFY_FAILED(self-signed
+    certificate in certificate chain),登入全死而且三個 app 版本同病。
+    truststore 讓 Python 跟瀏覽器用同一套信任來源,這類環境直接痊癒。
+
+    truststore 是**軟依賴**:缺席回 None(= urllib 預設 context),舊安裝
+    照常運作,只是修不到上面那個病 —— 別把它加進安裝腳本的硬性 import
+    檢查清單。
+    """
+    try:
+        import ssl as _ssl
+        import truststore
+        return truststore.SSLContext(_ssl.PROTOCOL_TLS_CLIENT)
+    except Exception as e:  # noqa: BLE001
+        # 最多 24h 一次(抓 JWKS 才會走到),不會洗版;留痕是讓「裝了卻沒生效」查得到
+        _log_event("apple_truststore_unavailable", error=type(e).__name__)
+        return None
+
+
+def _apple_fetch_jwks_network() -> dict:
+    req = urllib.request.Request(APPLE_JWKS_URL,
+                                 headers={"User-Agent": "pocket-bridge"})
+    with urllib.request.urlopen(req, timeout=10,
+                                context=_apple_ssl_context()) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(data, dict) or not data.get("keys"):
+        raise ValueError("unexpected jwks payload")
+    return data
+
+
+def _apple_jwks_cache_read():
+    """回 (jwks, fetched_at) 或 None。壞檔當不存在 —— 快取永遠不准擋路。"""
+    try:
+        with open(APPLE_JWKS_CACHE_PATH, encoding="utf-8") as f:
+            blob = json.load(f)
+        data = blob.get("jwks")
+        ts = float(blob.get("fetched_at") or 0)
+        if isinstance(data, dict) and data.get("keys"):
+            return data, ts
+    except FileNotFoundError:
+        return None  # 冷啟動的正常路,不留痕
+    except Exception as e:  # noqa: BLE001
+        _log_event("apple_jwks_cache_unreadable", error=type(e).__name__)
+    return None
+
+
+def _apple_jwks_cache_write(data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(APPLE_JWKS_CACHE_PATH), exist_ok=True)
+        tmp = APPLE_JWKS_CACHE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"fetched_at": time.time(), "jwks": data}, f)
+        os.replace(tmp, APPLE_JWKS_CACHE_PATH)
+    except Exception as e:  # noqa: BLE001
+        # 快取寫不進去不該弄死登入 —— 但要留痕,不然 fallback 永遠空手
+        _log_event("apple_jwks_cache_write_failed", error=type(e).__name__)
+
+
+def _apple_jwks(force_refresh: bool = False) -> dict:
+    """拿 JWKS:記憶體(TTL 內)→ 磁碟(TTL 內)→ 網路 → 過期快取(fallback)。
+
+    網路抓失敗但手上有舊快取時,用舊的並記 `apple_jwks_cache_fallback` ——
+    Apple 的簽名鑰匙輪替很慢,過期快取幾乎永遠還能驗;總比把登入打死好。
+    `force_refresh=True`(kid 不在手上這份時)跳過全部快取直打網路,失敗
+    就讓它炸 —— 這條路本來就是「快取可能舊了」的補救,再退回快取沒有意義。
+    """
+    now = time.time()
+    with _APPLE_JWKS_LOCK:
+        mem = _APPLE_JWKS_MEM
+        if (not force_refresh and mem.get("data")
+                and now - float(mem.get("ts") or 0) < APPLE_JWKS_CACHE_TTL):
+            return mem["data"]
+        if not force_refresh:
+            cached = _apple_jwks_cache_read()
+            if cached and now - cached[1] < APPLE_JWKS_CACHE_TTL:
+                mem.update(data=cached[0], ts=cached[1])
+                return cached[0]
+        try:
+            data = _apple_fetch_jwks_network()
+        except Exception as e:  # noqa: BLE001
+            if force_refresh:
+                raise
+            cached = _apple_jwks_cache_read()
+            if cached:
+                _log_event("apple_jwks_cache_fallback", error=type(e).__name__)
+                # ts 記現在:網路壞著的期間別讓每一次登入都重打一輪網路
+                mem.update(data=cached[0], ts=now)
+                return cached[0]
+            raise
+        _apple_jwks_cache_write(data)
+        mem.update(data=data, ts=now)
+        return data
+
+
+def _apple_signing_key(kid: str):
+    import jwt as pyjwt
+    data = _apple_jwks()
+    for entry in data.get("keys", []):
+        if entry.get("kid") == kid:
+            return pyjwt.PyJWK(entry, algorithm="RS256")
+    # kid 不在手上這份 —— Apple 可能剛輪替鑰匙,強制走一次網路再找
+    data = _apple_jwks(force_refresh=True)
+    for entry in data.get("keys", []):
+        if entry.get("kid") == kid:
+            return pyjwt.PyJWK(entry, algorithm="RS256")
+    raise ValueError("unknown apple signing kid")
 
 
 def _apple_verify_identity_token(identity_token: str, audience=None):
@@ -3371,7 +3484,7 @@ def _apple_verify_identity_token(identity_token: str, audience=None):
         header = pyjwt.get_unverified_header(identity_token)
         if header.get("alg") != "RS256" or not header.get("kid"):
             raise ValueError("unexpected jwt header")
-        signing_key = _apple_jwk_client().get_signing_key_from_jwt(identity_token)
+        signing_key = _apple_signing_key(header["kid"])
         return pyjwt.decode(
             identity_token,
             signing_key.key,

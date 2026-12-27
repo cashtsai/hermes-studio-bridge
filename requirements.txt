@@ -10,6 +10,10 @@ uvicorn
 httpx[http2]
 PyJWT
 cryptography
+# Apple 驗簽抓 JWKS 走系統信任鏈(防毒/企業代理攔截 HTTPS 的環境,2026-12-27 #97)。
+# **軟依賴**:bridge.py 缺它會回退 urllib 預設 context,所以不要加進
+# install-local-bridge.sh 的硬性 import 檢查(mods)—— 舊的內附 Python 沒有它。
+truststore
 websockets
 python-multipart
 eval_type_backport
