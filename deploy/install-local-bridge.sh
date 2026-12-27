@@ -310,6 +310,8 @@ install_bridge_runtime() {
     missing="$("$POCKET_BRIDGE_PYTHON" - <<'PYCHK'
 mods = ["fastapi", "uvicorn", "httpx", "h2", "jwt", "cryptography",
         "websockets", "multipart", "eval_type_backport", "qrcode"]
+# truststore 刻意不在上面的硬性清單:它是軟依賴(bridge.py 缺它會回退
+# urllib 預設信任鏈),已出貨的內附 Python 沒有它,加進去會把舊 DMG 判死。
 bad = []
 for m in mods:
     try:
@@ -323,6 +325,9 @@ PYCHK
       echo "✗ 內附的 Python 缺依賴:$missing" >&2
       echo "  (打包端的 packaging/fetch_python_runtime.sh 要同步這份清單)" >&2
       exit 1
+    fi
+    if ! "$POCKET_BRIDGE_PYTHON" -c 'import truststore' >/dev/null 2>&1; then
+      echo "▸ 提醒:內附的 Python 沒有 truststore —— HTTPS 被攔截(防毒/企業代理)的環境裡 Apple 登入會驗簽失敗(#97)。非致命,照常安裝。"
     fi
     BRIDGE_PY="$POCKET_BRIDGE_PYTHON"
     # 不建 venv —— 直接用這一支。**必須覆寫** BRIDGE_PYTHON:它在本函式被呼叫
@@ -357,7 +362,7 @@ PYCHK
   # 吞掉 —— 機主那台 204 次嘗試 0 次送達,而且**每個照 DMG 裝桌面端的使用者
   # 都一樣壞**,因為 DMG 跑的就是這支腳本。
   "$BRIDGE_VENV/bin/python" -m pip install \
-    fastapi uvicorn 'httpx[http2]' PyJWT cryptography websockets python-multipart eval_type_backport qrcode >/dev/null
+    fastapi uvicorn 'httpx[http2]' PyJWT cryptography websockets python-multipart eval_type_backport qrcode truststore >/dev/null
 }
 
 install_requested_provider
