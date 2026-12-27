@@ -17,6 +17,13 @@ BRIDGE_LABEL="${POCKET_BRIDGE_LABEL:-com.pocketconnect.bridge}"
 INSTALL_ROOT="${POCKET_BRIDGE_INSTALL_ROOT:-$HOME/Library/Application Support/PocketConnect/bridge/current}"
 BRIDGE_VENV="${POCKET_BRIDGE_VENV:-$INSTALL_ROOT/venv}"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/$BRIDGE_LABEL.plist"
+# 埠號。**以前這個值在 plist 裡是寫死的 8081**,而桌面 app 的
+# BridgeInstallLayout 一直都認 `POCKET_BRIDGE_PORT` —— 兩邊對不起來:
+# 使用者或測試者改了埠,app 去探新埠(沒人聽),服務卻還是聽 8081。
+# 2026-12-27 實際出事:想用隔離的埠測安裝流程,結果裝出來的服務照樣去搶
+# production 正在用的 8081(production 已占用,測試服務就在那裡 crash-loop)。
+# 改埠這件事本來就該能改,而「以為改了其實沒改」比不能改危險得多。
+BRIDGE_PORT="${POCKET_BRIDGE_PORT:-8081}"
 HERMES_HOME_ROOT="${HERMES_HOME_ROOT:-$HOME/apps/hermes-agent/home}"
 OPENCLAW_CONFIG_FILE="${OPENCLAW_CONFIG_FILE:-$HOME/.pocket/openclaw.json}"
 # Pocket ID(主機目錄服務)。**不是秘密**,只是服務位址 —— 真正的秘密
@@ -418,7 +425,7 @@ cat > "$LAUNCH_AGENT" <<PLIST
         <string>--host</string>
         <string>0.0.0.0</string>
         <string>--port</string>
-        <string>8081</string>
+        <string>$BRIDGE_PORT</string>
     </array>
 
     <key>WorkingDirectory</key>
@@ -500,7 +507,7 @@ fi
 #             數值未公開的頻寬上限,定位是輕量用途。)
 #   off    = 完全不碰。
 POCKET_TAILSCALE_EXPOSE="${POCKET_TAILSCALE_EXPOSE:-serve}"
-BRIDGE_PORT_FOR_TS="${BRIDGE_PORT_FOR_TS:-8081}"
+BRIDGE_PORT_FOR_TS="${BRIDGE_PORT_FOR_TS:-$BRIDGE_PORT}"
 
 ts_expose() {
   [ "$POCKET_TAILSCALE_EXPOSE" = "off" ] && return 0
@@ -557,11 +564,11 @@ log_step "Pocket bridge installed"
 echo "Bridge installed: $INSTALL_ROOT"
 echo "LaunchAgent: $LAUNCH_AGENT"
 echo "Provider: $REQUESTED_PROVIDER"
-echo "Health: http://127.0.0.1:8081/health"
+echo "Health: http://127.0.0.1:$BRIDGE_PORT/health"
 if [ -n "$PAIR_BOOT_CODE" ]; then
   echo
   echo "配對頁(在這台 Mac 上開,免登入、免 iCloud):"
-  echo "  http://127.0.0.1:8081/pair/qr?boot=$PAIR_BOOT_CODE"
+  echo "  http://127.0.0.1:$BRIDGE_PORT/pair/qr?boot=$PAIR_BOOT_CODE"
   echo "  用手機的 Pocket 掃頁面上的 QR 就完成配對。"
   echo "  ⚠ 這條連結等同這台機器的配對權限,別貼到聊天室或截圖外流。"
   echo "    要換一組:刪掉 $PAIR_BOOT_FILE 再重啟服務。"
