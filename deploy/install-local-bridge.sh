@@ -276,6 +276,58 @@ resolve_python() {
 
 install_bridge_runtime() {
   log_step "Preparing Pocket bridge runtime"
+
+  # ── 桌面端內附的執行環境(2026-12-27)────────────────────────────────────
+  #
+  # `POCKET_BRIDGE_PREBUILT_PYTHON=1` + `POCKET_BRIDGE_PYTHON=<直譯器>` 表示
+  # 呼叫端(Pocket.app)已經備好一支 Python **而且依賴都預先裝好了**。
+  # 這時候建 venv 與 pip install 都要跳過。
+  #
+  # 為什麼要有這條路:macOS 內建的 /usr/bin/python3 到 macOS 27.2.1 都還是
+  # 3.9.6,低於 bridge 要的 3.10。在這之前,一台沒裝過 Homebrew/python.org
+  # Python 的乾淨 Mac 跑這支腳本一定死在上面那個 exit 1,而使用者在 app 裡
+  # 看到的只是「bridge error」—— 真正要他做的事(自己去裝 Python)完全沒傳達
+  # 到。2026-12-27 有真實使用者卡在這裡。
+  #
+  # ⚠️ 不接受「只給路徑就相信」:下面會**實際 import 一遍**全部依賴。
+  #    預裝漏一個套件的下場是服務起不來,而且錯誤會被吞在 launchd 的 log 裡。
+  if [ "${POCKET_BRIDGE_PREBUILT_PYTHON:-0}" = "1" ] && [ -n "${POCKET_BRIDGE_PYTHON:-}" ]; then
+    if [ ! -x "$POCKET_BRIDGE_PYTHON" ]; then
+      echo "✗ POCKET_BRIDGE_PREBUILT_PYTHON=1 但 $POCKET_BRIDGE_PYTHON 不可執行" >&2
+      exit 1
+    fi
+    if ! "$POCKET_BRIDGE_PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)'; then
+      echo "✗ 內附的 Python 版本低於 3.10" >&2
+      exit 1
+    fi
+    missing="$("$POCKET_BRIDGE_PYTHON" - <<'PYCHK'
+mods = ["fastapi", "uvicorn", "httpx", "h2", "jwt", "cryptography",
+        "websockets", "multipart", "eval_type_backport", "qrcode"]
+bad = []
+for m in mods:
+    try:
+        __import__(m)
+    except Exception:
+        bad.append(m)
+print(",".join(bad))
+PYCHK
+)"
+    if [ -n "$missing" ]; then
+      echo "✗ 內附的 Python 缺依賴:$missing" >&2
+      echo "  (打包端的 packaging/fetch_python_runtime.sh 要同步這份清單)" >&2
+      exit 1
+    fi
+    BRIDGE_PY="$POCKET_BRIDGE_PYTHON"
+    # 不建 venv —— 直接用這一支。**必須覆寫** BRIDGE_PYTHON:它在本函式被呼叫
+    # 之前就已經被算成 venv 裡那支了(見該行註解),不覆寫的話 plist 會指向一個
+    # 不存在的 venv,而腳本照樣 exit 0。
+    if [ -z "${BRIDGE_PYTHON_FROM_CALLER:-}" ]; then
+      BRIDGE_PYTHON="$POCKET_BRIDGE_PYTHON"
+    fi
+    echo "▸ 使用內附的 Python($("$POCKET_BRIDGE_PYTHON" -c 'import sys;print(sys.version.split()[0])'))—— 跳過 venv 與 pip"
+    return 0
+  fi
+
   BRIDGE_PY="$(resolve_python)" || {
     echo "✗ 找不到 Python 3.10 以上版本(系統內建的 3.9 跑不動 bridge)。" >&2
     echo "  安裝其一後重跑:  brew install python   或  https://www.python.org/downloads/macos/" >&2
@@ -304,6 +356,12 @@ install_bridge_runtime() {
 install_requested_provider
 
 HERMES_BIN="${HERMES_BIN:-$(detect_hermes_bin)}"
+# ⚠️ 這一行在 install_bridge_runtime() **之前**就算好了(函式在第 391 行才呼叫),
+# 所以走內附執行環境那條路時,實際要用的直譯器是由該函式**事後覆寫**這個變數的。
+# 不要在這裡試圖讀它算出來的值 —— 第一版就是這樣寫的,結果 plist 指向一個
+# 根本沒被建立的 venv:腳本 exit 0、看起來一切正常,服務卻永遠起不來。
+# 先記下「呼叫端有沒有自己指定」,再套預設 —— 順序顛倒的話這個旗標永遠是真。
+BRIDGE_PYTHON_FROM_CALLER="${BRIDGE_PYTHON:-}"
 BRIDGE_PYTHON="${BRIDGE_PYTHON:-$BRIDGE_VENV/bin/python}"
 BRIDGE_TOKEN="${BRIDGE_TOKEN:-}"
 
