@@ -1097,7 +1097,10 @@ function renderCardsPlain() {
 async function loadCardSnapshot(id, view, delay = 1000) {
   if (!currentView(view)) return;
   try {
-    const snap = await apiJSON("/app/v2/sessions/" + encodeURIComponent(id) + "/cards?limit=24&history_page=true",
+    // 工單 #79:額度只數對話卡(prose_limit),收束的執行步驟白送不佔窗 ——
+    // 否則 19 張步驟卡一收束,24 的額度只剩 5 則真對話,脈絡全靠狂按
+    // 「更早訊息」。limit 仍是總卡硬上限(防步驟爆多的 session 一次抱太多)。
+    const snap = await apiJSON("/app/v2/sessions/" + encodeURIComponent(id) + "/cards?limit=240&prose_limit=28&history_page=true",
       { cache: "no-store", signal: snapshotSignal() });
     if (!currentView(view)) return;
     if (!Array.isArray(snap.cards) || !Number.isSafeInteger(snap.latest_seq) || snap.latest_seq < 0)
@@ -1151,7 +1154,7 @@ async function loadOlderCards() {
   loadingOlder = true; updateOlderButton();
   try {
     const page = await apiJSON("/app/v2/sessions/" + encodeURIComponent(id) +
-      "/cards?limit=48&before_id=" + encodeURIComponent(cursor), {
+      "/cards?limit=240&prose_limit=40&before_id=" + encodeURIComponent(cursor), {
         cache: "no-store", signal: AbortSignal.any([historyAbort.signal, AbortSignal.timeout(15000)])
       });
     if (!currentView(view) || olderCursor !== cursor) return;

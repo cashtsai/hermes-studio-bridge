@@ -31333,7 +31333,8 @@ async def v2_session_cards(session_id: str, request: Request, limit: int = 100,
                            before_seq: int | None = None, history_page: bool = False,
                            before_id: str | None = None,
                            offset: int | None = None,
-                           turn_index: int | None = None):
+                           turn_index: int | None = None,
+                           prose_limit: int | None = None):
     """契約 §3 冷載 snapshot:{cards, latest_seq, status} → app 渲染後從 since_seq 接流。
 
     `status` 2026-08-14 補入契約:形狀與 `session.status` 事件的 data 完全相同
@@ -31355,6 +31356,13 @@ async def v2_session_cards(session_id: str, request: Request, limit: int = 100,
     _check_auth(request)
     store = await _v2_card_store_with_media(session_id)
     limit = max(1, min(limit, 500))
+    # 工單 #79(additive):prose_limit = 額度只數對話卡(user/text/markdown/
+    # approval),步驟卡附帶白送,limit 退居總卡硬上限 —— 治「收束的執行步驟
+    # 把真對話擠出快照」。只作用於 snapshot 兩條路;C2 位置視窗不混。
+    if prose_limit is not None:
+        prose_limit = max(1, min(prose_limit, 200))
+        if offset is not None or turn_index is not None:
+            raise HTTPException(400, "prose_limit does not combine with offset/turn_index")
     if offset is not None or turn_index is not None:
         # C2(契約 §7.1):位置視窗 / 回合切片,與既有游標互斥 —— 兩套座標
         # 混用的結果沒有定義,寧可 400 也不猜。
@@ -31372,9 +31380,11 @@ async def v2_session_cards(session_id: str, request: Request, limit: int = 100,
             raise HTTPException(400, "use only one history cursor")
         if before_id is not None and before_id not in store.cards:
             raise HTTPException(409, "history cursor no longer retained")
-        snap = store.snapshot(limit=limit, before_id=before_id, paged=True)
+        snap = store.snapshot(limit=limit, before_id=before_id, paged=True,
+                              prose_limit=prose_limit)
     else:
-        snap = store.snapshot(limit=limit, before_seq=before_seq)
+        snap = store.snapshot(limit=limit, before_seq=before_seq,
+                              prose_limit=prose_limit)
     sid = getattr(store, "media_session_id", "") or ""
     snap["durable_seq"] = (await asyncio.to_thread(_event_latest_seq, sid)) if sid else 0
     return snap
