@@ -17,6 +17,13 @@ BRIDGE_LABEL="${POCKET_BRIDGE_LABEL:-com.pocketconnect.bridge}"
 INSTALL_ROOT="${POCKET_BRIDGE_INSTALL_ROOT:-$HOME/Library/Application Support/PocketConnect/bridge/current}"
 BRIDGE_VENV="${POCKET_BRIDGE_VENV:-$INSTALL_ROOT/venv}"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/$BRIDGE_LABEL.plist"
+# 埠號。**以前這個值在 plist 裡是寫死的 8081**,而桌面 app 的
+# BridgeInstallLayout 一直都認 `POCKET_BRIDGE_PORT` —— 兩邊對不起來:
+# 使用者或測試者改了埠,app 去探新埠(沒人聽),服務卻還是聽 8081。
+# 2026-12-27 實際出事:想用隔離的埠測安裝流程,結果裝出來的服務照樣去搶
+# production 正在用的 8081(production 已占用,測試服務就在那裡 crash-loop)。
+# 改埠這件事本來就該能改,而「以為改了其實沒改」比不能改危險得多。
+BRIDGE_PORT="${POCKET_BRIDGE_PORT:-8081}"
 HERMES_HOME_ROOT="${HERMES_HOME_ROOT:-$HOME/apps/hermes-agent/home}"
 OPENCLAW_CONFIG_FILE="${OPENCLAW_CONFIG_FILE:-$HOME/.pocket/openclaw.json}"
 # Pocket ID(主機目錄服務)。**不是秘密**,只是服務位址 —— 真正的秘密
@@ -276,6 +283,58 @@ resolve_python() {
 
 install_bridge_runtime() {
   log_step "Preparing Pocket bridge runtime"
+
+  # ── 桌面端內附的執行環境(2026-12-27)────────────────────────────────────
+  #
+  # `POCKET_BRIDGE_PREBUILT_PYTHON=1` + `POCKET_BRIDGE_PYTHON=<直譯器>` 表示
+  # 呼叫端(Pocket.app)已經備好一支 Python **而且依賴都預先裝好了**。
+  # 這時候建 venv 與 pip install 都要跳過。
+  #
+  # 為什麼要有這條路:macOS 內建的 /usr/bin/python3 到 macOS 27.2.1 都還是
+  # 3.9.6,低於 bridge 要的 3.10。在這之前,一台沒裝過 Homebrew/python.org
+  # Python 的乾淨 Mac 跑這支腳本一定死在上面那個 exit 1,而使用者在 app 裡
+  # 看到的只是「bridge error」—— 真正要他做的事(自己去裝 Python)完全沒傳達
+  # 到。2026-12-27 有真實使用者卡在這裡。
+  #
+  # ⚠️ 不接受「只給路徑就相信」:下面會**實際 import 一遍**全部依賴。
+  #    預裝漏一個套件的下場是服務起不來,而且錯誤會被吞在 launchd 的 log 裡。
+  if [ "${POCKET_BRIDGE_PREBUILT_PYTHON:-0}" = "1" ] && [ -n "${POCKET_BRIDGE_PYTHON:-}" ]; then
+    if [ ! -x "$POCKET_BRIDGE_PYTHON" ]; then
+      echo "✗ POCKET_BRIDGE_PREBUILT_PYTHON=1 但 $POCKET_BRIDGE_PYTHON 不可執行" >&2
+      exit 1
+    fi
+    if ! "$POCKET_BRIDGE_PYTHON" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)'; then
+      echo "✗ 內附的 Python 版本低於 3.10" >&2
+      exit 1
+    fi
+    missing="$("$POCKET_BRIDGE_PYTHON" - <<'PYCHK'
+mods = ["fastapi", "uvicorn", "httpx", "h2", "jwt", "cryptography",
+        "websockets", "multipart", "eval_type_backport", "qrcode"]
+bad = []
+for m in mods:
+    try:
+        __import__(m)
+    except Exception:
+        bad.append(m)
+print(",".join(bad))
+PYCHK
+)"
+    if [ -n "$missing" ]; then
+      echo "✗ 內附的 Python 缺依賴:$missing" >&2
+      echo "  (打包端的 packaging/fetch_python_runtime.sh 要同步這份清單)" >&2
+      exit 1
+    fi
+    BRIDGE_PY="$POCKET_BRIDGE_PYTHON"
+    # 不建 venv —— 直接用這一支。**必須覆寫** BRIDGE_PYTHON:它在本函式被呼叫
+    # 之前就已經被算成 venv 裡那支了(見該行註解),不覆寫的話 plist 會指向一個
+    # 不存在的 venv,而腳本照樣 exit 0。
+    if [ -z "${BRIDGE_PYTHON_FROM_CALLER:-}" ]; then
+      BRIDGE_PYTHON="$POCKET_BRIDGE_PYTHON"
+    fi
+    echo "▸ 使用內附的 Python($("$POCKET_BRIDGE_PYTHON" -c 'import sys;print(sys.version.split()[0])'))—— 跳過 venv 與 pip"
+    return 0
+  fi
+
   BRIDGE_PY="$(resolve_python)" || {
     echo "✗ 找不到 Python 3.10 以上版本(系統內建的 3.9 跑不動 bridge)。" >&2
     echo "  安裝其一後重跑:  brew install python   或  https://www.python.org/downloads/macos/" >&2
@@ -304,6 +363,12 @@ install_bridge_runtime() {
 install_requested_provider
 
 HERMES_BIN="${HERMES_BIN:-$(detect_hermes_bin)}"
+# ⚠️ 這一行在 install_bridge_runtime() **之前**就算好了(函式在第 391 行才呼叫),
+# 所以走內附執行環境那條路時,實際要用的直譯器是由該函式**事後覆寫**這個變數的。
+# 不要在這裡試圖讀它算出來的值 —— 第一版就是這樣寫的,結果 plist 指向一個
+# 根本沒被建立的 venv:腳本 exit 0、看起來一切正常,服務卻永遠起不來。
+# 先記下「呼叫端有沒有自己指定」,再套預設 —— 順序顛倒的話這個旗標永遠是真。
+BRIDGE_PYTHON_FROM_CALLER="${BRIDGE_PYTHON:-}"
 BRIDGE_PYTHON="${BRIDGE_PYTHON:-$BRIDGE_VENV/bin/python}"
 BRIDGE_TOKEN="${BRIDGE_TOKEN:-}"
 
@@ -360,7 +425,7 @@ cat > "$LAUNCH_AGENT" <<PLIST
         <string>--host</string>
         <string>0.0.0.0</string>
         <string>--port</string>
-        <string>8081</string>
+        <string>$BRIDGE_PORT</string>
     </array>
 
     <key>WorkingDirectory</key>
@@ -442,7 +507,7 @@ fi
 #             數值未公開的頻寬上限,定位是輕量用途。)
 #   off    = 完全不碰。
 POCKET_TAILSCALE_EXPOSE="${POCKET_TAILSCALE_EXPOSE:-serve}"
-BRIDGE_PORT_FOR_TS="${BRIDGE_PORT_FOR_TS:-8081}"
+BRIDGE_PORT_FOR_TS="${BRIDGE_PORT_FOR_TS:-$BRIDGE_PORT}"
 
 ts_expose() {
   [ "$POCKET_TAILSCALE_EXPOSE" = "off" ] && return 0
@@ -499,11 +564,11 @@ log_step "Pocket bridge installed"
 echo "Bridge installed: $INSTALL_ROOT"
 echo "LaunchAgent: $LAUNCH_AGENT"
 echo "Provider: $REQUESTED_PROVIDER"
-echo "Health: http://127.0.0.1:8081/health"
+echo "Health: http://127.0.0.1:$BRIDGE_PORT/health"
 if [ -n "$PAIR_BOOT_CODE" ]; then
   echo
   echo "配對頁(在這台 Mac 上開,免登入、免 iCloud):"
-  echo "  http://127.0.0.1:8081/pair/qr?boot=$PAIR_BOOT_CODE"
+  echo "  http://127.0.0.1:$BRIDGE_PORT/pair/qr?boot=$PAIR_BOOT_CODE"
   echo "  用手機的 Pocket 掃頁面上的 QR 就完成配對。"
   echo "  ⚠ 這條連結等同這台機器的配對權限,別貼到聊天室或截圖外流。"
   echo "    要換一組:刪掉 $PAIR_BOOT_FILE 再重啟服務。"
