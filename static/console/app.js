@@ -2020,7 +2020,8 @@ function handleMessageAction(act, cardId) {
 // App 端三個 preset:pocket(預設,奶油暖底)/ white / dark。console 不能讀手機上
 // 的選擇(不同裝置),所以本機記一份,預設與 App 預設相同。
 const THEMES = ["pocket", "white", "dark"];
-const THEME_LABEL = { pocket: "Pocket", white: "White", dark: "Dark" };
+// 工單 #72:三個主題各自是一整套視覺語言(不只換色票),標籤跟著叫人話名。
+const THEME_LABEL = { pocket: "本色", white: "工作台", dark: "指揮艙" };
 
 function applyTheme(id) {
   const t = THEMES.includes(id) ? id : "pocket";
@@ -2033,7 +2034,7 @@ function applyTheme(id) {
       .getPropertyValue("--bg").trim() || "#FFF2D6";
   }
   const btn = $("theme-btn");
-  if (btn) btn.title = "主題:" + THEME_LABEL[t] + "（點擊切換，同 App 的三個主題）";
+  if (btn) btn.title = "樣式:" + THEME_LABEL[t] + "（點擊切換:本色／工作台／指揮艙）";
   remermaidForTheme();    // 已畫出來的 mermaid 圖跟著換主題(P3-3)
 }
 

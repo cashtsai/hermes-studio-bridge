@@ -128,6 +128,12 @@
   --code-key:#8f2580; --code-str:#2a7049; --code-num:#8f5213;
   --code-com:#73737a; --code-fn:#25569b;  --code-type:#1b6467;
   --code-meta:#6246a0;
+  /* ── 樣式 B「工作台」結構層(工單 #72):色票(L2)一個不動,動的是
+     邊框/陰影/圓角 —— web-interactions 語言(細邊框+實心短影+方正圓角)。
+     邊色/分類塊色引 interaction.css 的 --web-control-edge/--web-fill-*。 */
+  --btn-radius:8px; --field-radius:8px; --dialog-radius:12px;
+  --edge:var(--web-control-edge,#323238);
+  --hard:3px 3px 0 var(--edge); --hard-sm:2px 2px 0 var(--edge);
 }
 :root[data-theme="dark"]{
   --color-canvas:#131317; --color-surface:#1E1E25; --color-surface-sunken:#0E0E12;
@@ -152,6 +158,12 @@
   --shadow-2:0 2px 8px oklch(0% 0 0 / .45),0 14px 40px oklch(0% 0 0 / .55);
   --shadow-3:0 16px 48px oklch(0% 0 0 / .55),0 1px 2px oklch(0% 0 0 / .35);
   --shadow-4:0 28px 80px oklch(0% 0 0 / .6),0 1px 2px oklch(0% 0 0 / .35);
+  /* ── 樣式 C「指揮艙」結構層(工單 #72):高密度監控風。色票(L2)不動;
+     方正圓角 + raised 層 + provider identity 換 dark 亮階(深底可讀)。 */
+  --btn-radius:8px; --field-radius:8px; --dialog-radius:12px;
+  --surface-raised-c:#26262E;
+  --provider-claude:#E0875C; --provider-codex:#4AAD9F;
+  --provider-openclaw:#E04A5C; --provider-gemini:#6FA5F7;
 }
 *{box-sizing:border-box;}
 html,body{height:100%;margin:0;overflow:hidden;}
@@ -1169,3 +1181,169 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 .voice-consent-body .dev-note{margin-bottom:14px;}
 /* 同意列不是一台裝置,不要讓它看起來像可以撤銷的憑證。 */
 .dev-voice{border-top:1px solid var(--line);margin-top:4px;}
+
+/* ═══════════ 三樣式視覺語言層(工單 #72,2026-12-27)═══════════
+   機主拍板:右上主題切換從「換色票」升級為「換整套視覺語言」。
+   pocket=A 本色精修 / white=B 工作台 / dark=C 指揮艙。
+   紀律:L2 色票一個不動(tests/test_console_theme_tokens.py 守門照綠),
+   這一層只動結構與風格 —— 邊框/陰影/圓角/密度/排版。
+   設計正本:provision mockups(admin /console-redesign/ a·b·c)。
+   選擇器一律帶 html[data-theme=…] 前綴:specificity 蓋過 interaction.css
+   (載入順序在本檔之後)與檔內 @media 的同名規則,層次才可預測。 */
+
+/* ── A 本色精修(pocket):骨架不動,動密度與層級。
+      簽名:窄 topbar+2px 品牌簽名線、卡片去框線改柔影分層、
+      user 卡=Ink 底白字、accent 更克制(mode 鈕改 accentSurface)。 ── */
+html[data-theme="pocket"] #topbar{position:relative;
+  padding-top:max(7px,env(safe-area-inset-top));padding-bottom:7px;}
+html[data-theme="pocket"] #topbar::before{content:"";position:absolute;
+  inset:0 0 auto 0;height:2px;background:var(--accent);}
+html[data-theme="pocket"] .mode-btn.active{background:var(--surface-selected);
+  color:var(--accent);border-color:transparent;}
+/* 卡片:去框線,層次交給柔影(SDS 卡片影) */
+html[data-theme="pocket"] .card.agent{border-color:transparent;}
+html[data-theme="pocket"] .mem-hit{border-color:transparent;}
+/* user 卡=Ink 底白字(A 簽名),圓角 14/14/4/14。黑底上的次要字/行內碼
+   /引文要跟著換成白系,否則讀不到。 */
+html[data-theme="pocket"] .card.user{background:var(--ink);color:#fff;
+  border-color:transparent;border-radius:14px 14px 4px 14px;}
+html[data-theme="pocket"] .card.user .kind{color:rgba(255,255,255,.62);}
+html[data-theme="pocket"] .card.user .md code{background:rgba(255,255,255,.16);}
+html[data-theme="pocket"] .card.user .user-quote{border-color:rgba(255,255,255,.55);}
+html[data-theme="pocket"] .card.user .card-body a{color:#7CC0EC;}
+/* 側欄:分組標頭小型大寫(呼吸感),active 列=白卡浮影 */
+html[data-theme="pocket"] .prov-head{min-height:40px;border-bottom:0;
+  background:var(--surface-sunken);font-size:11px;font-weight:700;
+  letter-spacing:.8px;text-transform:uppercase;color:var(--faint);}
+html[data-theme="pocket"] .prov-code{min-width:30px;height:22px;
+  font-size:11px;background:var(--panel);}
+html[data-theme="pocket"] .sess.active{background:var(--panel);
+  box-shadow:var(--shadow-1),inset 3px 0 0 var(--accent);}
+/* 審批卡:白卡+1.5px accent 框立體化(第 2 級影),比染色塊更醒 */
+html[data-theme="pocket"] .approval,
+html[data-theme="pocket"] .card.card-approval{background:var(--panel);
+  border:1.5px solid var(--accent);box-shadow:var(--shadow-2);}
+
+/* ── B 工作台(white):web-interactions 語言進 console。
+      簽名:1.5px --edge 細框+實心短影(hard shadow)、provider 淺色分類塊、
+      方正圓角(token 已在檔頭改 8/8/12)、user 卡=amber 底、等寬標籤。 ── */
+html[data-theme="white"] #topbar{border-bottom:1.5px solid var(--edge);}
+html[data-theme="white"] #sidebar{border-right:1.5px solid var(--edge);
+  background:var(--panel);}
+html[data-theme="white"] .mode-btn{border-color:transparent;background:none;}
+html[data-theme="white"] .mode-btn.active{border:1.5px solid var(--edge);
+  background:var(--web-fill-amber);color:var(--text);box-shadow:var(--hard-sm);}
+html[data-theme="white"] .usage{opacity:1;font-family:var(--mono);font-weight:600;
+  border:1.5px solid var(--edge);border-radius:7px;box-shadow:var(--hard-sm);
+  background:var(--web-fill-mint);color:var(--good);}
+html[data-theme="white"] .awaiting{border:1.5px solid var(--edge);
+  border-radius:7px;box-shadow:var(--hard-sm);}
+/* 控制項:細框+實心短影;按下去「沉」進紙面(位移吃掉陰影) */
+html[data-theme="white"] :is(.btn,.btn-ghost,.sf-chip,#sess-q,#home-q){
+  border:1.5px solid var(--edge);box-shadow:var(--hard-sm);}
+html[data-theme="white"] :is(.btn,.btn-ghost,.sf-chip):not(:disabled):active{
+  transform:translate(2px,2px);box-shadow:none;}
+html[data-theme="white"] .btn-danger{color:var(--bad);}
+html[data-theme="white"] #input{border:1.5px solid var(--edge);}
+/* 卡片流:白卡+edge 框+hard shadow,user 卡=amber 塊 */
+html[data-theme="white"] .card{border:1.5px solid var(--edge);
+  border-radius:10px;box-shadow:var(--hard);}
+html[data-theme="white"] .card.user{background:var(--web-fill-amber);color:var(--text);}
+html[data-theme="white"] .card .kind{font-family:var(--mono);font-weight:700;}
+html[data-theme="white"] .md-code{border:1.5px solid var(--edge);}
+/* 審批卡:影子換成 accent 色實心影 —— 一眼看出「這張要你出手」 */
+html[data-theme="white"] .approval,
+html[data-theme="white"] .card.card-approval{background:var(--panel);
+  border:1.5px solid var(--edge);box-shadow:4px 4px 0 var(--accent);}
+/* 側欄 provider 分類塊:mint/sky/peach/amber 一眼分家(web-interactions 填色) */
+html[data-theme="white"] .prov-group{margin-top:12px;padding-bottom:6px;
+  border:1.5px solid var(--edge);border-radius:10px;box-shadow:var(--hard);
+  background:var(--panel);overflow:hidden;}
+html[data-theme="white"] .prov-group + .prov-group{border-top:1.5px solid var(--edge);}
+html[data-theme="white"] .prov-group[data-provider="claude_code"]{background:var(--web-fill-sky);}
+html[data-theme="white"] .prov-group[data-provider="codex"]{background:var(--web-fill-mint);}
+html[data-theme="white"] .prov-group[data-provider="hermes"]{background:var(--web-fill-peach);}
+html[data-theme="white"] .prov-group[data-provider="gemini"]{background:var(--web-fill-amber);}
+html[data-theme="white"] .prov-group[data-provider="openclaw"]{background:var(--web-fill-peach);}
+/* 塊內標頭:不再 sticky(塊本來就短,sticky 在 overflow:hidden 裡也失效),
+   換等寬大寫計數排版。 */
+html[data-theme="white"] .prov-head{position:static;background:transparent;
+  border-bottom:0;font-family:var(--mono);font-size:11px;font-weight:700;
+  letter-spacing:.5px;text-transform:uppercase;min-height:36px;}
+html[data-theme="white"] .prov-code{border:1px solid var(--edge);background:#fff;}
+html[data-theme="white"] .sess:hover{background:rgba(255,255,255,.55);}
+html[data-theme="white"] .sess.active{background:var(--panel);border-radius:0;
+  box-shadow:inset 0 1.5px 0 var(--edge),inset 0 -1.5px 0 var(--edge);}
+html[data-theme="white"] .sess.active .sess-name{color:var(--text);}
+/* 彈窗/浮層:edge 框+大位移實心影 */
+html[data-theme="white"] :is(dialog,.pal-box,#shortcuts .sc-card){
+  border:1.5px solid var(--edge);box-shadow:6px 6px 0 var(--edge);}
+
+/* ── C 指揮艙(dark):一台機器的鑰匙,不是聊天 app。
+      簽名:高密度、provider 燈(run 態 glow+pulse)、黑玻璃 topbar、
+      segmented mode-nav、telemetry 用量片、❯ 終端感 composer。 ── */
+html[data-theme="dark"] body{font-size:14px;line-height:1.6;}
+html[data-theme="dark"] .card-body{font-size:14px;line-height:1.6;}
+html[data-theme="dark"] .card{padding:9px 13px;border-radius:10px;}
+html[data-theme="dark"] .card .kind{font-family:var(--mono);font-size:10px;
+  letter-spacing:.8px;}
+html[data-theme="dark"] .turn{gap:5px;padding-top:12px;margin-top:12px;}
+html[data-theme="dark"] #cards{padding:16px 20px 20px;}
+/* topbar:黑玻璃+常駐遙測 */
+html[data-theme="dark"] #topbar{backdrop-filter:blur(10px);
+  background:color-mix(in srgb,var(--panel) 86%,transparent);}
+html[data-theme="dark"] #mode-nav{gap:1px;background:var(--bg);
+  border:1px solid var(--line);border-radius:8px;padding:2px;}
+html[data-theme="dark"] .mode-btn{border-color:transparent;background:none;
+  border-radius:6px;}
+html[data-theme="dark"] .mode-btn.active{background:var(--surface-raised-c);
+  color:var(--text);border-color:transparent;}
+html[data-theme="dark"] .usage{opacity:1;font-family:var(--mono);font-size:12px;
+  font-weight:600;border:1px solid var(--line);border-radius:8px;
+  background:var(--panel);}
+html[data-theme="dark"] .awaiting{border-radius:8px;
+  box-shadow:0 0 12px rgba(255,77,74,.27);}
+/* 側欄:surface 層(比 canvas 亮)、緊湊、provider 燈條 */
+html[data-theme="dark"] #sidebar{background:var(--panel);}
+html[data-theme="dark"] .prov-head{background:var(--panel);border-bottom:0;
+  min-height:34px;font-family:var(--mono);font-size:10px;font-weight:700;
+  letter-spacing:1px;text-transform:uppercase;color:var(--faint);}
+html[data-theme="dark"] .prov-code{min-width:28px;height:20px;font-size:10px;
+  background:var(--bg);}
+html[data-theme="dark"] .sess{border-left:2px solid transparent;border-radius:7px;}
+html[data-theme="dark"] .sess.active{border-left-color:var(--accent);
+  background:var(--surface-raised-c);box-shadow:none;}
+html[data-theme="dark"] .sess-name{font-size:14px;}
+html[data-theme="dark"] .sess-sub .st{font-family:var(--mono);font-size:10.5px;
+  text-transform:uppercase;letter-spacing:.04em;background:transparent;padding:0;}
+/* provider 燈:每列一顆 7px 圓燈吃群組的 identity 色;執行中 glow+pulse。
+   顏色只是輔助 —— 代碼字(cc/cx/…)仍在,色盲也讀得到。 */
+html[data-theme="dark"] .sess-provider::before{content:"";display:inline-block;
+  width:7px;height:7px;margin-inline-end:5px;border-radius:50%;
+  background:var(--provider-identity,var(--faint));}
+html[data-theme="dark"] .sess:has(.st-running,.st-run,.st-busy,.st-dispatching)
+  .sess-provider::before{box-shadow:0 0 6px var(--provider-identity,var(--faint));
+  animation:lamp-pulse 1.4s var(--ease-standard) infinite;}
+@keyframes lamp-pulse{50%{opacity:.4;}}
+@media (prefers-reduced-motion:reduce){
+  html[data-theme="dark"] .sess:has(.st-running,.st-run,.st-busy,.st-dispatching)
+    .sess-provider::before{animation:none;}
+}
+/* 狀態列/狀態片:等寬大寫 */
+html[data-theme="dark"] .stream-head{padding:7px 14px;}
+html[data-theme="dark"] .status-chip{font-family:var(--mono);font-size:11px;
+  text-transform:uppercase;letter-spacing:.04em;}
+/* composer:終端輸入感 —— 浮卡+❯ 提示符,focus 整張卡亮 accent 框 */
+html[data-theme="dark"] .composer{margin:8px max(16px,env(safe-area-inset-right))
+  max(10px,env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left));
+  padding:9px 12px;border:1px solid var(--line);border-radius:10px;
+  background:var(--panel);box-shadow:var(--shadow-1);}
+html[data-theme="dark"] .composer::before{content:"❯";align-self:center;
+  font:700 14px/1 var(--mono);color:var(--accent);}
+html[data-theme="dark"] .composer:focus-within{border-color:var(--accent);}
+html[data-theme="dark"] #input{background:transparent;border-color:transparent;}
+html[data-theme="dark"] #input:focus{box-shadow:none;border-color:transparent;}
+/* 審批卡:accent 框+微 glow(深底上的「需要你」訊號) */
+html[data-theme="dark"] .approval,
+html[data-theme="dark"] .card.card-approval{background:var(--panel);
+  border:1px solid var(--accent);box-shadow:0 0 20px rgba(255,77,74,.13);}
