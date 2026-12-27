@@ -2061,8 +2061,20 @@ class SessionCardStore(ApprovalCardMixin):
             return None
         return [e for e in self.events if e["seq"] > since_seq]
 
+    # 「對話卡」= 使用者訊息 / 散文回覆 / 審批卡 —— 使用者進場要看的脈絡。
+    # 工具輸出、思考摘要等步驟卡在 console/app 都會被收束成一行「執行步驟·N」,
+    # 讓它們吃掉快照額度 = 真對話被排擠(工單 #79 機主實錘:24 張卡 19 張是
+    # 步驟,脈絡只剩 5 則)。kind 集合對齊 console 的 PROSE_KINDS(app.js)。
+    _PROSE_KINDS = ("text", "markdown", "approval")
+
+    def _prose_card(self, cid: str) -> bool:
+        c = self.cards.get(cid) or {}
+        return (c.get("role") == "user"
+                or (c.get("kind") or "text") in self._PROSE_KINDS)
+
     def snapshot(self, limit: int = 100, before_seq: int | None = None, *,
-                 before_id: str | None = None, paged: bool = False) -> dict:
+                 before_id: str | None = None, paged: bool = False,
+                 prose_limit: int | None = None) -> dict:
         """快照 = 卡片 + **當前狀態** + 游標。
 
         `status` 是 2026-08-14 補的契約(見 `set_status` 的長註解)。舊版快照只帶
@@ -2080,8 +2092,24 @@ class SessionCardStore(ApprovalCardMixin):
             ids = ids[:ids.index(before_id)]
         if before_seq is not None:
             ids = [i for i in ids if self.card_seq.get(i, 0) < before_seq]
-        more = len(ids) > max(1, limit)
-        ids = ids[-max(1, limit):]
+        if prose_limit:
+            # 工單 #79:額度只數對話卡,步驟卡附帶白送;`limit` 退居總卡
+            # 硬上限(防一條塞幾百張工具卡把回應撐爆)。從尾往前收,收滿
+            # prose_limit 則對話(或撞到硬上限)為止。
+            take = prose = 0
+            for cid in reversed(ids):
+                take += 1
+                if self._prose_card(cid):
+                    prose += 1
+                    if prose >= prose_limit:
+                        break
+                if take >= max(1, limit):
+                    break
+            more = len(ids) > take
+            ids = ids[-take:] if take else []
+        else:
+            more = len(ids) > max(1, limit)
+            ids = ids[-max(1, limit):]
         return {**({"older_cursor": ids[0] if more else None} if paged else {}),
                 "cards": [{**self.cards[i], "seq": self.card_seq.get(i)}
                           for i in ids if i in self.cards],
