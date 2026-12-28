@@ -171,9 +171,12 @@ class FsPathGateTests(unittest.TestCase):
             "界外路徑被拿去 realpath 了 —— 白名單還是排在檔案系統之後")
 
     def test_traversal_is_collapsed_lexically(self):
-        """`../` 穿越在詞法階段就收斂掉,不需要碰檔案系統才看得出來。"""
-        self.assertEqual(bridge._fs_lexical("~/../../etc/passwd"),
-                         "/etc/passwd")
+        """`../` 在詞法階段收斂；HOME 深度不是產品契約。"""
+        home = os.path.abspath(os.path.expanduser("~"))
+        self.assertEqual(bridge._fs_lexical("~/fixture/nested/../note.txt"),
+                         os.path.join(home, "fixture", "note.txt"))
+        self.assertEqual(bridge._fs_lexical("~/../fixture-peer.txt"),
+                         os.path.join(os.path.dirname(home), "fixture-peer.txt"))
         self.assertEqual(bridge._fs_lexical("/tmp/a/../b"), "/tmp/b")
 
     # ── (e) 解析後的權威那一道 ──
