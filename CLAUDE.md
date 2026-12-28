@@ -41,3 +41,17 @@
 - 正典分支：`main`。所有功能開發走獨立 `feat/*` 分支
 - 三方分工：app 碼歸 CC 線（`pocket-connect`/`pocketagent-usage` repo），bridge 歸這裡（Codex 線）
 - 絕不修改 Hermes gateway 內核（`hermes_cli` 官方套件本體），只准讀 `state.db`
+
+## 固定主機一律指伺服器,不准指 tunnel(2026-12-27,工單 #98)
+
+> 建立原因:Apple 網頁登入的固定主機 `connect.pocketone.app` 自 2026-11 起一直
+> 指著維護者個人 Mac 的 cloudflared tunnel,等於 prod 服務綁個人裝置、單點故障。
+> 12-27 在 #97 查案途中才發現,#98 整輪根除(DNS 切東京 Caddy→pocket-id 相容別名)。
+
+- **任何「固定主機」「公網回呼」「redirect_uri」類的新功能,目標一律是
+  id.pocketone.app(pocket-id,東京)或 relay 伺服器,絕不允許指向
+  cloudflared tunnel 或任何個人裝置。**
+- 個人裝置的 tunnel(如 `bridge.tsai.cash`)只准當維護者自己的 bridge 入口,
+  不准寫進任何出貨預設值、env 範例、安裝文件。
+- bridge 的 `APPLE_WEB_*` env(本機自營 web 流)已於 #102 自 plist 退役;
+  碼留著純為相容,新功能不要再往這條路加東西。
