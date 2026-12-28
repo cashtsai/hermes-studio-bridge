@@ -128,6 +128,40 @@ def _load_plugin():
     return api
 
 
+def _resolve_hermes_transcribe() -> Any:
+    """Return Hermes' ``transcribe_audio``, whichever module version ships it.
+
+    Hermes 1.x moved this function:
+
+        tools/transcription_tools.py  →  speech/transcription/transcriber.py
+
+    The signature is call-compatible with how we use it here — 0.22.x had
+    ``(file_path, model=None, source=None)`` and 1.0.8 has the same three plus a
+    keyword-only ``route`` — so a single positional argument works on both.
+
+    Resolved lazily, inside ``_profile_scope``, because importing it eagerly
+    would load the tool stack while ``hermes_cli.config`` may still be
+    initializing (see the note in Hermes' own ``tools/__init__.py``).
+    """
+    try:
+        from speech.transcription.transcriber import (  # Hermes >= 1.0
+            transcribe_audio as hermes_transcribe,
+        )
+    except ModuleNotFoundError as exc:
+        # Only fall back when the *new* module itself is absent. A
+        # ModuleNotFoundError raised from *inside* transcriber.py — a missing
+        # dependency, say — must not be swallowed: falling back then would hide
+        # the real cause behind a second, unrelated import error, which is
+        # exactly how this bug stayed invisible for a week.
+        missing = exc.name or ""
+        if missing != "speech" and not missing.startswith("speech."):
+            raise
+        from tools.transcription_tools import (  # Hermes <= 0.22.x
+            transcribe_audio as hermes_transcribe,
+        )
+    return hermes_transcribe
+
+
 def transcribe_audio(
     home: str | Path,
     file_path: str | Path,
@@ -138,7 +172,7 @@ def transcribe_audio(
     with _profile_scope(home):
         plugin = _load_plugin()
         plugin.ensure_stt_registered()
-        from tools.transcription_tools import transcribe_audio as hermes_transcribe
+        hermes_transcribe = _resolve_hermes_transcribe()
 
         language = _LOCALE_LANGUAGE.get(locale, "")
         prompt = _LOCALE_PROMPT.get(locale, "")

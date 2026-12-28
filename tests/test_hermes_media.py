@@ -4,6 +4,7 @@ from __future__ import annotations
 import _isolation  # noqa: F401  # 測試隔離閂(2026-08-15 事故防線,見 tests/_isolation.py)
 
 import asyncio
+import inspect
 import io
 import json
 import os
@@ -316,6 +317,91 @@ class TestOpenAIAudioTranscriptions(unittest.TestCase):
             capabilities = asyncio.run(bridge.capabilities(self._request()))
             self.assertNotIn("openai_audio_transcriptions",
                              capabilities["features"])
+
+
+class TestHermesTranscribeResolution(unittest.TestCase):
+    """Hermes 的 transcribe_audio 住在哪一個模組(2026-12-28,壞了七天才被發現)。
+
+    Hermes 1.x 把它搬家了:
+        tools/transcription_tools.py → speech/transcription/transcriber.py
+
+    **為什麼上面那些測試一個都沒擋住**:`TestBridgeHermesDelegation` 把整支
+    `hermes_media.transcribe_audio` mock 掉,所以函式體裡那行 import 從來沒被
+    執行過。那組測試驗的是「有沒有正確委派出去」,不是「被委派的對象
+    import 得到嗎」。這一類在**被 mock 的邊界之內**的毛病,只能靠直接驗
+    import 解析本身。
+    """
+
+    @staticmethod
+    def _import_hook(*, modules=None, raise_for=None):
+        """替身 __import__:指定模組回假物件、指定名字丟 ModuleNotFoundError。"""
+        modules = modules or {}
+        real = __import__
+
+        def _imp(name, globals=None, locals=None, fromlist=(), level=0):
+            if raise_for and name == raise_for[0]:
+                missing = raise_for[1]
+                raise ModuleNotFoundError(
+                    f"No module named {missing!r}", name=missing)
+            if name in modules:
+                return modules[name]
+            return real(name, globals, locals, fromlist, level)
+
+        return _imp
+
+    @staticmethod
+    def _fake(sentinel):
+        module = types.ModuleType("fake")
+        module.transcribe_audio = sentinel
+        return module
+
+    def test_prefers_the_hermes_1x_module(self):
+        new = self._fake(lambda *a, **k: "new")
+        old = self._fake(lambda *a, **k: "old")
+        hook = self._import_hook(modules={
+            "speech.transcription.transcriber": new,
+            "tools.transcription_tools": old,
+        })
+        with mock.patch("builtins.__import__", hook):
+            resolved = hermes_media._resolve_hermes_transcribe()
+        self.assertIs(resolved, new.transcribe_audio)
+
+    def test_falls_back_to_the_pre_1x_module(self):
+        old = self._fake(lambda *a, **k: "old")
+        hook = self._import_hook(
+            modules={"tools.transcription_tools": old},
+            raise_for=("speech.transcription.transcriber",
+                       "speech.transcription"),
+        )
+        with mock.patch("builtins.__import__", hook):
+            resolved = hermes_media._resolve_hermes_transcribe()
+        self.assertIs(resolved, old.transcribe_audio)
+
+    def test_does_not_swallow_a_failure_from_inside_the_new_module(self):
+        """transcriber.py 自己缺依賴時,要讓那個錯誤原樣冒出來。
+
+        吞掉它再退回舊路徑,等於把真正的原因藏在第二個不相干的 import 錯誤
+        後面 —— 這個 bug 能躲一個禮拜,靠的就是這種遮蔽。
+        """
+        old = self._fake(lambda *a, **k: "old")
+        hook = self._import_hook(
+            modules={"tools.transcription_tools": old},
+            raise_for=("speech.transcription.transcriber", "faster_whisper"),
+        )
+        with mock.patch("builtins.__import__", hook):
+            with self.assertRaises(ModuleNotFoundError) as raised:
+                hermes_media._resolve_hermes_transcribe()
+        self.assertEqual(raised.exception.name, "faster_whisper")
+
+    def test_resolves_against_the_hermes_actually_installed(self):
+        """不用替身,直接對這台機器上的 Hermes 解析一次。
+
+        這是唯一一條「如果 12-21 換版當天就有,就會當場紅」的測試。
+        """
+        resolved = hermes_media._resolve_hermes_transcribe()
+        self.assertTrue(callable(resolved))
+        # bridge 實際的呼叫方式是單一位置參數,驗它綁得起來。
+        inspect.signature(resolved).bind("/tmp/does-not-need-to-exist.m4a")
 
 
 if __name__ == "__main__":
