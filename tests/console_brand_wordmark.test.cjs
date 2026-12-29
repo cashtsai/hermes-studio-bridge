@@ -67,6 +67,19 @@ test('品牌列用字標圖檔,不用打出來的字', () => {
     '品牌列仍然有打出來的 Pocket 文字 —— 圖加了但舊的字沒刪,畫面會有兩個');
   // 「Console」是產品名,本來就該是字(跟營運中心的「營運中心」同一個位置)。
   assert.match(text, /Console/, '產品名 Console 不該一起被刪掉');
+
+  // 2026-12-29:機主指示「一致吧,不用特別有小圖示」。營運中心是「字標 + 產品名」
+  // 兩件,這裡跟齊。
+  //
+  // 驗「圖只有一張」而不是「字串裡沒有 icon-192」—— 後者第一版就被自己的
+  // **註解**咬到了(本檔的註解正好要解釋 icon-192 沒有退役,於是 doesNotMatch
+  // 永遠成立不了)。同一個坑今天踩第二次:註解是字串的一部分,對原始 markup 做
+  // 關鍵字比對,遲早會把說明文字當成畫面內容。要驗元素就驗元素。
+  const markup = block.replace(/<!--[\s\S]*?-->/g, ' ');
+  assert.equal((markup.match(/<img\b/g) || []).length, 1,
+    '品牌列的圖片不只一張 —— 小圖示又回來了');
+  assert.match(markup, /class="brand-mark"/, '唯一那張圖不是字標');
+  assert.doesNotMatch(markup, /brand-ico/, '品牌列又出現小圖示了');
 });
 
 test('字標圖檔在,而且是正本那一份', () => {
@@ -97,6 +110,11 @@ test('字標進了 service worker 的 precache 表,離線不會破圖', () => {
   const assets = sw.slice(sw.indexOf('const ASSETS'), sw.indexOf('.map(name =>'));
   assert.match(assets, new RegExp(`"${WORDMARK}"`),
     `${WORDMARK} 沒進 ASSETS —— 線上看起來一切正常,離線才會發現左上角是破圖`);
+  // 2026-12-29 品牌列不再引用 icon-192.png,但它**沒有退役** —— PWA 的安裝圖示
+  // 還在用。這條擋的是「品牌列不用了就順手從 precache 清掉」,那會讓離線安裝
+  // 的圖示變破圖,而且是在別的地方壞、很難回推到這次改動。
+  assert.match(assets, /"icon-192\.png"/,
+    'icon-192.png 被從 precache 移除了 —— 品牌列不用它,但 PWA 安裝圖示還在用');
 });
 
 // 反向對照:證明上面那幾條的「機制」本身是對的,而不是正則寫錯所以永遠通過。
