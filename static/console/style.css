@@ -174,8 +174,14 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);
 #app{display:flex;flex-direction:column;height:100vh;height:var(--app-height,100dvh);}
 
 /* 頂欄 */
-#topbar{display:flex;align-items:center;justify-content:space-between;
-  padding: max(10px,env(safe-area-inset-top)) max(16px,env(safe-area-inset-right)) 10px max(16px,env(safe-area-inset-left));
+/* 頂列高度對齊營運中心(admin.pocketone.app 的 .app-header):桌機 72px、窄螢幕 62px,
+   左右內距 26px / 16px。兩邊都是 box-sizing:border-box,所以這裡的 min-height
+   與那邊的 height 是同一個總高(含 1px 底線),不是差 20px 的內距。
+
+   用 min-height 而不是 height:760px 以下這一列會換行(#mode-nav 整排掉到第二行),
+   寫死 height 會把第二行壓出去。min-height 只抬下限,不擋長高。 */
+#topbar{display:flex;align-items:center;justify-content:space-between;min-height:72px;
+  padding: max(10px,env(safe-area-inset-top)) max(26px,env(safe-area-inset-right)) 10px max(26px,env(safe-area-inset-left));
   border-bottom:1px solid var(--line);background:var(--panel);flex:none;}
 .brand{font-weight:700;letter-spacing:.3px;}
 .brand-dim{color:var(--dim);font-weight:500;}
@@ -697,12 +703,17 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
    目標:在淺色(pocket)主題下讀起來清楚,且三個主題都成立。
    原則同 App:圓角 12/14、Pocket Red 只做 accent、灰階層次靠 panel/panel-2。 */
 
-/* 品牌列:放真正的 App icon,跟裝起來的 PWA 圖示同一顆 */
+/* 品牌列:字標 + 產品名兩件,跟營運中心一致。
+   2026-12-29 拿掉原本字標左邊那顆 22px App icon(機主指示「不用特別有小圖示」)。
+   `.brand-ico` 的規則一併移除 —— 留著一條沒人用的 class 只會讓下一個人以為還在用。
+   icon-192.png 檔案本身沒退役:PWA 安裝圖示還在用,仍留在 sw.js precache 表。 */
 .brand{display:flex;align-items:center;gap:9px;font-weight:700;letter-spacing:.2px;}
-.brand-ico{border-radius:6px;display:block;flex:none;}
 /* 字標走正本圖檔,不走系統字體。object-fit:contain 保比例(跟營運中心同一招)——
-   2446×592 的圖塞進固定高度,少了它就會被壓扁。 */
-.brand-mark{height:22px;width:auto;display:block;flex:none;object-fit:contain;}
+   2446×592 的圖塞進固定高度,少了它就會被壓扁。
+   高度 27px 是算出來的,不是湊的:營運中心把字標放進 112×36 的框配 object-fit:contain,
+   寬度先滿 → 實際畫出來是 112×27.1。這裡直接給 27px 高,寬度自己長到 ≈112px,
+   兩邊畫面上的字標就是同一個大小。 */
+.brand-mark{height:27px;width:auto;display:block;flex:none;object-fit:contain;}
 
 /* 主題切換鈕 */
 .theme-btn{font-size:16px;line-height:1;padding:3px 7px;border-radius:var(--field-radius);}
@@ -784,7 +795,13 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 .work-state{font-size:13px;line-height:1.6;text-align:end;white-space:nowrap;}
 .work-state small{display:block;font-variant-numeric:tabular-nums;}
 @media(max-width:760px){
-  #topbar{flex-wrap:wrap;gap:2px 8px;padding-inline:max(10px,env(safe-area-inset-left)) max(10px,env(safe-area-inset-right));}
+  /* 窄螢幕一樣對齊營運中心:62px 高、左右 16px。
+     這一列在這個斷點會換行(#mode-nav 整排掉到下一行),所以仍然是 min-height。
+     註:營運中心的斷點是 600px、這裡是 760px —— 刻意不為了對齊而多開一個斷點,
+     那會讓 600–760px 之間出現一段兩邊都不像的尺寸。 */
+  #topbar{flex-wrap:wrap;gap:2px 8px;min-height:62px;
+    padding-inline:max(16px,env(safe-area-inset-left)) max(16px,env(safe-area-inset-right));}
+  .brand-mark{height:22px;}
   #mode-nav{order:5;flex:1 0 100%;}
   .mode-btn{min-height:44px;padding-inline:10px;}
   #usage{display:none;}
@@ -1195,10 +1212,16 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
    (載入順序在本檔之後)與檔內 @media 的同名規則,層次才可預測。 */
 
 /* ── A 本色精修(pocket):骨架不動,動密度與層級。
-      簽名:窄 topbar+2px 品牌簽名線、卡片去框線改柔影分層、
-      user 卡=Ink 底白字、accent 更克制(mode 鈕改 accentSurface)。 ── */
-html[data-theme="pocket"] #topbar{position:relative;
-  padding-top:max(7px,env(safe-area-inset-top));padding-bottom:7px;}
+      簽名:2px 品牌簽名線、卡片去框線改柔影分層、
+      user 卡=Ink 底白字、accent 更克制(mode 鈕改 accentSurface)。
+
+      2026-12-29:簽名原本還包含「窄 topbar」(padding 7px)。機主要求頂列高度
+      與營運中心一致,#topbar 改用 min-height:72px/62px 之後,那兩行 padding
+      就再也影響不到高度了 —— 一條**沒有作用卻還寫在那裡**的規則比沒有更糟,
+      它會讓下一個人以為這個主題的頂列比較窄、然後花時間找為什麼不是。
+      所以把它刪掉並把這段簽名說明一起改掉,不留下會騙人的註解。
+      2px 簽名線保留,它不影響高度。 ── */
+html[data-theme="pocket"] #topbar{position:relative;}
 html[data-theme="pocket"] #topbar::before{content:"";position:absolute;
   inset:0 0 auto 0;height:2px;background:var(--accent);}
 html[data-theme="pocket"] .mode-btn.active{background:var(--surface-selected);

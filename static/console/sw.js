@@ -1,6 +1,6 @@
 // The same /console URL can return a private login challenge or a workbench.
 // Never cache navigations (including query strings), even for offline launch.
-const SHELL = "pocket-console-shell-v35";   // v35:品牌字標改用正本圖檔(見下方 wordmark-red.png)
+const SHELL = "pocket-console-shell-v36";   // v36:頂列高度對齊營運中心、拿掉小圖示(style.css 有改)
 const ASSETS = ["style.css", "interaction.css", "JetBrainsMono-Regular.woff2", "JetBrainsMono-SemiBold.woff2",
   "sse.js", "md.js", "app.js", "report-reader.js", "transcript.js", "filebrowser.js", "changes.js",
   // wordmark-red.png 是左上角的品牌字標。**非進 precache 不可**:它不是裝飾,

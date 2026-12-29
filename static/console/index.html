@@ -20,11 +20,15 @@
 <div id="app">
   <header id="topbar">
     <div class="brand">
-      <img class="brand-ico" src="/console/static/icon-192.png" alt="" width="22" height="22">
       <!-- 「Pocket」這六個字母是鎖定的品牌字標,必須用正本圖檔,不能用系統字體打出來。
            正本與營運中心(admin.pocketone.app)用的是同一份檔案,sha256 相同。
-           width/height 照 2446×592 的真實比例(4.13)給,避免版面跳動;實際尺寸由 CSS 控。 -->
-      <img class="brand-mark" src="/console/static/wordmark-red.png" alt="Pocket" width="91" height="22">
+           width/height 照 2446×592 的真實比例(4.13)給,避免版面跳動;實際尺寸由 CSS 控。
+
+           2026-12-29:原本字標左邊還有一顆 22px 的 App icon,機主指示「一致吧,
+           不用特別有小圖示」—— 營運中心是「字標 + 產品名」兩件,這裡跟齊。
+           icon-192.png 本身沒有退役:PWA 安裝圖示(manifest)仍然在用它,
+           所以它還留在 sw.js 的 precache 表裡,不要順手一起拿掉。 -->
+      <img class="brand-mark" src="/console/static/wordmark-red.png" alt="Pocket" width="112" height="27">
       <span class="brand-dim">Console</span>
     </div>
     <nav id="mode-nav">
