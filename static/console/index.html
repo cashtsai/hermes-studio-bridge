@@ -21,7 +21,11 @@
   <header id="topbar">
     <div class="brand">
       <img class="brand-ico" src="/console/static/icon-192.png" alt="" width="22" height="22">
-      <span>Pocket <span class="brand-dim">Console</span></span>
+      <!-- 「Pocket」這六個字母是鎖定的品牌字標,必須用正本圖檔,不能用系統字體打出來。
+           正本與營運中心(admin.pocketone.app)用的是同一份檔案,sha256 相同。
+           width/height 照 2446×592 的真實比例(4.13)給,避免版面跳動;實際尺寸由 CSS 控。 -->
+      <img class="brand-mark" src="/console/static/wordmark-red.png" alt="Pocket" width="91" height="22">
+      <span class="brand-dim">Console</span>
     </div>
     <nav id="mode-nav">
       <button class="mode-btn active" data-mode="agents">Agents</button>
