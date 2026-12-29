@@ -700,6 +700,9 @@ body[data-console-access="remote"] [data-mode="memory"]{display:none;}
 /* 品牌列:放真正的 App icon,跟裝起來的 PWA 圖示同一顆 */
 .brand{display:flex;align-items:center;gap:9px;font-weight:700;letter-spacing:.2px;}
 .brand-ico{border-radius:6px;display:block;flex:none;}
+/* 字標走正本圖檔,不走系統字體。object-fit:contain 保比例(跟營運中心同一招)——
+   2446×592 的圖塞進固定高度,少了它就會被壓扁。 */
+.brand-mark{height:22px;width:auto;display:block;flex:none;object-fit:contain;}
 
 /* 主題切換鈕 */
 .theme-btn{font-size:16px;line-height:1;padding:3px 7px;border-radius:var(--field-radius);}

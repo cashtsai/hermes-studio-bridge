@@ -1,9 +1,13 @@
 // The same /console URL can return a private login challenge or a workbench.
 // Never cache navigations (including query strings), even for offline launch.
-const SHELL = "pocket-console-shell-v34";   // v34:圖表/數學式改「用過就留著」
+const SHELL = "pocket-console-shell-v35";   // v35:品牌字標改用正本圖檔(見下方 wordmark-red.png)
 const ASSETS = ["style.css", "interaction.css", "JetBrainsMono-Regular.woff2", "JetBrainsMono-SemiBold.woff2",
   "sse.js", "md.js", "app.js", "report-reader.js", "transcript.js", "filebrowser.js", "changes.js",
-  "terminal.js", "memory.js", "ops.js", "icon-192.png",
+  // wordmark-red.png 是左上角的品牌字標。**非進 precache 不可**:它不是裝飾,
+  // 是品牌本身,離線時掉成破圖比沒有更糟。而版號必須同時跳 —— style.css 也在
+  // 這張表裡,`addAll` 的 fetch 會走 HTTP 快取,版號不動就可能拿到舊的那份 CSS,
+  // 結果是「圖換了、排版規則沒換」,而且沒有任何徵兆。
+  "terminal.js", "memory.js", "ops.js", "icon-192.png", "wordmark-red.png",
   // 語法上色是惰性載入的,但**離線時**更需要它已經在快取裡 —— 斷網當下才
   // 第一次去拉 127 KB 必然失敗,程式碼就只剩純文字。
   "highlight.min.js"].map(name => "/console/static/" + name);
