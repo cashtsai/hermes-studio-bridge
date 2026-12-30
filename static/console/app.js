@@ -51,10 +51,18 @@ function applyReadState(id, cursor) {
   a.readSeq = Math.max(a.readSeq, Number(cursor.last_read_seq) || 0);
   a.readAt = Math.max(a.readAt, activityTime(cursor.last_read_ts));
   if (cursor.version < (a.snapshotVersion || 0)) return;
+  const next = cursor.incoming_seq > 0 ?
+    {seq:cursor.incoming_seq, at:activityTime(cursor.incoming_ts)} : null;
+  if (cursor.version > (a.snapshotVersion || 0)) {
+    // #122:version 前進 → 伺服器重算過的 incoming 是權威值,必須允許「下修」。
+    // max-only 會讓 live 收到的去重雙胞胎 message.upsert 把 incoming 抬到卡片流
+    // 上看不到的 ts,之後任何已讀回報都收不回來 = 未讀永遠清不掉。
+    a.incoming = next;
+  } else if (next && (!a.incoming || next.at > a.incoming.at ||
+      (next.at === a.incoming.at && next.seq > a.incoming.seq))) {
+    a.incoming = next;  // 同 version 重送:維持只進不退,避免並發快照互相打架
+  }
   a.snapshotVersion = cursor.version;
-  const next = {seq:cursor.incoming_seq, at:activityTime(cursor.incoming_ts)};
-  if (next.seq > 0 && (!a.incoming || next.at > a.incoming.at ||
-      (next.at === a.incoming.at && next.seq > a.incoming.seq))) a.incoming = next;
 }
 function unreadMark(s) {
   return sessionUnread(s) ? '<span class="unread-mark">未讀</span>' : "";
