@@ -727,14 +727,17 @@ class TestRestartSelfHeal(CC2Base):
         with open(self.state, encoding="utf-8") as f:
             blob = json.load(f)
         self.assertEqual(blob["sessions"]["sd"]["in_flight"], "長工")
-        # 重啟後:說明卡出現,而且明說會自動接回(resume 自癒)
+        # 重啟後(ops #127):可 resume → 合成接續指令排回隊頭 + 說明卡,
+        # 等 startup 的 kick_restored_queues() 放行自動續跑。
         cc_sdk.reset_registry_for_tests()
         s2 = cc_sdk.registry().get("sd")
+        self.assertEqual(len(s2.queue), 1)
+        self.assertEqual(s2.queue[0][2], cc_sdk._AUTO_RESUME_CLIENT_ID)
+        self.assertIn("長工", s2.queue[0][0])
         joined = "\n".join(str((c.get("body") or {}).get("text") or "")
                            for c in s2.digest.store.cards.values())
-        self.assertIn("被中斷", joined)
-        self.assertIn("自動接回", joined)
-        self.assertNotIn("自動重送", joined)    # 絕不自動重跑那一輪
+        self.assertIn("自動接續", joined)
+        self.assertNotIn("被中斷", joined)      # 不再只出錯誤卡等人工重送
 
     def test_last_event_at_survives_restart(self):
         """§4.5 缺口 c:last_event_at 不落地的話,重啟後 app 列表排序鍵
@@ -939,6 +942,130 @@ class TestHeldElsewhereQueue(CC2Base):
                           if c["role"] == "system"
                           and "排隊" in c["body"].get("text", "")],
                          "busy 排隊不出 held 說明卡")
+
+
+# ──────────────────── 重啟自動接續(ops #127)────────────────────
+
+
+class TestRestartAutoResume(CC2Base):
+    """bridge 重啟中斷的回合要自動續跑(機主拍板「重啟後續跑是常識」)。
+
+    做法:load() 把中斷的 in_flight 合成**隱藏的**接續指令排回隊頭,
+    startup 的 kick_restored_queues() 放行;被別行程持有走 #126 waiter。
+    不可 resume(沒 sdk_session_id)才退回原本的「被中斷」錯誤卡。
+    """
+
+    def _interrupted(self, name, sid="sdk-ar-1", queue=None):
+        reg = cc_sdk.registry()
+        s = reg.ensure(name, workdir=_TMP)
+        s.sdk_session_id = sid
+        s.busy = True                    # save() 只在 busy 時落 in_flight
+        s.in_flight_prompt = "做到一半的部署工作"
+        if queue:
+            s.queue = list(queue)
+        reg.save()
+        cc_sdk.reset_registry_for_tests()
+        return cc_sdk.registry().get(name)
+
+    def test_interrupted_resumable_queues_hidden_continuation(self):
+        s2 = self._interrupted("ar1", queue=[("排隊的後續", [], "cid1")])
+        # 合成接續指令在隊頭,原排隊項目在後 —— 順序不倒置
+        self.assertEqual(len(s2.queue), 2)
+        synth = s2.queue[0]
+        self.assertEqual(synth[2], cc_sdk._AUTO_RESUME_CLIENT_ID)
+        self.assertTrue(synth[0].startswith(cc_sdk._AUTO_RESUME_PREFIX))
+        self.assertIn("做到一半的部署工作", synth[0])
+        self.assertIn("不要重做", synth[0], "要叫模型先確認進度,不是盲目重跑")
+        self.assertEqual(s2.queue[1][0], "排隊的後續")
+        # 說明卡是 notice 不是錯誤
+        joined = "\n".join(str((c.get("body") or {}).get("text") or "")
+                           for c in s2.digest.store.cards.values())
+        self.assertIn("自動接續", joined)
+        self.assertNotIn("被中斷", joined)
+
+        async def run():
+            FakeClient.batches = [
+                [FakeAssistantMessage([FakeTextBlock("查進度,續跑")],
+                                      session_id="sdk-ar-1"),
+                 FakeResultMessage(session_id="sdk-ar-1")],
+                [FakeResultMessage(session_id="sdk-ar-1")]]
+            with patch.object(cc_sdk, "_live_session_ids",
+                              return_value=set()), \
+                 patch.object(cc_sdk, "_RC_WAIT_POLL_S", 0.05):
+                cc_sdk.registry().kick_restored_queues()
+                await _drain(s2)
+        asyncio.run(run())
+        # 兩則都送入:先合成接續,後原排隊;以原 id resume
+        sent = [q for inst in FakeClient.instances for q in inst.queries]
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(sent[0].startswith(cc_sdk._AUTO_RESUME_PREFIX))
+        self.assertEqual(sent[1], "排隊的後續")
+        self.assertEqual(FakeClient.instances[0].options.resume, "sdk-ar-1")
+        # 合成指令**不出 user 卡**(機主拍板 app 不顯示那句)
+        users = [str(c["body"].get("text") or "")
+                 for c in s2.digest.store.cards.values()
+                 if c["role"] == "user"]
+        self.assertEqual(users, ["排隊的後續"])
+
+    def test_autoresume_prompt_not_nested_on_double_restart(self):
+        """自動接續那輪又被重啟斷掉:原樣再排,不套娃。"""
+        synth_once = (cc_sdk._AUTO_RESUME_PREFIX
+                      + " 上一輪執行中被 bridge 重啟中斷,原輸入:「x」。")
+        reg = cc_sdk.registry()
+        s = reg.ensure("ar2", workdir=_TMP)
+        s.sdk_session_id = "sdk-ar-2"
+        s.busy = True
+        s.in_flight_prompt = synth_once
+        reg.save()
+        cc_sdk.reset_registry_for_tests()
+        s2 = cc_sdk.registry().get("ar2")
+        self.assertEqual(s2.queue[0][0], synth_once)
+        self.assertEqual(
+            s2.queue[0][0].count(cc_sdk._AUTO_RESUME_PREFIX), 1)
+
+    def test_not_resumable_keeps_error_card(self):
+        """沒有 sdk_session_id = 沒原對話可接,維持明確的「被中斷」卡。"""
+        s2 = self._interrupted("ar3", sid="")
+        self.assertEqual(s2.queue, [])
+        joined = "\n".join(str((c.get("body") or {}).get("text") or "")
+                           for c in s2.digest.store.cards.values())
+        self.assertIn("被中斷", joined)
+
+    def test_flag_off_keeps_error_card(self):
+        """POCKET_CC2_AUTO_RESUME=0 逃生口:退回舊行為。"""
+        with patch.object(cc_sdk, "_AUTO_RESUME", False):
+            s2 = self._interrupted("ar4")
+        self.assertEqual(s2.queue, [])
+        joined = "\n".join(str((c.get("body") or {}).get("text") or "")
+                           for c in s2.digest.store.cards.values())
+        self.assertIn("被中斷", joined)
+
+    def test_kick_waits_for_holder_then_runs(self):
+        """startup 時被別行程持有:不腰斬,走 #126 waiter 等接管再續跑。"""
+        s2 = self._interrupted("ar5", sid="sdk-ar-5")
+
+        async def fake_reclaim(quiet=False):
+            return False
+
+        s2._try_reclaim_from_rc = fake_reclaim
+        held = {"on": True}
+
+        async def run():
+            FakeClient.batches = [[FakeResultMessage(session_id="sdk-ar-5")]]
+            with patch.object(cc_sdk, "_live_session_ids",
+                              side_effect=lambda: {"sdk-ar-5"} if held["on"]
+                              else set()), \
+                 patch.object(cc_sdk, "_RC_WAIT_POLL_S", 0.05):
+                cc_sdk.registry().kick_restored_queues()
+                await asyncio.sleep(0.12)
+                self.assertFalse(s2.busy, "持有者還在就不准開跑")
+                self.assertEqual(len(s2.queue), 1)
+                held["on"] = False       # 持有者退場
+                await _drain(s2)
+        asyncio.run(run())
+        sent = [q for inst in FakeClient.instances for q in inst.queries]
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(sent[0].startswith(cc_sdk._AUTO_RESUME_PREFIX))
 
 
 # ───────────────────────── 歷史種子(gap #1)─────────────────────────

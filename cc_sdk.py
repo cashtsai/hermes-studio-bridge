@@ -300,6 +300,12 @@ _RC_IDLE_GRACE_S = float(os.environ.get("POCKET_CC2_RC_IDLE_GRACE", "") or 10)
 # RC 行程空轉,太疏使用者等愈久才放行;10s 配 _RC_IDLE_GRACE_S=10,
 # RC 收尾後最慢 ~20s 內接管放行。
 _RC_WAIT_POLL_S = float(os.environ.get("POCKET_CC2_HELD_WAIT_POLL", "") or 10)
+# 重啟自動接續(ops #127,機主拍板「重啟後續跑是常識」):bridge 重啟中斷
+# 的回合,load() 以**隱藏的**接續指令排回隊頭,startup 後自動放行續跑。
+# client_id 哨兵 = 這則是合成的:不出 user 卡、不進 canonical 鏡射。
+_AUTO_RESUME = str(os.environ.get("POCKET_CC2_AUTO_RESUME", "1")).strip() != "0"
+_AUTO_RESUME_CLIENT_ID = "__cc2_auto_resume__"
+_AUTO_RESUME_PREFIX = "[bridge 重啟,自動接續]"
 _RC_HANDBACK_HOLD_WAIT_S = 0.5   # 歸還時等自己的持有登記消失的單步間隔
 _RC_CLI = os.path.expanduser(os.environ.get("POCKET_CC2_RC_CLI", "")
                              or "~/.local/bin/claude")
@@ -1511,7 +1517,11 @@ class CCSdkSession:
         self.registry.save()
         turn_id = f"turn-cc2-{uuid.uuid4().hex[:10]}"
         self.digest.turn_begin(turn_id)
-        self.digest.user_card(text, attachments=attachments, client_id=client_id)
+        if client_id != _AUTO_RESUME_CLIENT_ID:
+            self.digest.user_card(text, attachments=attachments,
+                                  client_id=client_id)
+        # 合成的重啟接續指令(ops #127)不出 user 卡:機主拍板 app 不顯示
+        # 那句;卡省了,canonical 鏡射也跟著省(鏡射掛在卡上)。
         for attempt in (0, 1):
             try:
                 client = await self._ensure_client()
@@ -2469,12 +2479,31 @@ class CCSdkRegistry:
             except (TypeError, ValueError):
                 pass
             unfinished = str(row.get("in_flight") or "").strip()
-            if unfinished:
-                # 明確狀態,不無聲吞掉(2026-12-21 P2 拍板:接受重啟斷
-                # in-flight 回合,靠 resume 自癒)。有 sdk_session_id 就明說
-                # 「下一則輸入會自動接回原對話」—— 那是 _ensure_client 的
-                # lazy resume,使用者不必做任何事;被中斷那一輪的**工作**
-                # 不自動重送(工具副作用可能已執行一半,替使用者重跑是危險的)。
+            if unfinished and sess.sdk_session_id and _AUTO_RESUME \
+                    and not sess.archived:
+                # 重啟自動接續(ops #127,機主拍板:「重啟後續跑是常識」)。
+                # 2026-12-21 P2 原拍板「不自動重送」是怕盲目重跑一半的副作用;
+                # 改法不是重送原文,而是合成一則**隱藏的**接續指令(叫模型先
+                # 確認進度、已完成的不重做),排回隊頭,startup 的
+                # kick_restored_queues() 放行 —— 被別行程持有就走 #126 的
+                # waiter 排隊等接管,語意一致。
+                if unfinished.startswith(_AUTO_RESUME_PREFIX):
+                    synth = unfinished   # 自動接續的那輪又被斷:原樣再排,不套娃
+                else:
+                    synth = (_AUTO_RESUME_PREFIX + " 上一輪執行中被 bridge 重啟"
+                             "中斷,原輸入:「" + unfinished[:400]
+                             + ("…」" if len(unfinished) > 400 else "」")
+                             + "。請先確認剛才進行到哪(已完成的步驟不要重做),"
+                             "接著把這一輪安全地完成。")
+                sess.queue.insert(0, (synth, [], _AUTO_RESUME_CLIENT_ID))
+                sess.digest.queue_depth = len(sess.queue)
+                sess.digest.notice_card("bridge 重啟,自動接續上一輪。")
+                _log("cc2_restart_auto_resume_queued", session=name,
+                     depth=len(sess.queue))
+            elif unfinished:
+                # 不可 resume(沒有 sdk_session_id)或旗標關閉:退回明確狀態,
+                # 不無聲吞掉(2026-12-21 P2)。工具副作用可能已執行一半,
+                # 沒有原對話可接時替使用者重跑是危險的。
                 tail = ("對話歷史已保留,下一則輸入會自動接回原對話;"
                         "被中斷那一輪需要的話請重送。"
                         if sess.sdk_session_id else "需要的話請重送。")
@@ -2484,6 +2513,22 @@ class CCSdkRegistry:
                     + " " + tail)
                 _log("cc2_restart_interrupted", session=name,
                      resumable=bool(sess.sdk_session_id))
+
+    def kick_restored_queues(self) -> None:
+        """startup 後放行重啟還原的佇列(ops #127)。
+
+        原本還原的佇列要等**下一則輸入**才放行(submit 的 restart-queue
+        分支)—— 自動接續的合成指令也排在佇列裡,不 kick 就永遠不跑。
+        直接對每條有佇列的 session 掛 #126 的 waiter:沒人持有立即放行,
+        被別行程持有就排隊等接管 —— 同一套判準,絕不腰斬對方回合。
+        需要跑在事件圈上(waiter 是 task),由 bridge 的 startup hook 呼叫。
+        """
+        for sess in list(self.sessions.values()):
+            if (sess.queue and not sess.archived and not sess.busy
+                    and (sess._task is None or sess._task.done())):
+                _log("cc2_restored_queue_kicked", session=sess.name,
+                     depth=len(sess.queue))
+                sess._ensure_rc_wait()
 
     def save(self) -> None:
         """原子落地(tmp+rename);失敗只記 log —— resume id 掉了下次全新
