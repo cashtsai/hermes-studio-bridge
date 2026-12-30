@@ -791,6 +791,156 @@ class TestRestartSelfHeal(CC2Base):
         self.assertEqual(sent, ["重啟前排的", "重啟後的新輸入"])
 
 
+# ──────────────────── 被別行程持有 → 排隊等接管(ops #126)────────────────────
+
+_HELD_SID = "99999999-8888-7777-6666-555555555555"
+
+
+class TestHeldElsewhereQueue(CC2Base):
+    """被 RC/終端機持有時,輸入要**排隊自動放行**,不是錯誤卡(ops #126)。
+
+    修前行為:submit → _ensure_client 防線 → RuntimeError → 訊息變錯誤卡,
+    使用者得手動重試到對方忙完(12-30 當天 21 次 held、34 次 turn_error)。
+    防線不拆(無檔案鎖,雙寫入者=transcript 分岔),改待遇。
+    """
+
+    def _held_session(self, name):
+        sess = cc_sdk.registry().ensure(name, workdir=_TMP)
+        sess.sdk_session_id = _HELD_SID
+        return sess
+
+    def test_held_submit_parks_and_notices_once(self):
+        """held → queued+held_elsewhere、排隊即落地、說明卡 10 分鐘最多一張。"""
+        async def run():
+            sess = self._held_session("hq1")
+            reclaim_calls = []
+
+            async def fake_reclaim(quiet=False):
+                reclaim_calls.append(quiet)
+                return False        # RC 一直在忙,收不回
+
+            sess._try_reclaim_from_rc = fake_reclaim
+            with patch.object(cc_sdk, "_live_session_ids",
+                              return_value={_HELD_SID}), \
+                 patch.object(cc_sdk, "_RC_WAIT_POLL_S", 0.05):
+                r1 = await sess.submit("第一則")
+                self.assertEqual(r1, {"delivery": "queued", "queued": True,
+                                      "queue_depth": 1,
+                                      "held_elsewhere": True})
+                r2 = await sess.submit("第二則")
+                self.assertTrue(r2["held_elsewhere"])
+                self.assertEqual(r2["queue_depth"], 2)
+                # waiter 存在且只有一顆
+                self.assertIsNotNone(sess._rc_wait_task)
+                self.assertFalse(sess._rc_wait_task.done())
+                # 排隊即落地:bridge 這時重啟,兩則都要還在
+                with open(self.state, encoding="utf-8") as f:
+                    blob = json.load(f)
+                self.assertEqual(
+                    [q["text"] for q in blob["sessions"]["hq1"]["queued"]],
+                    ["第一則", "第二則"])
+                # 讓 waiter 至少輪詢一圈(quiet=True)
+                await asyncio.sleep(0.15)
+                self.assertIn(True, reclaim_calls)
+                # 收掉 waiter 再出 patch 範圍:否則它會拿真的
+                # _live_session_ids 繼續輪詢(測試不碰真 ~/.claude)。
+                sess._rc_wait_task.cancel()
+                await asyncio.sleep(0)
+            return sess
+
+        sess = asyncio.run(run())
+        cards = [sess.digest.store.cards[i] for i in sess.digest.store.order]
+        notices = [c for c in cards
+                   if c["role"] == "system" and "排隊" in c["body"]["text"]]
+        self.assertEqual(len(notices), 1, "10 分鐘內只准一張說明卡")
+        self.assertEqual(notices[0]["kind"], "text")
+        # 說明卡不是錯誤:不准把 session 畫紅
+        self.assertNotIn("⚠️", notices[0]["body"]["text"])
+
+    def test_waiter_releases_when_holder_exits(self):
+        """持有者消失(終端機退出/handback 清場)→ waiter 自動放行隊頭。"""
+        async def run():
+            sess = self._held_session("hq2")
+            held = {"on": True}
+
+            async def fake_reclaim(quiet=False):
+                return False
+
+            sess._try_reclaim_from_rc = fake_reclaim
+            FakeClient.batches = [[FakeResultMessage(session_id=_HELD_SID)],
+                                  [FakeResultMessage(session_id=_HELD_SID)]]
+            with patch.object(cc_sdk, "_live_session_ids",
+                              side_effect=lambda: {_HELD_SID} if held["on"]
+                              else set()), \
+                 patch.object(cc_sdk, "_RC_WAIT_POLL_S", 0.05):
+                r = await sess.submit("排隊的一")
+                self.assertTrue(r["held_elsewhere"])
+                await sess.submit("排隊的二")
+                held["on"] = False          # 持有者退場
+                await _drain(sess)
+            return sess
+
+        sess = asyncio.run(run())
+        sent = [q for inst in FakeClient.instances for q in inst.queries]
+        self.assertEqual(sent, ["排隊的一", "排隊的二"],
+                         "放行後要照順序全數送入")
+        self.assertEqual(sess.queue, [])
+        self.assertIsNone(sess._rc_wait_task, "waiter 收工要清場")
+
+    def test_waiter_releases_when_rc_reclaimable(self):
+        """RC 行程還在但已閒置 → _try_reclaim_from_rc 成功 → 立即放行。"""
+        async def run():
+            sess = self._held_session("hq3")
+
+            async def fake_reclaim(quiet=False):
+                return True         # RC 閒置,收回成功
+
+            sess._try_reclaim_from_rc = fake_reclaim
+            FakeClient.batches = [[FakeResultMessage(session_id=_HELD_SID)]]
+            with patch.object(cc_sdk, "_live_session_ids",
+                              return_value={_HELD_SID}), \
+                 patch.object(cc_sdk, "_RC_WAIT_POLL_S", 0.05):
+                r = await sess.submit("等接管的")
+                self.assertTrue(r["held_elsewhere"])
+                await _drain(sess)
+            return sess
+
+        sess = asyncio.run(run())
+        sent = [q for inst in FakeClient.instances for q in inst.queries]
+        self.assertEqual(sent, ["等接管的"])
+        self.assertEqual(sess.queue, [])
+
+    def test_busy_queue_still_wins_over_held(self):
+        """回合進行中的排隊語意不變:busy 分支先於 held 分支,
+        不出 held_elsewhere、不出說明卡(對方是自己,不是別人)。"""
+        async def run():
+            sess = cc_sdk.registry().ensure("hq4", workdir=_TMP)
+            gate = asyncio.Event()
+            FakeClient.gate = gate
+            FakeClient.batches = [[FakeResultMessage(session_id=_HELD_SID)],
+                                  [FakeResultMessage(session_id=_HELD_SID)]]
+            await sess.submit("開跑")
+            for _ in range(200):
+                if sess.busy:
+                    break
+                await asyncio.sleep(0.005)
+            with patch.object(cc_sdk, "_live_session_ids",
+                              return_value={_HELD_SID}):
+                r = await sess.submit("忙碌中排的")
+            self.assertTrue(r["queued"])
+            self.assertNotIn("held_elsewhere", r)
+            gate.set()
+            await _drain(sess)
+            return sess
+
+        sess = asyncio.run(run())
+        cards = [sess.digest.store.cards[i] for i in sess.digest.store.order]
+        self.assertFalse([c for c in cards
+                          if c["role"] == "system"
+                          and "排隊" in c["body"].get("text", "")],
+                         "busy 排隊不出 held 說明卡")
+
+
 # ───────────────────────── 歷史種子(gap #1)─────────────────────────
 
 _COMPACT_SUMMARY_TEXT = (

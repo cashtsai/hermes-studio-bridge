@@ -296,6 +296,10 @@ def _live_session_ids() -> set:
 _RC_AUTOSWAP = str(os.environ.get("POCKET_CC2_RC_AUTOSWAP", "1")).strip() != "0"
 _RC_HANDBACK_DELAY_S = float(os.environ.get("POCKET_CC2_RC_HANDBACK_DELAY", "") or 180)
 _RC_IDLE_GRACE_S = float(os.environ.get("POCKET_CC2_RC_IDLE_GRACE", "") or 10)
+# 被別行程持有時的「排隊等接管」輪詢間隔(ops #126):太密會對著忙碌中的
+# RC 行程空轉,太疏使用者等愈久才放行;10s 配 _RC_IDLE_GRACE_S=10,
+# RC 收尾後最慢 ~20s 內接管放行。
+_RC_WAIT_POLL_S = float(os.environ.get("POCKET_CC2_HELD_WAIT_POLL", "") or 10)
 _RC_HANDBACK_HOLD_WAIT_S = 0.5   # 歸還時等自己的持有登記消失的單步間隔
 _RC_CLI = os.path.expanduser(os.environ.get("POCKET_CC2_RC_CLI", "")
                              or "~/.local/bin/claude")
@@ -1067,6 +1071,14 @@ class CC2Digest(carddigest.ApprovalCardMixin):
              "is_error": bool(is_error), "origin": "cc2.tool"}))
         self.last_event_at = time.time()
 
+    def notice_card(self, text: str):
+        """非錯誤的系統說明卡(ops #126:排隊等接管的說明)。
+        與 error_card 同形(system/text),但不過 error 分類、不碰
+        usage_limit —— 「在排隊」不是錯誤,不准把 session 畫成紅的。"""
+        self.store.upsert_card(carddigest.make_card(
+            self._next_id("n"), self.store.turn_id, "system", "text",
+            {"text": str(text), "fallback_text": str(text)}))
+
     def error_card(self, text: str, meta: dict | None = None):
         # usage_limit 分類(t3code):CC SDK 的限額文案長
         # "Claude AI usage limit reached|<reset epoch>" —— error_card_body
@@ -1128,6 +1140,8 @@ class CCSdkSession:
         # 若還活著,下一則輸入的收回邏輯會重新偵測到它,不需要記憶)。
         self._rc_reclaimed = False          # 這輪持有權是從 RC 手上收回的
         self._rc_handback_task = None       # 延遲歸還的 asyncio task
+        self._rc_wait_task = None           # held-elsewhere 排隊等接管的 waiter(#126)
+        self._held_notice_at = 0.0          # 上次出「排隊中」說明卡的時刻(防洗版)
         # 建立時可釘的其他 SDK 選項(tmux 那邊有一整個 pin 目錄,cc2 原本
         # 只有 workdir/permission_mode)。只收白名單內的鍵 —— 這份 dict 會
         # 落進 state 檔,不能讓任意鍵直通 ClaudeAgentOptions 建構子。
@@ -1344,6 +1358,30 @@ class CCSdkSession:
             _log("cc2_input_queued", session=self.name, depth=len(self.queue))
             return {"delivery": "queued", "queued": True,
                     "queue_depth": len(self.queue)}
+        if self._held_elsewhere_now():
+            # 被別的 claude 行程持有(RC 線在作業/終端機接走)(ops #126)。
+            # 原本這裡會一路走進 _ensure_client 的防線 → RuntimeError →
+            # 訊息變錯誤卡,使用者只能手動重試到對方忙完(12-30 當天 21 次,
+            # 機主原話「操作起來真的很煩」)。防線本身不能拆(無檔案鎖,
+            # 雙寫入者 = transcript 分岔);改的是待遇:**排隊**,由 waiter
+            # 輪詢等 RC 收尾自動接管放行 —— 與忙碌排隊同一套 UI 語意。
+            self.queue.append((text, attachments or [], client_id))
+            self.digest.queue_depth = len(self.queue)
+            self.registry.save()
+            self._ensure_rc_wait()
+            now = time.time()
+            if now - self._held_notice_at > 600:   # 10 分鐘最多一張說明卡
+                self._held_notice_at = now
+                self.digest.notice_card(
+                    "這條對話正被另一個 claude 行程使用(官方 app 的"
+                    " remote control 線在作業,或你在終端機接走了)。"
+                    "訊息已排隊,等它告一段落會自動送入。")
+            self.digest._status()
+            _log("cc2_input_parked_held", session=self.name,
+                 depth=len(self.queue))
+            return {"delivery": "queued", "queued": True,
+                    "queue_depth": len(self.queue),
+                    "held_elsewhere": True}
         if self.queue:
             # 只會在 bridge 重啟後發生:重啟前排隊中的輸入由 load() 原樣接回,
             # 但沒有回合在跑、也就沒有 turn_end 去 drain 它們。原本新輸入會
@@ -1525,12 +1563,15 @@ class CCSdkSession:
 
     # ── Claude App remote control 自動交接 ──
 
-    async def _try_reclaim_from_rc(self) -> bool:
+    async def _try_reclaim_from_rc(self, quiet: bool = False) -> bool:
         """持有者是自家 RC 行程且閒置 → 殺掉收回,回 True(可以 connect)。
 
         閒置 = transcript jsonl 最近 _RC_IDLE_GRACE_S 秒沒被寫:互動 CLI 只在
         跑回合時寫 transcript,使用者在官方 app 打字不算。正在跑就不搶 ——
         腰斬使用者在官方 app 的回合比 Pocket 多等一下嚴重得多。
+
+        quiet(#126):排隊 waiter 每 _RC_WAIT_POLL_S 秒輪詢一次,RC 長回合
+        期間「還在忙」是常態不是事件 —— 輪詢路徑不留 busy log,免得洗版。
         """
         if not _RC_AUTOSWAP:
             return False
@@ -1540,7 +1581,8 @@ class CCSdkSession:
         tp = transcript_path(self)
         try:
             if tp and (time.time() - os.path.getmtime(tp)) < _RC_IDLE_GRACE_S:
-                _log("cc2_rc_busy_not_reclaimed", session=self.name, pid=pid)
+                if not quiet:
+                    _log("cc2_rc_busy_not_reclaimed", session=self.name, pid=pid)
                 return False
         except OSError as e:
             # transcript 消失/不可讀 → 當作「沒有閒置證據」繼續往下驗,
@@ -1550,7 +1592,8 @@ class CCSdkSession:
         # 長工具執行期間 transcript 會安靜很久,mtime 擋不住 —— 再驗一道
         # 「最後一筆是不是懸著的 tool_use」(12-22 腰斬事故的補刀)。
         if tp and _transcript_tool_pending(tp):
-            _log("cc2_rc_busy_tool_pending", session=self.name, pid=pid)
+            if not quiet:
+                _log("cc2_rc_busy_tool_pending", session=self.name, pid=pid)
             return False
         # 殺 claude 的 process group(script 的 pty 裡是獨立 session/group);
         # 外層 sh/script/tail 另一群,殺完由 _rc_cleanup_wrappers 收。
@@ -1592,6 +1635,62 @@ class CCSdkSession:
         self._rc_reclaimed = True
         _log("cc2_rc_reclaimed", session=self.name, pid=pid)
         return True
+
+    def _held_elsewhere_now(self) -> bool:
+        """這條 sdk session 目前被**別的**行程持有?(#126)
+
+        只在自己沒有活 client 時才有意義:bridge 自己的 SDK CLI 子行程也在
+        ~/.claude/sessions 登記,client 活著時查登記必然查到自己(見
+        _rc_handback_after_delay 的「先收掉自己再檢查」教訓)。"""
+        return (self.client is None and bool(self.sdk_session_id)
+                and self.sdk_session_id in _live_session_ids())
+
+    def _ensure_rc_wait(self) -> None:
+        """排隊等接管的 waiter,一條 session 同時最多一顆(#126)。"""
+        t = self._rc_wait_task
+        if t is not None and not t.done():
+            return
+        self._rc_wait_task = asyncio.get_event_loop().create_task(
+            self._rc_wait_flush())
+
+    async def _rc_wait_flush(self) -> None:
+        """每 _RC_WAIT_POLL_S 秒探一次持有狀態;放行條件任一成立就 flush:
+          · 持有者消失(終端機退出 / RC 行程結束 / handback 清場)
+          · _try_reclaim_from_rc 成功(RC 閒置 → 收回)
+        RC 還在忙就繼續等(quiet 輪詢不洗 log)。waiter 絕不腰斬對方回合 ——
+        接管判準完全沿用 _try_reclaim_from_rc 的閒置+無懸置 tool_use。"""
+        try:
+            while (self.queue and not self.archived
+                   and not self.registry.shutting_down):
+                if self.busy or (self._task is not None
+                                 and not self._task.done()):
+                    return          # 有回合接手了,佇列由 turn_end drain
+                if not self._held_elsewhere_now():
+                    break           # 沒人持有了 → 放行
+                if await self._try_reclaim_from_rc(quiet=True):
+                    break           # RC 閒置,收回成功 → 放行
+                await asyncio.sleep(_RC_WAIT_POLL_S)
+            if (self.queue and not self.archived
+                    and not self.registry.shutting_down
+                    and not self.busy
+                    and (self._task is None or self._task.done())):
+                nxt = self.queue.pop(0)
+                self.digest.queue_depth = len(self.queue)
+                self.registry.save()
+                _log("cc2_held_queue_released", session=self.name,
+                     depth=len(self.queue))
+                if isinstance(nxt, tuple):
+                    self._start_turn(nxt[0], attachments=nxt[1],
+                                     client_id=nxt[2] if len(nxt) > 2 else "")
+                else:
+                    self._start_turn(str(nxt))
+        except asyncio.CancelledError:
+            raise                   # 事件圈收攤,別吞
+        except Exception as e:  # noqa: BLE001 — waiter 掛掉不准無聲
+            _log("cc2_held_wait_error", session=self.name,
+                 error=type(e).__name__, error_message=str(e)[:160])
+        finally:
+            self._rc_wait_task = None
 
     def _spawn_rc(self) -> None:
         """拉起 RC 行程把這條對話交給官方 Claude app。
