@@ -4403,9 +4403,25 @@ def _steps_stripped(t: str) -> str:
 
 
 def _dedup_norm(t: str) -> str:
-    """雙源壓重的比對鍵:剝附錄(_steps_stripped)後再拆掉**所有空白**。
-    canonical 與 state.db 兩份落稿常見開頭多換行/空白微漂,字面比對就漏。"""
-    return re.sub(r"\s+", "", _steps_stripped(t or ""))
+    """雙源壓重的比對鍵:剝附錄(_steps_stripped)後再拆掉**所有空白**,最後
+    剝掉 bridge 自己注入的 runtime 附錄(ops #125 第二波)。
+
+    runtime 附錄 = `_resolve_persona_prompt` 加進 prompt 的「[使用者附件]」
+    OCR 段與「[傳檔給使用者的慣例]」outbox 教學段(2026-12-04 起每輪都加)。
+    gateway 的 state.db / 鏡像回聲存的是**完整 prompt**(原文+附錄),
+    canonical hex 正本存乾淨原文 —— 不剝的話,短訊息(<24 字)完全相等對
+    不上、_dual_source_dup 的覆蓋率路又被短文守門擋住,同一句就是兩顆氣泡
+    (實抓:「那說我們不用爭論什麼三年前的事呢」+ tg- 副本帶慣例附錄)。
+    標記是 bridge 寫死的字面量,只出現在注入過的 prompt;從第一個標記截斷
+    不會誤傷使用者原文。放在 _dedup_norm 統一剝 → 所有壓重面(v1 messages/
+    卡片流/預覽/未讀雙胞胎遮蔽)同一把尺。"""
+    norm = re.sub(r"\s+", "", _steps_stripped(t or ""))
+    cut = len(norm)
+    for marker in ("[使用者附件]", "[傳檔給使用者的慣例]"):
+        i = norm.find(marker)
+        if i >= 0:
+            cut = min(cut, i)
+    return norm[:cut]
 
 
 def _session_turn_in_flight(session: str) -> bool:
@@ -4555,22 +4571,10 @@ def _canon_dedup_tgm_echo(msgs: list) -> list:
 
 
 def _tgm_echo_norm(t: str) -> str:
-    """tgm- 回聲列的比對鍵:_dedup_norm 之外,再剝掉 bridge 自己注入的
-    runtime 附錄(_resolve_persona_prompt 的「[使用者附件]」OCR 段與
-    「[傳檔給使用者的慣例]」outbox 教學段)。
-
-    回聲帶的是 gateway 看到的**完整 prompt**(原文+注入附錄),canonical hex
-    正本存的是乾淨原文 —— 短訊息(<24 字)配上附錄後,完全相等對不上、
-    _dual_source_dup 的覆蓋率路又被短文守門擋掉,雙胞胎就漏壓(實例:
-    「給你更多內文參考」+ 圖片 OCR 附錄)。附錄標記是 bridge 寫死的字面量,
-    只會出現在注入過的 prompt 裡,從第一個標記起截斷不會誤傷使用者原文。"""
-    norm = _dedup_norm(t)
-    cut = len(norm)
-    for marker in ("[使用者附件]", "[傳檔給使用者的慣例]"):
-        i = norm.find(marker)
-        if i >= 0:
-            cut = min(cut, i)
-    return norm[:cut]
+    """(ops #125 第二波)runtime 附錄剝除已下沉進 _dedup_norm —— state.db
+    掃描側(tg-)的同一個洞也要治,不能只治 canonical 內部(tgm-)。保留
+    這個名字純為呼叫端/測試相容,語意同 _dedup_norm。"""
+    return _dedup_norm(t)
 
 
 def _app_message_seq(m: dict) -> int:

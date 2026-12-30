@@ -1894,6 +1894,17 @@ class SessionCardStore(ApprovalCardMixin):
         # 人話 label 的素材（digest 時順手更新）
         self.last_tool = ""               # 本 turn 最後一個 tool_call 的工具名
         self.saw_output = False           # 本 turn 是否已出現助手文字
+        # 歷史 seed 的持久鏡射抑制(ops #125 第二波,2026-12-30):
+        # cc2 重啟 seed 會把 transcript 尾端重新翻卡,但卡 id 是 uuid 衍生
+        # (card-cc-*),與 live 串流期間已鏡進 event_log 的同內容卡
+        # (card-cc2-{name}-u36 / -tc-{toolu} …)**不同套 id** → 外鍵對不上,
+        # INSERT OR IGNORE 擋不住,每次重啟 event_log 就多一份「重啟前活動
+        # 窗」的副本,app 持久游標補洞一拉就是整段雙胞胎(12-30 實抓:六條
+        # cc2 session 各 100+ 張)。seed 的本職是暖**記憶體 store**(冷載
+        # snapshot 用),持久脊椎由 live 串流負責 —— seed 期間把鏡射關掉。
+        # 外部行程寫的 transcript(宿主交換走官方 app 跑的回合)由 tail
+        # follower 接手,那條**不在** seed 範圍,照常鏡射,不會漏。
+        self.suppress_milestones = False
         # 檔案 tail 游標（S1 CC jsonl 來源用；seed 與 follower 共享，避免重複 digest）
         self.seeded = False
         self.tail_file = ""
@@ -1942,6 +1953,10 @@ class SessionCardStore(ApprovalCardMixin):
         sink = MILESTONE_SINK
         sid = getattr(self, "media_session_id", "") or ""
         if sink is None or not sid:
+            return None
+        # 歷史 seed 期間不落持久鏡射(ops #125 第二波)—— 理由見 __init__
+        # 的 suppress_milestones 註解。記憶體 ring/卡片庫照常。
+        if self.suppress_milestones:
             return None
 
         def _ext(local: str) -> str:

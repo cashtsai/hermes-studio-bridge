@@ -1285,32 +1285,41 @@ class CCSdkSession:
                 _log("cc2_history_seed_media_sink_failed", session=self.name,
                      error=type(e).__name__)
         cards, bad = 0, 0
-        for off, line in enumerate(tail):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                d = json.loads(line)
-            except Exception:  # noqa: BLE001
-                bad += 1
-                continue
-            try:
-                batch = carddigest.cc_event_to_cards(
-                    d, _seed_card_uid(d, path, off),
-                    turn_id="",              # 歷史不掛回合
-                    image_sink=sink)
-                # 原生血緣(uuid / parentUuid / 穿過隱藏事件的祖先)——
-                # LINE 的回覆串接靠這三欄。P6 之前這段長在 tmux 的
-                # `_cc_digest_lines` 裡,已搬進 carddigest 共用。
-                carddigest.tag_native_ancestry(self.digest.store, d, batch)
-                for card in batch:
-                    card["final"] = True     # 歷史一律定稿(不是草稿)
-                    self.digest.store.upsert_card(card)
-                    cards += 1
-            except Exception as e:  # noqa: BLE001 — 單一事件翻譯失敗不擋整段
-                bad += 1
-                _log("cc2_history_seed_card_failed", session=self.name,
-                     error=type(e).__name__, error_message=str(e)[:160])
+        # 持久鏡射抑制(ops #125 第二波):seed 卡 id 是 uuid 衍生(card-cc-*),
+        # 與 live 串流已鏡進 event_log 的同內容卡(card-cc2-*)不同套 id,每次
+        # 重啟 seed 都會把「重啟前活動窗」再灌一份進 event_log → app 補洞一拉
+        # 整段雙胞胎。seed 只暖記憶體 store(冷載 snapshot),持久脊椎歸 live
+        # 串流;tail follower 接的外部行程回合不在此範圍,照常鏡射。
+        self.digest.store.suppress_milestones = True
+        try:
+            for off, line in enumerate(tail):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    bad += 1
+                    continue
+                try:
+                    batch = carddigest.cc_event_to_cards(
+                        d, _seed_card_uid(d, path, off),
+                        turn_id="",              # 歷史不掛回合
+                        image_sink=sink)
+                    # 原生血緣(uuid / parentUuid / 穿過隱藏事件的祖先)——
+                    # LINE 的回覆串接靠這三欄。P6 之前這段長在 tmux 的
+                    # `_cc_digest_lines` 裡,已搬進 carddigest 共用。
+                    carddigest.tag_native_ancestry(self.digest.store, d, batch)
+                    for card in batch:
+                        card["final"] = True     # 歷史一律定稿(不是草稿)
+                        self.digest.store.upsert_card(card)
+                        cards += 1
+                except Exception as e:  # noqa: BLE001 — 單一事件翻譯失敗不擋整段
+                    bad += 1
+                    _log("cc2_history_seed_card_failed", session=self.name,
+                         error=type(e).__name__, error_message=str(e)[:160])
+        finally:
+            self.digest.store.suppress_milestones = False
         if bad:
             _log("cc2_history_seed_bad_lines", session=self.name,
                  skipped=bad)

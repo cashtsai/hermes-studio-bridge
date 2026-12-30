@@ -223,6 +223,31 @@ mids = [str(m["id"]) for m in msgs]
 check("v1 messages 無 tgm 回聲", "tgm-echo-a1" not in mids
       and "tgm-echo-b1" not in mids and "tgm-pure-c1" in mids)
 
+# ── 9. state.db(tg-)側:短訊息+runtime 附錄也要壓(ops #125 第二波)──
+# gateway state.db 存的是**完整 prompt**(原文+[傳檔給使用者的慣例] 附錄),
+# canonical hex 正本是乾淨短句(<24 字)—— 完全相等被附錄打破、覆蓋率路被
+# 24 字守門擋住,原本必漏(實抓:「那說我們不用爭論什麼三年前的事呢」)。
+# 附錄剝除下沉進 _dedup_norm 後,所有壓重面同一把尺。
+T9 = NOW + 200
+SHORT = "那說我們不用爭論什麼三年前的事呢"
+HINT = ("\n\n[傳檔給使用者的慣例]\n要把檔案(報告/截圖/產出物,任何格式)"
+        "傳給使用者時:先把檔案存進 /tmp/outbox/,再在回覆文字裡明確標記。")
+bridge._canon_add(SESSION, "user", SHORT, mid="hexd1" + "0" * 27,
+                  client_id="IOS-DEVICE", created_at=T9, push=False)
+con = sqlite3.connect(db)
+con.execute("INSERT INTO messages VALUES('tg-sess-1','user',?,?)",
+            (SHORT + HINT, T9 + 0.5))
+con.commit()
+con.close()
+msgs = client.get("/app/v1/messages", params={"session": SESSION},
+                  headers=AUTH).json()["messages"]
+short_copies = [m for m in msgs if SHORT in (m["content"] or "")]
+check("短訊息+附錄的 state.db 副本被壓(只剩 hex 正本)",
+      len(short_copies) == 1 and str(short_copies[0]["id"]).startswith("hexd1")
+      if short_copies else False)
+check("_dedup_norm 剝 runtime 附錄",
+      bridge._dedup_norm(SHORT + HINT) == bridge._dedup_norm(SHORT))
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} check(s): {fails}")

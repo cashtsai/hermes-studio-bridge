@@ -981,6 +981,31 @@ class TestHistorySeed(CC2Base):
         after = {i: sess.digest.store.cards[i]["body"].get("text") for i in first}
         self.assertEqual(after, before, "重種把內容改掉了")
 
+    def test_seed_does_not_mirror_milestones(self):
+        """ops #125 第二波:重啟 seed 不得往 event_log 灌 card.milestone。
+
+        seed 卡 id 是 uuid 衍生(card-cc-*),與 live 串流期間已鏡進
+        event_log 的 card-cc2-* **不同套 id** → external_id 對不上,
+        INSERT OR IGNORE 擋不住,每次重啟 event_log 就多一份「重啟前
+        活動窗」副本,app 持久游標補洞一拉整段雙胞胎(2026-12-30 實抓:
+        六條 cc2 session 各 100+ 張)。seed 只暖記憶體 store;持久脊椎
+        歸 live 串流。"""
+        import sqlite3 as _sq
+        self._write_jsonl("sdk-h7", self.FIXTURE)
+        sess = self._restore("h7", "sdk-h7")
+        self.assertTrue(sess.digest.store.order,
+                        "seed 一張卡都沒有,這條測不到鏡射抑制")
+        con = _sq.connect(bridge.CANON_DB)
+        try:
+            n = con.execute(
+                "SELECT COUNT(*) FROM event_log WHERE session=? "
+                "AND type='card.milestone'", ("cc2:h7",)).fetchone()[0]
+        finally:
+            con.close()
+        self.assertEqual(n, 0, "歷史 seed 不准落持久鏡射")
+        self.assertFalse(sess.digest.store.suppress_milestones,
+                         "seed 結束後抑制閂必須放開(live 鏡射要恢復)")
+
     def test_unreadable_jsonl_logged_not_fatal(self):
         # 路徑是個目錄 → open 直接炸;種子必須容忍,session 照常可用。
         # ⚠️ 2026-10-29:這裡原本也寫死 `_TMP.replace("/", "-")`(`_write_jsonl`
