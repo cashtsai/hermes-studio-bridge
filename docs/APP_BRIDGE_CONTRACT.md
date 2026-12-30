@@ -624,7 +624,7 @@ are meant to be read directly by the morning-report patrol / Claude sessions.
 Request body (JSON object):
 
 - `kind` (required): one of `metrickit_diagnostic`, `metrickit_metric`,
-  `user_report`.
+  `user_report`, `android_exit_info`.
 - `app_version`, `build`, `device`, `os` (optional): free-form metadata,
   truncated server-side (32/16/64/64 chars).
 - `note` (user_report): the user's free text, truncated to 4000 chars.
@@ -632,6 +632,13 @@ Request body (JSON object):
   whether MetricKit diagnostics exist. Stored verbatim.
 - `payload` (metrickit_*): the `jsonRepresentation()` of the MXDiagnosticPayload
   / MXMetricPayload. Stored verbatim.
+- `payload` (android_exit_info): the app-assembled record derived from
+  `ActivityManager.getHistoricalProcessExitReasons` — `{timestamp, reason,
+  reason_name, status, importance, pss_kb, rss_kb, description, trace?}`.
+  There is no call stack: Android only exposes a structured exit reason plus,
+  for ANRs, an optional trace excerpt. Stored verbatim. Deliberately NOT folded
+  into `metrickit_*`: the shapes differ, and the morning-report patrol reads
+  these files directly.
 
 Response: `{ok: true, stored: "<filename>.json"}`.
 
@@ -645,8 +652,9 @@ Rules:
   loop cannot fill the disk.
 - Privacy: the payload is assembled app-side and must never contain
   conversation content — stack traces, device/version metadata, and ErrorLog
-  summaries only. Automatic MetricKit uploads respect the app's
-  「診斷與使用資料」 toggle (default on); user reports are always explicit.
+  summaries only. Automatic uploads (MetricKit on iOS, ApplicationExitInfo on
+  Android) respect the app's 「診斷與使用資料」 toggle (default on); user reports
+  are always explicit.
 
 ### Interactive approval push payload
 

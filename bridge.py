@@ -16988,7 +16988,13 @@ DIAG_DIR = os.environ.get("POCKET_DIAG_DIR") \
     or os.path.join(os.path.dirname(CANON_DB), "diagnostics")
 _DIAG_MAX_BYTES = 2 * 1024 * 1024   # 單筆上限 2MB(MetricKit crash json 通常 <300KB)
 _DIAG_MAX_FILES = 500               # 目錄輪替上限 — 防當機迴圈灌爆磁碟
-_DIAG_KINDS = {"metrickit_diagnostic", "metrickit_metric", "user_report"}
+# `android_exit_info` = Android 的 ApplicationExitInfo(API 30 起)。
+# 它是 MetricKit 在 Android 的對位物但**不是同一種東西** —— 沒有 call stack,
+# 只有結構化的離開原因(CRASH / ANR / LOW_MEMORY …)+ reason/description +
+# 可選的 ANR trace 摘要。混進 `metrickit_*` 會讓晨報巡查把兩種格式當同一種
+# 解,所以另立一格。
+_DIAG_KINDS = {"metrickit_diagnostic", "metrickit_metric", "user_report",
+               "android_exit_info"}
 
 
 def _diag_prune() -> None:
