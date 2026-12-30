@@ -95,12 +95,51 @@ class PersonaReadTest(unittest.TestCase):
         self.assertEqual(bridge._persona_read_state("reader")["last_read_ts"], 100)
 
     def test_timestamp_read_does_not_clear_newer_message(self):
+        # 兩則內容必須不同:同文十分鐘內是去重雙胞胎,#122 起不算未讀。
         self.message("first", 100)
-        self.message("new", 200)
+        self.msg("new", 200, "後到的這一則是全新內容")
         self.grant()
         self.assertEqual(self.post().status_code, 200)
         snapshot = bridge._persona_read_state("reader")
         self.assertGreater(snapshot["incoming_ts"], snapshot["last_read_ts"])
+
+    def msg(self, mid, ts, content, role="assistant"):
+        return bridge._event_append("reader", "message.upsert", {"message": {
+            "id": mid, "ts": ts, "role": role, "content": content}})
+
+    def read_at(self, ts):
+        bridge._read_cursor_write({"session": "reader", "device_id": "d1",
+                                   "last_read_ts": ts})
+
+    def test_dedup_twin_does_not_stick_unread(self):
+        """#122 曹植實case:同一則回覆的 canonical 全文副本 ts 比可見卡片晚,
+        client 回報可見卡片 ts 後,去重雙胞胎不得再算未讀。"""
+        seen = self.msg("tg-1", 100, "善彰,稿件沒有復活,是審稿紀錄沒結案。")
+        self.msg("canon-1", 100.2, "\n\n善彰,稿件沒有復活,是審稿紀錄沒結案。")
+        self.read_at(100)
+        snap = bridge._persona_read_state("reader")
+        self.assertLessEqual(snap["incoming_ts"], snap["last_read_ts"])
+        self.assertEqual(snap["incoming_seq"], seen)
+        # last_message_ts 維持 raw 語意(clamp 上限不受影響)
+        self.assertEqual(snap["last_message_ts"], 100.2)
+
+    def test_genuinely_new_message_still_unread_after_twin(self):
+        self.msg("tg-1", 100, "第一句話的內容在此")
+        self.msg("canon-1", 100.2, "第一句話的內容在此\n")
+        new = self.msg("canon-2", 101, "完全不同的新內容來了")
+        self.read_at(100)
+        snap = bridge._persona_read_state("reader")
+        self.assertEqual(snap["incoming_seq"], new)
+        self.assertGreater(snap["incoming_ts"], snap["last_read_ts"])
+
+    def test_prefix_segment_twin_is_shadowed(self):
+        """鏡像分段:已讀短段是後到全文的前綴(覆蓋率路徑,非完全相等)。"""
+        short = "善彰,這一段內容夠長才能通過覆蓋率守門的二十四字下限檢查。"
+        self.msg("tg-1", 100, short)
+        self.msg("canon-1", 100.3, short + "後半段補充說明文字一大串。" * 5)
+        self.read_at(100)
+        snap = bridge._persona_read_state("reader")
+        self.assertLessEqual(snap["incoming_ts"], snap["last_read_ts"])
 
 
 if __name__ == "__main__":

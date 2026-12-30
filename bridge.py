@@ -35435,6 +35435,50 @@ async def app_v2_events(request: Request, session: str | None = None,
 
 _PERSONA_READ_STATE_CACHE: dict = {}
 
+_UNREAD_TWIN_SCAN_MAX = 50
+
+# #122 的事件查詢骨架:assistant/agent 有內容的 message.upsert,按 ts 篩選方向
+# 與排序由呼叫端代入(<=/DESC 取已讀側、>/ASC 取未讀候選)。
+_UNREAD_TWIN_QUERY = (
+    "SELECT id, COALESCE(json_extract(payload,'$.message.ts'),0),"
+    " COALESCE(json_extract(payload,'$.message.role'),''),"
+    " COALESCE(json_extract(payload,'$.message.content'),'')"
+    " FROM event_log WHERE session=? AND type='message.upsert'"
+    " AND json_extract(payload,'$.message.role') IN ('assistant','agent')"
+    " AND (length(trim(COALESCE(json_extract(payload,'$.message.content'),'')))>0"
+    "      OR json_array_length(payload,'$.message.attachments')>0)"
+    " AND COALESCE(json_extract(payload,'$.message.ts'),0) {op} ?"
+    " ORDER BY 2 {dirn}, id {dirn} LIMIT ?")
+
+
+def _unread_twin_shadowed(con, session: str, last_read_ts: float):
+    """#122:未讀計算的去重雙胞胎感知(曹植未讀永遠清不掉的根因)。
+
+    同一則回覆會以多份副本落庫(canonical 全文、tgm 鏡像、state.db tg),ts
+    互異;卡片流去重後顯示的可能是較舊 ts 的副本,client 誠實回報「可見卡片
+    ts」就永遠追不上 raw event_log 裡最新副本的 ts → 未讀無論怎麼讀都清不掉。
+    這裡把「已讀訊息的去重雙胞胎」視為已讀:若游標之後的 assistant 訊息**全部**
+    是已讀內容的副本(_dual_source_dup 同一套判準),未讀改指向最後一則已讀
+    assistant 事件。任何一則真新訊息或掃描超量 → 回 None,維持原語意亮未讀。
+    內容只在行程內比對,不進回傳值 —— 快照對外依然 content-free。
+    """
+    pool = [(r[1], r[2], _dedup_norm(r[3])) for r in con.execute(
+        _UNREAD_TWIN_QUERY.format(op="<=", dirn="DESC"),
+        (session, last_read_ts, 30)).fetchall()]
+    cands = con.execute(_UNREAD_TWIN_QUERY.format(op=">", dirn="ASC"),
+                        (session, last_read_ts,
+                         _UNREAD_TWIN_SCAN_MAX + 1)).fetchall()
+    if not cands or len(cands) > _UNREAD_TWIN_SCAN_MAX:
+        return None
+    for _eid, cts, role, content in cands:
+        norm = _dedup_norm(content)
+        if not norm or not _dual_source_dup(norm, role, cts, pool):
+            return None  # 真新訊息(或純附件)→ 照原語意亮未讀
+        pool.append((cts, role, norm))
+    fallback = con.execute(_UNREAD_TWIN_QUERY.format(op="<=", dirn="DESC"),
+                           (session, last_read_ts, 1)).fetchone()
+    return (fallback[0], fallback[1]) if fallback else (0, 0.0)
+
 
 def _persona_read_state(session: str) -> dict | None:
     """Content-free unread snapshot. No live DB writes or global message stream.
@@ -35469,9 +35513,16 @@ def _persona_read_state(session: str) -> dict | None:
                 WHERE session=? AND type='message.upsert'
                 AND json_extract(payload,'$.message.role') IN ('user','assistant','agent')
                 """, (session,)).fetchone()[0]
+            inc_seq, inc_ts = (row[0], row[1]) if row else (0, 0)
+            if row and ts and inc_ts > ts:
+                # #122:會亮未讀才走雙胞胎掃描(成本只付在將亮未讀的時刻,
+                # 且結果照樣進 version cache)。
+                shadowed = _unread_twin_shadowed(con, session, ts)
+                if shadowed is not None:
+                    inc_seq, inc_ts = shadowed
             result = {"version": version, "last_read_seq": seq, "last_read_ts": ts,
-                      "incoming_seq": row[0] if row else 0,
-                      "incoming_ts": row[1] if row else 0, "last_message_ts": latest or 0}
+                      "incoming_seq": inc_seq,
+                      "incoming_ts": inc_ts, "last_message_ts": latest or 0}
             # Bound removed/test personas as well as configured ones.
             if len(_PERSONA_READ_STATE_CACHE) >= 128:
                 _PERSONA_READ_STATE_CACHE.pop(next(iter(_PERSONA_READ_STATE_CACHE)))
