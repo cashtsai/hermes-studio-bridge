@@ -124,6 +124,23 @@ r = client.post(URL, headers=AUTH, json={"kind": "evil_kind"})
 check("kind 白名單外 → 400", r.status_code == 400)
 check("失敗請求不落檔", len(diag_files()) == 2)
 
+# 4b. Android 的 ApplicationExitInfo(pocket-android ④-2)─────────────────
+# MetricKit 在 Android 的對位物,但形狀不同(沒有 call stack,只有結構化的
+# 離開原因)—— 另立一格 kind,不混進 metrickit_*。
+r = client.post(URL, headers=AUTH, json={
+    "kind": "android_exit_info",
+    "app_version": "1.0", "build": "42",
+    "device": "SM-G998B", "os": "Android 12",
+    "payload": {"timestamp": 1800000000000, "reason": 6,
+                "reason_name": "ANR", "description": "Input dispatching timed out"},
+})
+check("android_exit_info → 200", r.status_code == 200)
+aei = [json.load(open(os.path.join(_DIAG, f), encoding="utf-8")) for f in diag_files()]
+aei = [e for e in aei if e.get("kind") == "android_exit_info"]
+check("android_exit_info 落地一檔", len(aei) == 1)
+check("payload 原樣保留", aei and aei[0]["payload"].get("reason_name") == "ANR")
+check("裝置中繼資料照收", aei and aei[0].get("device") == "SM-G998B")
+
 # 5. 輪替 ─────────────────────────────────────────────────────────────────
 bridge._DIAG_MAX_FILES = 5
 for i in range(8):
