@@ -43467,3 +43467,13 @@ async def _start_event_backfill_sweep():
     btask = asyncio.create_task(_event_backfill_sweep())
     _BG_TASKS.add(btask)
     btask.add_done_callback(_BG_TASKS.discard)
+
+
+@app.on_event("startup")
+async def _start_cc2_restored_queue_kick():
+    # cc2 重啟自動接續(ops #127):load() 把被中斷的回合以隱藏接續指令排回
+    # 隊頭,這裡放行 —— 不放的話要等下一則輸入才動(submit 的 restart-queue
+    # 分支),「重啟後自己續跑」就不成立。被別行程持有的 session 走 #126 的
+    # waiter 排隊等接管,不會腰斬對方回合。
+    if cc_sdk.enabled():
+        cc_sdk.registry().kick_restored_queues()
