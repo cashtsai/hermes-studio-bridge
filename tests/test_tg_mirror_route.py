@@ -157,6 +157,72 @@ check("未知 session → ignored", r.json().get("ignored") is True)
 r = _post(_base("user", "[IMPORTANT: Background process 12 exited]", "agent:start"))
 check("純 runtime 注入(剝完全空)→ ignored", r.json().get("ignored") is True)
 
+# ── 7. 回聲閘(ops #125):app 回合進行中的鏡像事件不落地 ────────────────
+# hermes v1.0.7+ 的 gateway 對 ACP(app)回合也發 agent:start/agent:end,
+# pocket_mirror hook 原樣鏡回來 —— 回合進行中到達的必是本回合回聲。
+
+
+class _FakeTask:
+    def done(self):
+        return False
+
+
+bridge._APP_TURN_INFLIGHT[(SESSION, "cid-echo-test")] = {
+    "task": _FakeTask(), "wall": NOW}
+before = len(bridge._canon_messages(SESSION, 100))
+r = _post(_base("assistant", "這是一句 app 回合的回聲", "agent:end"))
+check("app 回合進行中 → ignored(app_turn_echo)",
+      r.json().get("ignored") is True
+      and r.json().get("reason") == "app_turn_echo")
+check("回聲沒有落 canonical",
+      len(bridge._canon_messages(SESSION, 100)) == before)
+del bridge._APP_TURN_INFLIGHT[(SESSION, "cid-echo-test")]
+# 回合收尾後,真正的 TG 訊息照常落地(閘只在回合中關)
+r = _post(_base("assistant", "回合結束後真正的 TG 訊息", "agent:end"))
+check("回合結束後鏡像照常落地", r.json().get("stored") is True)
+
+# ── 8. canonical 內部 tgm- 回聲雙胞胎壓重(歷史already落庫的)───────────
+# 回聲閘上線前(12-20 ~ 12-30)已經落庫的雙胞胎,讀取端要壓掉:
+# hex 正本(app 寫、帶 client_id)在,tgm- 回聲(同文/同文+注入附錄)隱藏。
+T8 = NOW + 100
+# a) assistant 回聲:同文
+bridge._canon_add(SESSION, "assistant", "長回覆正本:明天早班是你,晚班是阿哲,報表我傳到群組了。",
+                  mid="hexa1" + "0" * 27, client_id="IOS-DEVICE", created_at=T8, push=False)
+bridge._canon_add(SESSION, "assistant", "長回覆正本:明天早班是你,晚班是阿哲,報表我傳到群組了。",
+                  mid="tgm-echo-a1", created_at=T8 - 0.03, push=False)
+# b) user 短訊息回聲:原文 <24 字,回聲多了 bridge 注入的附錄
+bridge._canon_add(SESSION, "user", "給你更多內文參考",
+                  mid="hexb1" + "0" * 27, client_id="IOS-DEVICE", created_at=T8 + 5, push=False)
+bridge._canon_add(SESSION, "user",
+                  "給你更多內文參考\n\n[使用者附件]\n- 圖片 OCR(/tmp/x.png):一些 OCR 文字",
+                  mid="tgm-echo-b1", created_at=T8 + 7, push=False)
+# c) 純 TG tgm-(canonical 無 hex 正本)→ 必須保留
+bridge._canon_add(SESSION, "user", "這句只在 TG 講過",
+                  mid="tgm-pure-c1", created_at=T8 + 10, push=False)
+
+canon = bridge._canon_messages(SESSION, 100)
+ids = [m["id"] for m in canon]
+check("assistant 回聲(同文 tgm-)被壓", "tgm-echo-a1" not in ids)
+check("assistant hex 正本保留", ("hexa1" + "0" * 27) in ids)
+check("user 短訊息+注入附錄回聲被壓", "tgm-echo-b1" not in ids)
+check("user hex 正本保留", ("hexb1" + "0" * 27) in ids)
+check("純 TG tgm-(無 hex 正本)不被誤壓", "tgm-pure-c1" in ids)
+
+# _tgm_echo_norm 單元行為:附錄剝除、原文不動
+check("_tgm_echo_norm 剝 [使用者附件] 附錄",
+      bridge._tgm_echo_norm("abc\n\n[使用者附件]\n- x") == "abc")
+check("_tgm_echo_norm 剝 [傳檔給使用者的慣例] 附錄",
+      bridge._tgm_echo_norm("abc\n\n[傳檔給使用者的慣例]\nblah") == "abc")
+check("_tgm_echo_norm 無附錄原樣",
+      bridge._tgm_echo_norm("  a b c  ") == "abc")
+
+# GET /app/v1/messages 同樣看不到回聲
+msgs = client.get("/app/v1/messages", params={"session": SESSION},
+                  headers=AUTH).json()["messages"]
+mids = [str(m["id"]) for m in msgs]
+check("v1 messages 無 tgm 回聲", "tgm-echo-a1" not in mids
+      and "tgm-echo-b1" not in mids and "tgm-pure-c1" in mids)
+
 print()
 if fails:
     print(f"FAILED: {len(fails)} check(s): {fails}")
