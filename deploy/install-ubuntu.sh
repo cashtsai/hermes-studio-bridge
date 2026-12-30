@@ -61,12 +61,12 @@ INSTALL_AGY="${POCKET_INSTALL_AGY:-1}"
 INSTALL_FRPC="${POCKET_INSTALL_FRPC:-1}"
 FRPC_VERSION="${POCKET_FRPC_VERSION:-0.61.1}"   # 與 frps 同版釘死
 # Codex 走 npm(官方套件 @openai/codex,bin=codex);版本釘死,理由同 openclaw。
-CODEX_VERSION="${CODEX_VERSION:-0.166.0}"
+CODEX_VERSION="${CODEX_VERSION:-0.180.0}"
 HERMES_REPO_URL="${HERMES_REPO_URL:-https://github.com/NousResearch/hermes-agent.git}"
 HERMES_INSTALL_DIR="${HERMES_INSTALL_DIR:-$HOME/apps/hermes-agent}"
 # 釘死版本(理由同 openclaw:預設分支是會動的靶,今天能跑不代表下週)。
 # 空字串 = 跟著預設分支走,只有要試上游新版時才這樣用。
-HERMES_REF="${HERMES_REF:-v0.22.2}"
+HERMES_REF="${HERMES_REF:-v1.1.2}"
 # **Hermes 要 Python 3.14,而 Ubuntu 24.04 只給 3.12。**
 # hermes 的 `requires-python` 寫 ">=3.11,<3.15",所以在 3.12 上
 # `pip install` 會**成功**;但它 50 條依賴裡有 45 條掛
@@ -74,8 +74,10 @@ HERMES_REF="${HERMES_REF:-v0.22.2}"
 # 「零依賴的空殼」,`hermes acp` 一 import 就死,安裝器還印成功。
 # (2026-10-19 本機升級時踩過同一個坑:「成功但零依賴」。)
 HERMES_PYTHON_VERSION="${HERMES_PYTHON_VERSION:-3.14}"
-OPENCLAW_VERSION="${OPENCLAW_VERSION:-2026.7.1-2}"
-OPENCLAW_NODE_VERSION="${OPENCLAW_NODE_VERSION:-24.18.0}"
+# 2026-12-30 provider 升級輪(ops #128):openclaw 半年版距一次補齊;
+# node 升 24.24.0 = openclaw 上游點名的 2026-12-09 安全修補線(eMudhra TLS)。
+OPENCLAW_VERSION="${OPENCLAW_VERSION:-2026.12.24}"
+OPENCLAW_NODE_VERSION="${OPENCLAW_NODE_VERSION:-24.24.0}"
 OPENCLAW_INSTALL_DIR="${OPENCLAW_INSTALL_DIR:-$HOME/apps/openclaw-clean}"
 # 預設人格的 workspace(SOUL.md/IDENTITY.md/BOOTSTRAP.md/skills/ 都放這)。
 # 2026-11-03 之前這裡是空的——OpenClaw 沒被告知要用哪個 workspace,就退回
@@ -85,7 +87,7 @@ POCKET_OPENCLAW_WORKSPACE_DIR="${POCKET_OPENCLAW_WORKSPACE_DIR:-$OPENCLAW_INSTAL
 TUNNEL_URL_FILE="${POCKET_TUNNEL_URL_FILE:-$HOME/.pocket/tunnel-url}"
 INSTALL_TUNNEL="${POCKET_INSTALL_TUNNEL:-1}"
 # cloudflared 版本釘死(同 node/openclaw 的釘法;latest 會讓安裝不可重現)
-CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.7.3}"
+CLOUDFLARED_VERSION="${CLOUDFLARED_VERSION:-2026.12.2}"
 # 配對頁 boot code(/pair/qr 的閘門;tunnel 下 loopback 不可信,見 bridge.py)
 PAIR_BOOT_CODE_FILE="${PAIR_BOOT_CODE_FILE:-$HOME/.pocket/pair-boot-code}"
 # bridge 綁定位址:預設只綁 loopback —— tunnel 是唯一預期入口。
