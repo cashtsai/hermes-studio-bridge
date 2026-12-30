@@ -5849,6 +5849,185 @@ def apns_configured() -> bool:
     return ok
 
 
+# ───────────────────────── FCM push(Android;§⑥-1)────────────────────────
+# Android 的對位。**刻意與 APNs 完全對稱**:同一組「靜默缺席」規矩 ——
+# 憑證不在 → `fcm_configured()` 回 False → Android 裝置整批被 skip,
+# iOS 那一邊一個位元都不變。bridge 絕不因為缺 FCM 憑證起不來。
+#
+# 憑證 = Firebase 服務帳號 JSON(`roles/firebasemessaging.admin` 即可),
+# 由機主放在 bridge 主機上,**永不入版控**:
+#   ~/.pocket-release-secrets/fcm/service-account.json  (chmod 600)
+# 全組可用 env 覆寫:POCKET_FCM_SA_PATH / POCKET_FCM_PROJECT_ID。
+# project_id 預設從 JSON 裡讀 —— 兩邊都要填會多一個對不上的機會。
+#
+# 走的是 **FCM HTTP v1**(`/v1/projects/{pid}/messages:send`),不是已退役的
+# legacy server key。差別不只新舊:v1 的憑證是服務帳號、可細分權限、可輪替,
+# 而 legacy key 是一把萬能鑰匙 —— 那種東西不該存在於任何人的主機上。
+FCM_SA_PATH = os.path.expanduser(os.environ.get(
+    "POCKET_FCM_SA_PATH",
+    "~/.pocket-release-secrets/fcm/service-account.json"))
+FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+FCM_TOKEN_URI_FALLBACK = "https://oauth2.googleapis.com/token"
+_fcm_token_cache: list = [None, 0.0]       # [access_token, issued_at]
+_fcm_disabled_logged: list = [False]       # 只記一次,避免每則推播都刷 log
+_fcm_sa_cache: list = [None, 0.0]          # [dict, mtime] —— 檔案換了就重讀
+
+
+def _fcm_service_account() -> dict | None:
+    """讀服務帳號 JSON。壞檔/缺檔一律回 None(靜默停用),不丟例外。
+
+    依 mtime 快取:輪替金鑰後不必重啟 bridge,但也不會每則推播都讀一次磁碟。"""
+    try:
+        mtime = os.path.getmtime(FCM_SA_PATH)
+    except OSError:
+        _fcm_sa_cache[0] = None
+        return None
+    if _fcm_sa_cache[0] is not None and _fcm_sa_cache[1] == mtime:
+        return _fcm_sa_cache[0]
+    try:
+        with open(FCM_SA_PATH) as f:
+            sa = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        _log_event("fcm_sa_read_failed", error=type(e).__name__,
+                   error_message=str(e)[:160])
+        _fcm_sa_cache[0] = None
+        return None
+    if not isinstance(sa, dict) or not sa.get("client_email") or not sa.get("private_key"):
+        _log_event("fcm_sa_incomplete",
+                   has_client_email=bool(isinstance(sa, dict) and sa.get("client_email")),
+                   has_private_key=bool(isinstance(sa, dict) and sa.get("private_key")))
+        _fcm_sa_cache[0] = None
+        return None
+    _fcm_sa_cache[0], _fcm_sa_cache[1] = sa, mtime
+    # 換了金鑰檔就把 access token 丟掉 —— 舊 token 是用舊服務帳號簽的。
+    _fcm_token_cache[0], _fcm_token_cache[1] = None, 0.0
+    return sa
+
+
+def fcm_project_id() -> str:
+    """env 優先,否則讀服務帳號 JSON 裡的 project_id。"""
+    env = (os.environ.get("POCKET_FCM_PROJECT_ID") or "").strip()
+    if env:
+        return env
+    sa = _fcm_service_account()
+    return str((sa or {}).get("project_id") or "").strip()
+
+
+def fcm_configured() -> bool:
+    """服務帳號齊備 + 拿得到 project_id 才算配置完成。
+
+    未配置 → Android 裝置整批 skip(不是失敗、不是例外)。第一次偵測到時
+    `_log_event` 一筆(此後安靜),讓「Android 收不到推播」可以在 event log
+    裡查到原因,而不是無聲消失 —— 這正是 APNs 那邊 748 筆無人看見的教訓。"""
+    sa = _fcm_service_account()
+    ok = bool(sa) and bool(fcm_project_id())
+    if not ok and not _fcm_disabled_logged[0]:
+        _fcm_disabled_logged[0] = True
+        _log_event("fcm_disabled", sa_path=FCM_SA_PATH,
+                   sa_file_exists=os.path.isfile(FCM_SA_PATH),
+                   project_id_set=bool(fcm_project_id()))
+    return ok
+
+
+async def _fcm_access_token() -> str:
+    """服務帳號 JWT(RS256)→ OAuth2 access token,快取 ~50 分鐘。
+
+    `cryptography` 是既有相依(APNs 的 ES256 已經在用),所以這裡不多一顆依賴。"""
+    import jwt as pyjwt
+    import httpx
+    now = time.time()
+    if _fcm_token_cache[0] and now - _fcm_token_cache[1] < 3000:
+        return _fcm_token_cache[0]
+    sa = _fcm_service_account()
+    if not sa:
+        raise RuntimeError("fcm service account unavailable")
+    token_uri = str(sa.get("token_uri") or FCM_TOKEN_URI_FALLBACK)
+    assertion = pyjwt.encode(
+        {"iss": sa["client_email"], "scope": FCM_SCOPE, "aud": token_uri,
+         "iat": int(now), "exp": int(now) + 3600},
+        sa["private_key"], algorithm="RS256")
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(token_uri, data={
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": assertion,
+        })
+    if r.status_code != 200:
+        raise RuntimeError(f"fcm token exchange {r.status_code}: {r.text[:160]}")
+    tok = (r.json() or {}).get("access_token")
+    if not tok:
+        raise RuntimeError("fcm token exchange returned no access_token")
+    _fcm_token_cache[0], _fcm_token_cache[1] = tok, now
+    return tok
+
+
+def _fcm_data(data: dict | None) -> dict:
+    """FCM v1 的 `data` **只收 string→string**。
+
+    不轉的話整則請求被退 400 INVALID_ARGUMENT —— 而 APNs 那邊 bool/int 是合法的,
+    所以同一個 `data` dict 直接轉送必炸。這支把每個值轉成字串、丟掉 None
+    (`"None"` 這種字串在 app 端比缺席更難處理)。"""
+    out = {}
+    for k, v in (data or {}).items():
+        if v is None:
+            continue
+        if isinstance(v, bool):
+            out[str(k)] = "true" if v else "false"
+        elif isinstance(v, (str, int, float)):
+            out[str(k)] = str(v)
+        else:
+            out[str(k)] = json.dumps(v, ensure_ascii=False)
+    return out
+
+
+async def _fcm_send(token: str, title: str, body: str, data: dict | None = None,
+                    category: str | None = None, thread_id: str | None = None,
+                    content_available: bool = False, silent: bool = False):
+    """簽名**刻意與 `_apns_send` 一致** —— push_notify 的迴圈才能單純照 platform
+    分派,不必為每家各寫一套呼叫。平台差異收在這支裡面:
+
+      · `silent` → 純 data 訊息(`notification` 整個不帶)。Android 的「靜默」
+        就是沒有 notification 區塊;帶了就會被系統畫出來,`priority` 寫什麼都沒用。
+      · `category` → 進 `data.category`。Android 沒有 APNs 的動作鈕註冊機制,
+        動作鈕是 app 端建通知時自己掛的,所以這裡只負責把語彙送到。
+      · `thread_id` → 進 `data.thread_id`(app 端拿它當通知分組 key)。
+      · `content_available` 在 Android **沒有對應概念**(data 訊息本來就會喚醒
+        app),刻意不映射成任何東西 —— 硬編一個假的對位比沒有更糟。
+
+    回傳 `(status_code, text)`,與 `_apns_send` 同形狀。"""
+    import httpx
+    pid = fcm_project_id()
+    message: dict = {"token": token}
+    payload_data = _fcm_data(data)
+    if category:
+        payload_data["category"] = str(category)
+    if thread_id:
+        payload_data["thread_id"] = str(thread_id)
+    if payload_data:
+        message["data"] = payload_data
+    if silent:
+        message["android"] = {"priority": "normal"}
+    else:
+        message["notification"] = {"title": title, "body": body}
+        # high priority:核准窗口只有 180 秒,被 Doze 壓到十分鐘後才到 = 沒到。
+        message["android"] = {"priority": "high",
+                              "notification": {"default_sound": True}}
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            f"https://fcm.googleapis.com/v1/projects/{pid}/messages:send",
+            headers={"authorization": f"Bearer {await _fcm_access_token()}"},
+            json={"message": message})
+        return r.status_code, r.text
+
+
+def _fcm_token_dead(code: int, text: str) -> bool:
+    """這個回應代表 token 已經死了(該從 devices 表剪掉)。
+
+    FCM 的死 token 是 **404 UNREGISTERED**(app 被移除/重裝/token 換了)。
+    ⚠️ `400 INVALID_ARGUMENT` **不剪** —— 它同時也是「payload 寫錯」的回應,
+    把它當死 token 會在一次格式失誤裡把整批 Android 裝置清光,而且無聲。"""
+    return code == 404 and "UNREGISTERED" in (text or "")
+
+
 def _push_http2_problem() -> str | None:
     """APNs 只走 HTTP/2,而 httpx 的 `http2=True` 需要 `h2` 套件。
 
@@ -5904,6 +6083,36 @@ def _devices() -> list:
         _log_event("devices_read_failed", error=type(e).__name__,
                    error_message=str(e)[:160])
         return []
+
+
+def _device_platform_map() -> dict:
+    """`{token: platform}`。讀不到就回空 dict —— 呼叫端自己退 `"ios"`。"""
+    import sqlite3
+    try:
+        con = sqlite3.connect(f"file:{CANON_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = con.execute("SELECT token, platform FROM devices").fetchall()
+            return {r[0]: (r[1] or "ios").strip().lower() or "ios" for r in rows}
+        finally:
+            con.close()
+    except Exception as e:  # noqa: BLE001
+        _log_event("device_platforms_read_failed", error=type(e).__name__,
+                   error_message=str(e)[:160])
+        return {}
+
+
+def _devices_with_platform() -> list:
+    """`[(token, platform), ...]` —— push_notify 要照平台分派才需要這一支。
+
+    ⚠️ **刻意「由 `_devices()` 推導」而不是自己另下一條 SELECT。** 自己查的話
+    「有哪些裝置」就有兩個權威,而這個 repo 已經記過那個病形(四份複製的
+    provider 判斷)。這裡一樣:`_devices()` 是「有誰」的單一權威,platform
+    只是掛在上面的一個屬性查詢。
+
+    platform 查不到一律退 `"ios"` —— 那是這張表在 Android 進來之前的全部內容。
+    預設改成別的會讓既有 iOS 裝置在升級後整批被當成 Android 推,也就是整批收不到。"""
+    plats = _device_platform_map()
+    return [(tok, plats.get(tok, "ios")) for tok in _devices()]
 
 
 def _device_add(token: str, platform: str = "ios") -> None:
@@ -6330,39 +6539,55 @@ async def push_notify(title: str, body: str, data: dict | None = None,
       人格的裝置跳過(skipped 計數)。
     - no_preview_body 給定 → preview=False 的裝置用它取代 body(關預覽只
       顯示人格名,訊息內容不出現在鎖屏)。"""
-    if not apns_configured():
+    apns_ok = apns_configured()
+    fcm_ok = fcm_configured()
+    if not apns_ok and not fcm_ok:
+        # 兩家都沒配 → 和以前一模一樣:整段短路、不碰任何網路。
         return {"sent": 0, "total": 0, "failures": [], "disabled": True}
-    problem = _push_http2_problem()
-    if problem:
-        # 不進逐台迴圈:每台都會因同一個原因失敗,只會多寫 N 行難懂的 httpx 錯誤。
+    # h2 **只擋 APNs**(它只走 HTTP/2);FCM 走 HTTP/1.1 的 REST。
+    # 原本這裡是整段 return —— 照搬的話,一台缺 h2 的主機會連 Android 都推不出去,
+    # 而那個原因跟 Android 一點關係都沒有。
+    problem = _push_http2_problem() if apns_ok else None
+    devices = await asyncio.to_thread(_devices_with_platform)
+    if problem and not any(p == "android" for _, p in devices):
+        # 沒有任何 Android 裝置時維持原本的形狀(呼叫端與測試都認這個回傳)。
         _log_event("push_dependency_missing", title=title[:48], problem=problem[:200])
-        n_dev = len(await asyncio.to_thread(_devices))
-        return {"sent": 0, "total": n_dev, "skipped": 0,
+        return {"sent": 0, "total": len(devices), "skipped": 0,
                 "failures": [{"code": "dependency", "detail": problem[:160], "token": "-"}],
                 "dependency_missing": True}
-    toks = await asyncio.to_thread(_devices)
     prefs = _push_prefs_load()
     sent = 0
     skipped = 0
     failures: list[dict] = []
-    for tok in toks:
+    for tok, platform in devices:
         pref = _push_pref_get(tok, prefs)
         if persona is not None and pref["personas"] is not None \
                 and persona not in pref["personas"]:
+            skipped += 1
+            continue
+        android = platform == "android"
+        # 那一家沒配置/缺相依 → **skip 不是 failure**。自架者只配了一家是常態,
+        # 把它記成失敗會讓 /push/test 永遠紅字,真正的故障就埋在裡面了。
+        if android and not fcm_ok:
+            skipped += 1
+            continue
+        if not android and (not apns_ok or problem):
             skipped += 1
             continue
         tok_body = body
         if no_preview_body is not None and not pref["preview"]:
             tok_body = no_preview_body
         try:
-            code, text = await _apns_send(tok, title, tok_body, data,
-                                          category=category, thread_id=thread_id,
-                                          content_available=content_available,
-                                          silent=silent)
+            send = _fcm_send if android else _apns_send
+            code, text = await send(tok, title, tok_body, data,
+                                    category=category, thread_id=thread_id,
+                                    content_available=content_available,
+                                    silent=silent)
             if code == 200:
                 sent += 1
-            elif (code == 410 or "BadDeviceToken" in text or "Unregistered" in text
-                  or "DeviceTokenNotForTopic" in text):
+            elif (_fcm_token_dead(code, text) if android else
+                  (code == 410 or "BadDeviceToken" in text or "Unregistered" in text
+                   or "DeviceTokenNotForTopic" in text)):
                 # DeviceTokenNotForTopic = 舊 SUN(.ios)遺留 token,對 .kernel 永遠不合 → 清掉。
                 await asyncio.to_thread(_device_remove, tok)
                 failures.append({"code": code, "detail": "wrong-app/unregistered→pruned",
@@ -6375,8 +6600,8 @@ async def push_notify(title: str, body: str, data: dict | None = None,
             failures.append({"code": "exc", "detail": str(e)[:160], "token": tok[:8]})
     if failures:
         _log_event("push_notify_failed", title=title[:48], sent=sent,
-                   total=len(toks), failures=str(failures)[:400])
-    return {"sent": sent, "total": len(toks), "skipped": skipped,
+                   total=len(devices), failures=str(failures)[:400])
+    return {"sent": sent, "total": len(devices), "skipped": skipped,
             "failures": failures}
 
 
@@ -37457,7 +37682,12 @@ async def push_register(request: Request):
          "personas": ["sess", ...]|null} # 選填,null/缺席=訂閱全部人格
 
     冪等 — app 每次啟動/偏好變更都重打。回傳 apns_configured 讓 app 知道
-    bridge 端金鑰是否已配置(未配置=架構就緒但推不出去)。"""
+    bridge 端金鑰是否已配置(未配置=架構就緒但推不出去)。
+
+    ⑥-1(2026-12-30):`platform` 現在是**真的分派依據**,不再只是一欄註記 ——
+    `"android"` 走 FCM、其餘走 APNs。所以回傳也多一個 `push_configured`
+    (逐平台),app 端可以據此說出「這台 bridge 還沒配 Android 推播」而不是
+    靜靜地收不到。`apns_configured` 原樣保留,舊 app 不受影響。"""
     _check_auth(request)
     try:
         b = await request.json()
@@ -37475,7 +37705,8 @@ async def push_register(request: Request):
                            personas=personas)
     n_dev = len(await asyncio.to_thread(_devices))
     return {"ok": True, "devices": n_dev, "prefs": prefs,
-            "apns_configured": apns_configured()}
+            "apns_configured": apns_configured(),
+            "push_configured": {"ios": apns_configured(), "android": fcm_configured()}}
 
 
 @app.post("/app/v1/push/test")

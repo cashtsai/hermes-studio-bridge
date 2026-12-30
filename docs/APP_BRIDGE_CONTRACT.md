@@ -416,14 +416,18 @@ endpoints.
 
 ### `POST /app/v1/push/register`
 
-Registers an APNs device token together with per-device notification
+Registers a push device token together with per-device notification
 preferences. Supersedes `POST /app/v1/devices` (which remains for older apps and
 registers with default preferences).
 
 Request body:
 
-- `token` (required): APNs device token, hex string.
-- `platform` (optional): defaults to `"ios"`.
+- `token` (required): the device token. APNs device token (hex string) on iOS,
+  FCM registration token on Android.
+- `platform` (optional, default `"ios"`): **`"android"` routes this device
+  through FCM; every other value routes through APNs.** Before 2026-12-30 this
+  field was stored but never read, so a missing or empty value must keep
+  meaning iOS — that is what the whole existing fleet has recorded.
 - `preview` (optional, default `true`): when `false`, persona-message pushes to
   this device show only the persona display name; the message body is replaced
   with a fixed placeholder so content never reaches the lock screen.
@@ -434,19 +438,57 @@ Request body:
   their preference key and respect `preview`. Preferences can restrict these
   pushes, but cannot authorize unrelated gateway turns.
 
-Response: `{ok, devices, prefs: {preview, personas}, apns_configured}`.
+Response: `{ok, devices, prefs: {preview, personas}, apns_configured,
+push_configured: {ios, android}}`.
 `apns_configured=false` means the bridge has no usable APNs key
 (`APNS_KEY_PATH`/`APNS_KEY_ID`/`APNS_TEAM_ID`); registration still succeeds and
-takes effect once the key is provisioned.
+takes effect once the key is provisioned. `push_configured` reports the same
+thing per platform, so an Android client can say "this bridge has no Android
+push credentials yet" instead of silently receiving nothing.
+`apns_configured` is kept verbatim for older clients.
 
 Rules:
 
 - Idempotent; the app re-posts on every launch and preference change.
 - Preferences live in `push_prefs.json` next to the canonical DB; pruning a dead
-  token (410/BadDeviceToken) drops its preferences too.
-- A missing APNs key must never prevent the bridge from starting: the push
-  module silently disables itself (`push_notify` short-circuits with
-  `disabled: true`) and logs a single `apns_disabled` event.
+  token drops its preferences too. Dead means **410/BadDeviceToken/Unregistered/
+  DeviceTokenNotForTopic** on APNs and **404 `UNREGISTERED`** on FCM.
+  FCM `400 INVALID_ARGUMENT` is *not* a dead token — it is also what a malformed
+  payload returns, and treating it as one would silently wipe every Android
+  device over a single formatting mistake.
+- Missing credentials must never prevent the bridge from starting. Each platform
+  disables itself independently and logs one event (`apns_disabled` /
+  `fcm_disabled`): devices on an unconfigured platform are counted as `skipped`,
+  never as failures (self-hosters configuring only one platform is the norm).
+  Only when *neither* platform is configured does `push_notify` short-circuit
+  with `disabled: true`.
+- The `h2` dependency gate applies to **APNs only** (APNs is HTTP/2-only; FCM v1
+  is a plain HTTPS REST call). A host missing `h2` still pushes to Android.
+
+#### Android credentials (FCM HTTP v1)
+
+The bridge sends through `POST
+https://fcm.googleapis.com/v1/projects/{project_id}/messages:send`, authorised
+by a Firebase **service-account** JSON (not a legacy server key — that is a
+single all-powerful credential and should not exist on anyone's host):
+
+- `POCKET_FCM_SA_PATH` (default
+  `~/.pocket-release-secrets/fcm/service-account.json`, `chmod 600`)
+- `POCKET_FCM_PROJECT_ID` (optional; defaults to the JSON's own `project_id`)
+
+Payload shape: `notification.{title,body}` plus a `data` map, and
+`android.priority = "high"` for alerts (an approval window is 180 s — a push
+delayed into a Doze batch has not arrived). A `silent` push carries `data` only
+with `android.priority = "normal"`; on Android "silent" *is* the absence of a
+notification block.
+
+`data` values must all be strings — the bridge coerces (`true`/`false` for
+booleans, JSON for nested values, absent for `null`). An uncoerced boolean,
+which APNs accepts, makes FCM reject the whole message with 400.
+
+`content_available` has no Android counterpart and is deliberately not mapped:
+a data message already wakes the app, and inventing a fake equivalent would be
+worse than having none.
 
 ### `POST /app/v1/live-activity/register` (ActivityKit push, phase 2)
 

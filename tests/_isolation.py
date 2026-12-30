@@ -63,6 +63,19 @@ _ENV_TMP_DEFAULTS = {
     "POCKET_CODEX_HOME":      os.path.join(_TMP, "codex-home"),
     # openclaw_provider.py
     "OPENCLAW_CONFIG_FILE":   os.path.join(_TMP, "openclaw.json"),
+    # ── 推播憑證(2026-12-30 補)────────────────────────────────────────
+    # 這兩個的 **預設值指向 ~/.pocket-release-secrets 的真憑證**,而測試從來
+    # 沒把它們導開 —— 也就是說「這台開發機身上有沒有那把金鑰」會決定測試綠
+    # 不綠。不是假設,是當天真的發生:把 FCM 服務帳號 JSON 放到預設路徑之後,
+    # `test_apns_push_register` 與 `test_push_dependency_guard` 兩支當場轉紅
+    # (它們斷言「沒配金鑰 → push_notify 短路 disabled」,而多了一家已配置的
+    # FCM 之後就不該短路了)。測試紅的是環境,不是程式。
+    #
+    # 這與 gemini / openclaw 那幾顆完全同類:模組層常數 + 預設指 production。
+    # 導在這裡,任何測試都不會意外吃到真憑證;要測「憑證就位」的檔案自己
+    # 硬設 os.environ[...](setdefault 讓位給它),如 test_fcm_android_push。
+    "APNS_KEY_PATH":          os.path.join(_TMP, "no-such-apns-key.p8"),
+    "POCKET_FCM_SA_PATH":     os.path.join(_TMP, "no-such-fcm-sa.json"),
     # gemini_provider.py —— **漏在這張表外面**(2026-11-03 補)。
     # 它在 import 時就把這個 env 讀成模組常數(`_CONFIG_FILE`),所以
     # 「誰先 import 誰決定路徑」。原本只有
