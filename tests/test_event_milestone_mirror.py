@@ -97,6 +97,25 @@ class TestMilestoneMirror(unittest.TestCase):
         types = [r[0] for r in _events(sid)]
         self.assertEqual(types, ["session.status", "turn"])
 
+    def test_suppressed_store_mirrors_nothing_then_resumes(self):
+        """ops #125 第二波:歷史 seed 期間鏡射必須關(seed 卡 id 是 uuid 衍生
+        card-cc-*,與 live 已鏡進 event_log 的 card-cc2-* 不同套,每次重啟都
+        會把重啟前活動窗再灌一份 = app 整段雙胞胎);閂放開後 live 照常。"""
+        sid = "cc2:ms-suppress"
+        st = _store(sid)
+        st.suppress_milestones = True
+        st.upsert_card(carddigest.make_card(
+            "card-cc-seeduuid-0", "", "user", "text",
+            {"text": "歷史 seed 的卡"}, final=True))
+        st.push_turn("end", "t-seed")
+        self.assertEqual(_events(sid), [], "seed 期間不准落持久鏡射")
+        st.suppress_milestones = False
+        st.upsert_card(carddigest.make_card(
+            "card-cc2-ms-suppress-m1", "t1", "assistant", "text",
+            {"text": "live 回覆"}, final=True))
+        self.assertEqual([r[0] for r in _events(sid)], ["card.milestone"],
+                         "閂放開後 live 鏡射必須恢復")
+
     def test_store_without_identity_mirrors_nothing(self):
         st = carddigest.SessionCardStore()     # 沒 media_session_id
         st.upsert_card(carddigest.make_card(
