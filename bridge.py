@@ -4516,10 +4516,61 @@ def _canon_messages(session: str, limit: int = 200):
     rows.reverse()
     # 歷史殘留的排隊回執(#70 只擋新寫入)讀取時一併過濾 —— 與雙源壓重同款
     # 「讀取端治歷史」策略,DB 保持唯讀不清資料。
-    return [{"id": r[0], "role": r[1], "content": r[2],
-             "attachments": json.loads(r[3] or "[]"), "ts": r[4],
-             "status": r[5], "client_id": r[6], "source": "app"}
-            for r in rows if not (r[1] == "assistant" and _is_queue_ack(r[2] or ""))]
+    out = [{"id": r[0], "role": r[1], "content": r[2],
+            "attachments": json.loads(r[3] or "[]"), "ts": r[4],
+            "status": r[5], "client_id": r[6], "source": "app"}
+           for r in rows if not (r[1] == "assistant" and _is_queue_ack(r[2] or ""))]
+    return _canon_dedup_tgm_echo(out)
+
+
+def _canon_dedup_tgm_echo(msgs: list) -> list:
+    """canonical **內部**的 tgm- 回聲雙胞胎壓重(ops #125,讀取端治歷史)。
+
+    病根:hermes v1.0.7+ 的 gateway 對 ACP(app)回合也發 pocket_mirror hook
+    事件,同一則訊息在 canonical 落兩列 —— app 寫的 hex 正本(帶 client_id)
+    + 鏡像 ingest 的 tgm- 回聲。既有 _tg_dup 只壓 state.db 掃描副本,管不到
+    canonical 自己的兩列。這裡沿用 _dual_source_dup 同一套判準(同 role、
+    ±900s、同文或覆蓋率 ≥0.90),**只壓 tgm- 列**:hex 正本永在;純 TG 對話
+    (canonical 只有 tgm- 一列、無 hex 正本)不受影響。ingest 端另有回聲閘
+    (tg_mirror_event 的 app_turn_echo),這裡是歷史雙胞胎(12-20 起已落庫)
+    與閘門漏接(回合收尾競態)的顯示端保險絲。所有讀 _canon_messages 的
+    面(卡片流/合併視圖/預覽/event_log 鏡射)一次全治,DB 保持唯讀。"""
+    canon_pool = [((m.get("ts") or 0), m.get("role"),
+                   _dedup_norm(m.get("content") or ""))
+                  for m in msgs
+                  if not str(m.get("id") or "").startswith("tgm-")
+                  and m.get("role") in ("user", "assistant")]
+    if not canon_pool:
+        return msgs
+    out = []
+    for m in msgs:
+        if (str(m.get("id") or "").startswith("tgm-")
+                and m.get("role") in ("user", "assistant")
+                and _dual_source_dup(_tgm_echo_norm(m.get("content") or ""),
+                                     m.get("role"), m.get("ts") or 0,
+                                     canon_pool)):
+            continue
+        out.append(m)
+    return out
+
+
+def _tgm_echo_norm(t: str) -> str:
+    """tgm- 回聲列的比對鍵:_dedup_norm 之外,再剝掉 bridge 自己注入的
+    runtime 附錄(_resolve_persona_prompt 的「[使用者附件]」OCR 段與
+    「[傳檔給使用者的慣例]」outbox 教學段)。
+
+    回聲帶的是 gateway 看到的**完整 prompt**(原文+注入附錄),canonical hex
+    正本存的是乾淨原文 —— 短訊息(<24 字)配上附錄後,完全相等對不上、
+    _dual_source_dup 的覆蓋率路又被短文守門擋掉,雙胞胎就漏壓(實例:
+    「給你更多內文參考」+ 圖片 OCR 附錄)。附錄標記是 bridge 寫死的字面量,
+    只會出現在注入過的 prompt 裡,從第一個標記起截斷不會誤傷使用者原文。"""
+    norm = _dedup_norm(t)
+    cut = len(norm)
+    for marker in ("[使用者附件]", "[傳檔給使用者的慣例]"):
+        i = norm.find(marker)
+        if i >= 0:
+            cut = min(cut, i)
+    return norm[:cut]
 
 
 def _app_message_seq(m: dict) -> int:
@@ -21498,6 +21549,21 @@ async def tg_mirror_event(request: Request):
     # 改走 Approval Center —— Pocket 才有「可按」的 approval 卡與鎖屏動作鈕。
     if str(body.get("event_type") or "") == "approval:request":
         return await _tg_mirror_approval(session, body)
+    # 回聲閘(ops #125,2026-12-30):app 回合經 ACP 釘在 gateway 的 canonical
+    # TG session 上跑,gateway(hermes v1.0.7+)對這些回合**也**發 agent:start/
+    # agent:end hook 事件(context 一樣是 platform=telegram),pocket_mirror
+    # hook 無從分辨、原樣鏡回來 —— 不擋就是同一則訊息 canonical 落兩列
+    # (app 寫的 hex 正本 + 這裡的 tgm- 回聲,實測差 25ms~7s),app/console
+    # 雙氣泡。app 回合進行中到達的鏡像事件必是本回合的回聲(hook 在
+    # agent:start/agent:end 當下同步 POST,bridge 的 ACP await 還沒返回,
+    # _APP_TURN_INFLIGHT 必然還掛著)→ 直接不落地。真正的 TG 訊息極罕見地
+    # 撞進這個窗口也**不會丟**:state.db 掃描合併(_persona_history→_tg_dup)
+    # 本來就是同一則訊息的第二來源,下一輪掃描就把它帶進畫面/event_log。
+    if _session_turn_in_flight(session):
+        _log_event("tg_mirror_echo_skipped", session=session, role=role,
+                   event_type=str(body.get("event_type") or ""),
+                   content_chars=len(content))
+        return {"ok": True, "ignored": True, "reason": "app_turn_echo"}
     # 兩個 role 都先過媒體萃取(#36:assistant 的 MEDIA:<path> / [Sent …]
     # 鏡射佔位也要還原/翻譯)—— 與 _persona_history 的 state.db 路徑同一套,
     # 兩條路落出同一種文字+附件,合併端同文壓重才對得上(不然 canonical
