@@ -239,10 +239,23 @@ if [ "$INSTALL_OPENCLAW" = "1" ] || [ "$INSTALL_CODEX" = "1" ]; then
 fi
 
 if [ "$INSTALL_OPENCLAW" = "1" ]; then
-  if [ ! -x "$OPENCLAW_INSTALL_DIR/npm/node_modules/.bin/openclaw" ]; then
-    log_step "安裝 OpenClaw $OPENCLAW_VERSION"
+  # 版本同步(ops #128):原本「裝過就跳過」,fleet update 重跑安裝器時
+  # 既有機器永遠吃不到新的版本釘 —— 升級只對新機生效,艦隊安靜地停在
+  # 出生那天的版本。改成比對已裝版本,不符就照釘重裝(npm prefix 原地換)。
+  OPENCLAW_PKG_JSON="$OPENCLAW_INSTALL_DIR/npm/node_modules/openclaw/package.json"
+  OPENCLAW_INSTALLED=""
+  if [ -f "$OPENCLAW_PKG_JSON" ]; then
+    OPENCLAW_INSTALLED="$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('version',''))" "$OPENCLAW_PKG_JSON" 2>/dev/null || true)"
+  fi
+  if [ "$OPENCLAW_INSTALLED" != "$OPENCLAW_VERSION" ]; then
+    log_step "安裝 OpenClaw $OPENCLAW_VERSION(機上:${OPENCLAW_INSTALLED:-無})"
     mkdir -p "$OPENCLAW_INSTALL_DIR/npm" "$OPENCLAW_INSTALL_DIR/home/state"
     PATH="$NODE_ROOT/bin:$PATH" npm install --silent --prefix "$OPENCLAW_INSTALL_DIR/npm" "openclaw@$OPENCLAW_VERSION"
+    # 新版 npm 的 allow-scripts 閘門會把 postinstall(bundled plugins)擋成
+    # pending,無人值守下沒人去按 —— 明確核准再補跑,否則外掛少一截且無聲。
+    ( cd "$OPENCLAW_INSTALL_DIR/npm" \
+      && PATH="$NODE_ROOT/bin:$PATH" npm approve-scripts --all >/dev/null 2>&1 \
+      && PATH="$NODE_ROOT/bin:$PATH" npm rebuild --silent openclaw >/dev/null 2>&1 ) || true
   fi
   PATH="$NODE_ROOT/bin:$PATH" "$OPENCLAW_INSTALL_DIR/npm/node_modules/.bin/openclaw" --version >/dev/null
   # gateway token:每台隨機(mac 版的固定預設是 dev 靶機遺留,公開安裝不可沿用)
@@ -489,6 +502,9 @@ install_hermes_python() {
   HERMES_PYTHON="$(command -v "$py")"
 }
 
+# 注意(ops #128):Hermes 刻意**不做**版本同步 —— venv 重建要幾分鐘、
+# 失敗面大(依賴解析/Python 版本),不適合塞進無人值守的 fleet update。
+# 既有 hermes 機型要升級走獨立維運(或重 provision);這裡只管新機裝對版。
 if [ "$INSTALL_HERMES" = "1" ] && [ ! -x "$HERMES_INSTALL_DIR/runtime/venv/bin/hermes" ]; then
   log_step "安裝 Hermes(選配,${HERMES_REF:-預設分支})"
   install_hermes_python
@@ -699,8 +715,14 @@ if [ "$INSTALL_CLAUDE" = "1" ] && ! command -v claude >/dev/null 2>&1; then
   fi
 fi
 
-if [ "$INSTALL_CODEX" = "1" ] && ! command -v codex >/dev/null 2>&1; then
-  log_step "安裝 Codex $CODEX_VERSION"
+# Codex 版本同步(ops #128):同 openclaw 的理由 —— 只看「有沒有」會讓
+# 既有機器永遠停在出生版;比對 `codex --version` 輸出(形如 codex-cli 0.180.0)。
+CODEX_CURRENT=""
+if command -v codex >/dev/null 2>&1; then
+  CODEX_CURRENT="$(PATH="$NODE_ROOT/bin:$PATH" codex --version 2>/dev/null | head -1 || true)"
+fi
+if [ "$INSTALL_CODEX" = "1" ] && [ "${CODEX_CURRENT#*codex-cli }" != "$CODEX_VERSION" ]; then
+  log_step "安裝 Codex $CODEX_VERSION(機上:${CODEX_CURRENT:-無})"
   # npm 裝進使用者自己的 prefix(不是 sudo npm -g)。bridge 的
   # _resolve_codex_bin() 會依序找 CODEX_BIN → ~/.codex/packages/… →
   # ~/.local/bin/codex → PATH,所以放進 ~/.local 就找得到。
@@ -782,14 +804,24 @@ fi
 
 # ── cloudflared(公網保底 quick tunnel) ──────────────────────────────────
 CLOUDFLARED_BIN="$HOME/.local/bin/cloudflared"
-if [ "$INSTALL_TUNNEL" = "1" ] && [ ! -x "$CLOUDFLARED_BIN" ]; then
-  if command -v cloudflared >/dev/null; then
+if [ "$INSTALL_TUNNEL" = "1" ]; then
+  if [ ! -x "$CLOUDFLARED_BIN" ] && command -v cloudflared >/dev/null; then
+    # 系統自帶的交給系統套件管理,不動版本。
     CLOUDFLARED_BIN="$(command -v cloudflared)"
   else
-    log_step "下載 cloudflared $CLOUDFLARED_VERSION($CF_ARCH)"
-    mkdir -p "$HOME/.local/bin"
-    curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$CF_ARCH" -o "$CLOUDFLARED_BIN"
-    chmod +x "$CLOUDFLARED_BIN"
+    # 我們自管的那份:版本同步(ops #128),不符就照釘重抓。
+    CF_CURRENT=""
+    [ -x "$CLOUDFLARED_BIN" ] && CF_CURRENT="$("$CLOUDFLARED_BIN" --version 2>/dev/null | head -1 || true)"
+    case "$CF_CURRENT" in
+      *"$CLOUDFLARED_VERSION"*) : ;;
+      *)
+        log_step "下載 cloudflared $CLOUDFLARED_VERSION($CF_ARCH;機上:${CF_CURRENT:-無})"
+        mkdir -p "$HOME/.local/bin"
+        curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$CF_ARCH" -o "$CLOUDFLARED_BIN.tmp"
+        chmod +x "$CLOUDFLARED_BIN.tmp"
+        mv -f "$CLOUDFLARED_BIN.tmp" "$CLOUDFLARED_BIN"
+        ;;
+    esac
   fi
 fi
 
