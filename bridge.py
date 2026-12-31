@@ -21995,9 +21995,22 @@ async def v2_agents(request: Request):
          "status": "ready", "auth": {"connected": True, "account": None}, "can_create": False},
         {"provider": "codex", "name": "Codex", "kind": "code_agent",
          "status": "ready", "auth": {"connected": True, "account": None}, "can_create": True},
+    ] + ([
+        # Hermes 以前是**無條件**寫死在這份清單裡的 —— 其餘每個 provider 都有
+        # `X.configured()` 閘,只有它沒有。於是任何沒裝 Hermes 的主機(既有的
+        # OpenClaw 檔雲端龍蝦、精簡安裝的 BYO 機器,以及 2026-12-31 新增的
+        # bridge 檔「乙案」機器)都會對 app 宣稱自己有 Hermes:使用者看得到
+        # 那一列、點得進去、然後回合壞掉 —— 而「功能看起來像壞掉」正是
+        # `_host_capabilities()` 檔頭那段話要避免的事。
+        #
+        # 判準直接沿用 `_host_capabilities()` 已經在用的那一個
+        # (`os.path.exists(HERMES_BIN)`),不另外發明一套:同一台機器上
+        # `/health` 的 capabilities 與這份清單必須說同一句話,否則 app 兩邊
+        # 讀到的事實會互相矛盾。`HERMES_BIN` 本身會依序找三個候選路徑、
+        # 也吃 env 覆蓋,所以真的裝了 Hermes 的主機不會被誤殺。
         {"provider": "hermes", "name": "Hermes", "kind": "persona",
          "status": "ready", "auth": {"connected": True, "account": None}, "can_create": False},
-    ] + ([
+    ] if os.path.exists(HERMES_BIN) else []) + ([
         {"provider": "openclaw", "name": "OpenClaw", "kind": "code_agent",
          "status": "ready", "auth": {"connected": True, "account": None}, "can_create": False},
     ] if OPENCLAW.configured() else []) + ([
