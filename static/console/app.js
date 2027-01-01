@@ -309,7 +309,10 @@ async function loadSessions(resetOrder = false) {
       return live?._statusRevision > (statusRevision || 0)
         ? {...s, status:live.status, meta:{...s.meta, ...live.meta}, _statusRevision:live._statusRevision} : s;
     });
-    if (resetOrder === true) sessionOrder.clear();
+    if (resetOrder === true) { sessionOrder.clear(); freshOrder.clear(); }
+    // 最新的活動時間**每次都收**（修 ①）。要不要真的拿去重排，交給
+    // renderSessions 裡的 commitOrderIfIdle 判斷 —— 收資料與套用次序分開。
+    for (const s of state.sessions) freshOrder.set(s.id, activityTime(s.last_event_at));
     for (const s of state.sessions) applyReadState(s.id, s.read_state);
     state.host = d.host_name || location.hostname;
     state.listHealth = "ready";
@@ -368,7 +371,48 @@ function sessionRank(s) {
 // 資料到達順序飄)。
 const RANK_DEMOTE_MS = 15000;
 const rankMemo = new Map();   // id → { rank, pending, since }
-const sessionOrder = new Map();
+
+// 同級之內的「最近活動」次序。
+//
+// ⚠️ 2027-01-01（修 ①）：以前 `sessionOrder` **只在開頁或按 ↻ 時寫一次**，
+// 之後整個頁面生命週期都不再更新 —— 所以剛收到新回覆的那條**不會往上移**，
+// 切去別的分頁再回來也不會。機主回報「工作階段列表的工作邏輯有點奇怪」
+// 就是這個：清單顯示的是**開頁當下**的次序，不是現在的。
+//
+// 但那個凍結不是憑空來的：2026-11-13 機主回報過「執行中跑上去又跑下來」，
+// 在手要按下去的瞬間列被抽走。所以**不能**直接改成「隨時重排」。
+//
+// 現在分成兩份：`freshOrder` 永遠跟著伺服器更新，`sessionOrder` 是**真的套用
+// 在排序上**的那份；只有在「使用者沒有正在用這份清單」時才把前者搬進後者。
+// 游標移開／焦點離開時補做一次並重畫。
+// 換句話說：**不在游標底下重排**，而不是**永遠不重排**。
+const sessionOrder = new Map();   // 已套用
+const freshOrder = new Map();     // 伺服器最新，等安全時機才套用
+
+// 「正在用這份清單」= 焦點在裡面，或游標停在上面。
+//
+// 清單元素由呼叫端傳進來，**不在這裡用 id 去全域找** —— 呼叫端
+// （renderSessions / settle）手上本來就有它，多一次 getElementById 既無謂，
+// 也會讓這段只能在有完整 document 的環境裡跑。
+function listInteracting(el) {
+  if (!el) return false;
+  // :hover 在觸控裝置上可能永遠為假 —— 那正好，觸控本來就沒有「游標停著」。
+  if (typeof el.matches === "function") {
+    try { if (el.matches(":hover")) return true; } catch { /* 選擇器不支援 */ }
+  }
+  if (typeof document === "undefined" || !document.activeElement) return false;
+  return typeof el.contains === "function" && el.contains(document.activeElement);
+}
+
+// 回傳「有沒有真的變動」，讓呼叫端決定要不要重畫（沒變就別重畫）。
+function commitOrderIfIdle(el) {
+  if (listInteracting(el)) return false;
+  let changed = false;
+  for (const [id, t] of freshOrder) {
+    if (sessionOrder.get(id) !== t) { sessionOrder.set(id, t); changed = true; }
+  }
+  return changed;
+}
 
 function stickyRank(s, now) {
   const raw = sessionRank(s);
@@ -592,26 +636,57 @@ function openFolderPick(s) {
 
 // 清單篩選/搜尋:all=全部、attn=需要我(actionable/needs_input=rank 0)、unread=未讀。
 // 搜尋沿用 ⌘K 的 workMatches(含 CJK 摺疊),比對 title/id/provider/workdir。
-function sessionVisible(s) {
+//
+// ⚠️ 2027-01-01（修 ④）：`ranks` 由呼叫端（renderSessions）算好一次傳進來，
+// **排序與篩選必須看同一份**。以前篩選用的是生的 `sessionRank`、排序用的是
+// 帶 15 秒遲滯的 `stickyRank`，兩套判定會不一致 —— 開著「需要我」時，某列
+// 可能位置還在上面、人已經被濾掉（或反過來），消失的時機跟看起來該消失的
+// 時機差 15 秒。判定只能有一個來源。
+function sessionVisible(s, ranks) {
   const f = state.listFilter;
-  if (f === "attn" && sessionRank(s) !== 0) return false;
+  if (f === "attn" && ranks.get(s.id) !== 0) return false;
   if (f === "unread" && !sessionUnread(s)) return false;
   if (state.listQuery && !workMatches(s, state.listQuery)) return false;
   return true;
 }
 
-function sortSessions(rows, now) {
-  // Capture recency once per page visit / explicit refresh. Stream updates must
-  // not shuffle rows while the user is reading or about to click one.
+// `ranks` 省略時自己算一份 —— 與 2027-01-01 以前的行為**逐位元相同**，
+// 既有單元測試（console_delivery_sort）用兩個參數呼叫，契約不變。
+// 正式路徑（renderSessions）一定要傳，那份才是與篩選共用的同一份（④）。
+function sortSessions(rows, now,
+                      ranks = new Map(rows.map(s => [s.id, stickyRank(s, now)]))) {
+  // 首見的列要有個次序值才排得動（freshOrder 還沒收到就退回它自己的時間戳）。
   for (const s of rows) if (!sessionOrder.has(s.id)) {
-    sessionOrder.set(s.id, activityTime(s.last_event_at));
+    sessionOrder.set(s.id, freshOrder.get(s.id) ?? activityTime(s.last_event_at));
   }
-  const ranks = new Map(rows.map(s => [s.id, stickyRank(s, now)]));
   return rows.sort((a, b) =>
     ((isPinned(b.id) ? 1 : 0) - (isPinned(a.id) ? 1 : 0)) ||
     (ranks.get(a.id) - ranks.get(b.id)) ||
     (sessionOrder.get(b.id) - sessionOrder.get(a.id)) ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+// 群組順序:固定，且**與有沒有在篩選無關**。
+//
+// ⚠️ 2027-01-01（修 ②③）：以前沒篩選時群組是預置的四個工具（固定次序），
+// 一旦按下「需要我」或「未讀」就改成「資料到達順序」—— 所以按一下篩選，
+// 整排群組會重新洗牌（②）。而第五個以後的工具（OpenClaw / Grok / OpenCode）
+// 因為從來不在預置名單裡，永遠跟著 API 回傳順序飄（③）。
+// 現在一律照本表排；表內沒有的未知來源排到最後，並按鍵名排序，
+// 讓次序**完全確定**，不受資料到達順序影響。
+const PROVIDER_ORDER = ["hermes", "claude_code", "codex", "gemini",
+                        "openclaw", "grok", "opencode"];
+function providerSortKey(p) {
+  const i = PROVIDER_ORDER.indexOf(p);
+  return i === -1 ? PROVIDER_ORDER.length : i;   // 未知來源墊底
+}
+function orderProviderGroups(byProv) {
+  const keys = Array.from(byProv.keys()).sort((a, b) =>
+    providerSortKey(a) - providerSortKey(b) ||
+    (a < b ? -1 : a > b ? 1 : 0));
+  const out = new Map();
+  for (const k of keys) out.set(k, byProv.get(k));
+  return out;
 }
 
 const PROVIDER_NAV = {
@@ -667,6 +742,16 @@ function listEmptyHTML(icon, title, hint, action = "") {
 function bindSessionListClicks(el) {
   if (el._clickBound) return;
   el._clickBound = true;
+  // 修 ①：游標移開／焦點離開 → 這時候重排是安全的，補做一次。
+  // 不加這兩個，「不在游標底下重排」就會變成「只要滑過一次就永遠不重排」。
+  // 只有真的有變動才重畫（commitOrderIfIdle 回傳 false 就什麼都不做）。
+  const settle = () => { if (commitOrderIfIdle(el)) renderSessions(); };
+  el.addEventListener("mouseleave", settle);
+  el.addEventListener("focusout", (ev) => {
+    // 焦點還在清單內（列與列之間移動）不算離開。
+    if (ev.relatedTarget && el.contains(ev.relatedTarget)) return;
+    settle();
+  });
   el.addEventListener("click", (ev) => {
     if (ev.target.closest(".list-empty-new")) { $("newsess").classList.remove("hidden"); return; }
     if (ev.target.closest(".list-empty-clear")) {   // 清除篩選 → 回全部
@@ -709,7 +794,12 @@ function renderSessions() {
   // 篩選/搜尋。有在篩時,只顯示有命中的 provider 群組(空群組不顯示「無對話」,
   // 否則一篩就滿屏空群組);零命中給明確訊息 + 清除鈕,不是一片空白。
   const filtering = !!(state.listQuery || (state.listFilter && state.listFilter !== "all"));
-  const visible = filtering ? state.sessions.filter(sessionVisible) : state.sessions;
+  // 緊急度**一次算完、排序與篩選共用**（修 ④），並在使用者沒在操作清單時
+  // 把最新的活動次序搬進來（修 ①）。兩者都必須在 filter/sort 之前做完。
+  const now = Date.now();
+  const ranks = new Map(state.sessions.map(s => [s.id, stickyRank(s, now)]));
+  commitOrderIfIdle(el);
+  const visible = filtering ? state.sessions.filter(s => sessionVisible(s, ranks)) : state.sessions;
   if (!visible.length) {
     el._provGroups = null;
     el._orderedIds = null;
@@ -727,7 +817,7 @@ function renderSessions() {
   // 固定的空群組只在「依工具」檢視下預置(四個常駐工具,空的也要看得到)。
   // 依資料夾時不預置空資料夾 —— 一個沒有任何會話的資料夾在清單上只是噪音,
   // 它仍然存在(指派對話框裡找得到),只是不佔一格。
-  const byProv = filtering || folders ? new Map()
+  let byProv = filtering || folders ? new Map()
     : new Map(["hermes", "claude_code", "codex", "gemini"].map(p => [p, []]));
   for (const s of visible) {
     const p = folders ? folderOf(s)
@@ -739,9 +829,13 @@ function renderSessions() {
     // 未分類排最後 —— 它是「還沒整理的那堆」,不該擋在整理好的前面。
     const rest = byProv.get(FOLDER_UNASSIGNED);
     if (rest) { byProv.delete(FOLDER_UNASSIGNED); byProv.set(FOLDER_UNASSIGNED, rest); }
+  } else {
+    // 依工具檢視:群組一律照 PROVIDER_ORDER 排（修 ②③）。
+    // 上面的預置只決定「空群組要不要看得到」，**不該順便決定次序** ——
+    // 以前次序是預置的副作用，所以一篩選（不預置）就整排洗牌。
+    byProv = orderProviderGroups(byProv);
   }
-  const now = Date.now();
-  for (const rows of byProv.values()) sortSessions(rows, now);
+  for (const rows of byProv.values()) sortSessions(rows, now, ranks);
 
   reconcileSessionList(el, byProv);
 
@@ -4184,7 +4278,9 @@ async function main() {
       onOpen: () => {},
       onDenied: code => { if (code === 401) void leaveConsole(); else setConn(false, "無權讀取清單更新"); },
     });
-    document.addEventListener("visibilitychange", () => { if (!document.hidden && !signingOut) loadSessions(); });
+    // 修 ①：切回這個分頁時帶 resetOrder —— 人離開過，回來要看到**現在**的次序，
+    // 不是離開前凍結的那份。這是重排最安全的時機（手不在清單上）。
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && !signingOut) loadSessions(true); });
     return;
   }
   let listCursor = 0;
