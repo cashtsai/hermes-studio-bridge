@@ -156,6 +156,63 @@ test('表外的未知來源排到最後並按名字排序（次序完全確定�
     ['codex', 'aaa_unknown', 'zzz_unknown']);
 });
 
+// ── 「剛完成」層：對齊 App 的 InboxDoneTracker ─────────────────────
+// 機主 2027-01-02：「執行中的時候會跑到最上面，結果執行完的時候他的排序會跑到
+// 原本的地方」。App（SettleLifecycle.swift）的語意是「進行中 → 閒置 = 剛完成，
+// 浮回一般層頂部帶完成標記」。
+test('執行完不會掉回原本的位置，而是排在同一層的前面（對齊 App）', () => {
+  const c = listCtx();
+  // 兩條 idle，old 的活動時間比較新 → 平常 old 在前。
+  const old_ = row('old', 'idle', 9);
+  const ran = row('ran', 'idle', 1);
+  const base = ranksFor(c, [old_, ran], 0);
+  assert.deepEqual(Array.from(c.sortSessions([old_, ran], 0, base, new Set()), s => s.id),
+    ['old', 'ran'], '前提:沒有完成標記時 ran 排在後面');
+
+  // ran 跑過一輪（busy → idle）。
+  c.updateDoneTracker(new Set(['ran']), 1000);
+  const done = c.updateDoneTracker(new Set(), 2000);
+  assert.deepEqual(Array.from(done), ['ran']);
+
+  assert.deepEqual(Array.from(c.sortSessions([old_, ran], 2000, base, done), s => s.id),
+    ['ran', 'old'], '剛完成的要排到同層前面，不是掉回原位');
+});
+
+test('「剛完成」不會蓋過真正在等你的（它只在同一層內生效）', () => {
+  const c = listCtx();
+  const waiting = row('waiting', 'awaiting');     // rank 0 = 需要你
+  const ran = row('ran', 'idle', 1);              // rank 2
+  const ranks = ranksFor(c, [waiting, ran], 0);
+  c.updateDoneTracker(new Set(['ran']), 1000);
+  const done = c.updateDoneTracker(new Set(), 2000);
+  assert.deepEqual(Array.from(c.sortSessions([ran, waiting], 2000, ranks, done), s => s.id),
+    ['waiting', 'ran'], '需要你永遠在剛完成之前');
+});
+
+test('完成標記 10 分鐘後自己過期（不會永遠掛在那裡）', () => {
+  const c = listCtx();
+  c.updateDoneTracker(new Set(['a']), 0);
+  assert.deepEqual(Array.from(c.updateDoneTracker(new Set(), 1000)), ['a']);
+  assert.deepEqual(Array.from(c.updateDoneTracker(new Set(), 1000 + 599999)), ['a']);
+  assert.deepEqual(Array.from(c.updateDoneTracker(new Set(), 1000 + 600000)), [],
+    '到 10 分鐘就過期');
+});
+
+test('打開該對話就清掉完成標記（同 App 的 markSeen）', () => {
+  const c = listCtx();
+  c.updateDoneTracker(new Set(['a']), 0);
+  assert.deepEqual(Array.from(c.updateDoneTracker(new Set(), 1000)), ['a']);
+  c.markDoneSeen('a');
+  assert.deepEqual(Array.from(c.updateDoneTracker(new Set(), 2000)), []);
+});
+
+test('一直在跑的不算剛完成（只有 busy→idle 的那一刻才算）', () => {
+  const c = listCtx();
+  c.updateDoneTracker(new Set(['a']), 0);
+  assert.deepEqual(Array.from(c.updateDoneTracker(new Set(['a']), 1000)), [],
+    '還在跑 → 不該有完成標記');
+});
+
 test('固定表涵蓋 PROVIDER_NAV 的每一個來源（新增 provider 時不會悄悄變成「未知」墊底）', () => {
   const c = listCtx();
   for (const key of Object.keys(c.PROVIDER_NAV)) {

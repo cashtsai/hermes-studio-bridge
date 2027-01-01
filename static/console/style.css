@@ -270,6 +270,11 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);
 .sess-preview{min-width:0;overflow:hidden;text-overflow:ellipsis;}
 .st{padding:0 8px;border-radius:var(--field-radius);font-size:13px;line-height:1.6;background:var(--panel-2);}
 .unread-mark{display:inline-block;margin-inline-start:8px;color:var(--accent);font-size:12px;font-weight:700;}
+/* 「剛完成」—— 進行中 → 閒置 的那一刻起 10 分鐘內（或被打開前）顯示。
+   它解釋了「這列為什麼在這個位置」：剛跑完的排在同一層的前面，不是掉回原位。
+   刻意**不用** accent 色 —— accent 是「需要你」的顏色，剛完成不需要你動手。 */
+.sess-done{display:inline-block;margin-inline-start:8px;padding:0 6px;border-radius:var(--field-radius);
+  background:var(--panel-2);color:var(--dim);font:600 11px/1.7 var(--mono);vertical-align:middle;}
 .empty,.placeholder{color:var(--dim);padding:24px 16px;text-align:center;}
 .empty.err,.placeholder.err{color:var(--bad);}
 

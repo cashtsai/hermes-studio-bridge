@@ -654,17 +654,56 @@ function sessionVisible(s, ranks) {
 // 既有單元測試（console_delivery_sort）用兩個參數呼叫，契約不變。
 // 正式路徑（renderSessions）一定要傳，那份才是與篩選共用的同一份（④）。
 function sortSessions(rows, now,
-                      ranks = new Map(rows.map(s => [s.id, stickyRank(s, now)]))) {
+                      ranks = new Map(rows.map(s => [s.id, stickyRank(s, now)])),
+                      recentlyDone = new Set()) {
   // 首見的列要有個次序值才排得動（freshOrder 還沒收到就退回它自己的時間戳）。
   for (const s of rows) if (!sessionOrder.has(s.id)) {
     sessionOrder.set(s.id, freshOrder.get(s.id) ?? activityTime(s.last_event_at));
   }
+  // 「剛完成」只在**同一層之內**把列排到前面（App 的 `normalDone + normalRest`）。
+  // 它不是獨立的一層，也不會把列拉過「需要你」或「進行中」—— 否則剛跑完的
+  // 東西會蓋過真正在等你的東西。
+  const done = (id) => (recentlyDone.has(id) ? 0 : 1);
   return rows.sort((a, b) =>
     ((isPinned(b.id) ? 1 : 0) - (isPinned(a.id) ? 1 : 0)) ||
     (ranks.get(a.id) - ranks.get(b.id)) ||
+    (done(a.id) - done(b.id)) ||
     (sessionOrder.get(b.id) - sessionOrder.get(a.id)) ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
+
+// ── 「剛完成」層（2027-01-02）──────────────────────────────────────
+//
+// 機主回報：「執行中的時候會跑到最上面，結果執行完的時候他的排序會跑到
+// 原本的地方，我覺得很困惑，他的邏輯跟 app 內不一樣」。
+//
+// `✅已驗` App 端（`Pocket iOS/Studio/SettleLifecycle.swift` 的
+// `InboxLayering.layout` + `InboxDoneTracker`，依據
+// `docs/T3CODE_UX_RESEARCH_20261106`）的語意是：
+//   · 列先按「釘選 → 最近活動」排好，**分層只決定落在哪一區，不改層內次序**
+//   · **進行中 → 閒置 = 剛完成 → 浮回「一般」層的頂部並帶完成標記**
+//   · 標記活 10 分鐘，或被點開就清
+//
+// Console 以前沒有「剛完成」這一層：執行完就直接掉回 idle 層，落在它**原本
+// 的位置** —— 這就是困惑的來源。現在補上，語意與 App 對齊。
+//
+// 純狀態機、吃輪詢差分，不需要任何新端點（與 App 同一套作法）。
+const INBOX_DONE_KEEP_MS = 600000;            // 10 分鐘，與 App 的 keep 相同
+const doneTracker = { working: new Set(), doneAt: new Map() };
+
+// 餵這一輪的「進行中」集合；回傳目前仍新鮮的「剛完成」集合。
+function updateDoneTracker(busyIds, now) {
+  for (const id of doneTracker.working) {
+    if (!busyIds.has(id)) doneTracker.doneAt.set(id, now);   // 上輪忙、這輪不忙
+  }
+  doneTracker.working = busyIds;
+  for (const [id, at] of doneTracker.doneAt) {
+    if (now - at >= INBOX_DONE_KEEP_MS) doneTracker.doneAt.delete(id);
+  }
+  return new Set(doneTracker.doneAt.keys());
+}
+// 使用者點開了 → 完成標記已經被看見，清掉（同 App 的 markSeen）。
+function markDoneSeen(id) { doneTracker.doneAt.delete(id); }
 
 // 群組順序:固定，且**與有沒有在篩選無關**。
 //
@@ -718,7 +757,9 @@ function sessionRowHTML(s) {
   const provider = providerIdentity(s.provider);
   return '<button type="button" class="sess' + (active ? " active" : "") + (pinned ? " pinned" : "") +
     '" data-id="' + esc(s.id) + '" aria-current="' + (active ? "true" : "false") + '">' +
-    '<span class="sess-name">' + esc(s.title || s.id) + locked + unreadMark(s) + "</span>" +
+    '<span class="sess-name">' + esc(s.title || s.id) + locked + unreadMark(s) +
+    (renderSessions._done?.has(s.id) && !active
+      ? '<span class="sess-done" title="剛跑完，還沒打開過">剛完成</span>' : "") + "</span>" +
     '<span class="sess-sub"><span class="sess-provider" title="' + esc(provider.name) +
     '" aria-label="' + esc(provider.name) + '">' + esc(provider.code) + '</span><span class="st st-' + esc(s.status || "idle") + '">' +
     (phaseGlyph(s) ? esc(phaseGlyph(s)) + " " : "") + esc(workPhase(s)) +
@@ -798,6 +839,11 @@ function renderSessions() {
   // 把最新的活動次序搬進來（修 ①）。兩者都必須在 filter/sort 之前做完。
   const now = Date.now();
   const ranks = new Map(state.sessions.map(s => [s.id, stickyRank(s, now)]));
+  // rank 1 = 進行中（run/running/busy/queued/dispatching）。用算好的 ranks 當
+  // busy 來源，才不會出現「排序覺得它在跑、完成追蹤覺得它停了」兩套看法。
+  const busyIds = new Set();
+  for (const [id, r] of ranks) if (r === 1) busyIds.add(id);
+  const recentlyDone = updateDoneTracker(busyIds, now);
   commitOrderIfIdle(el);
   const visible = filtering ? state.sessions.filter(s => sessionVisible(s, ranks)) : state.sessions;
   if (!visible.length) {
@@ -835,7 +881,11 @@ function renderSessions() {
     // 以前次序是預置的副作用，所以一篩選（不預置）就整排洗牌。
     byProv = orderProviderGroups(byProv);
   }
-  for (const rows of byProv.values()) sortSessions(rows, now, ranks);
+  for (const rows of byProv.values()) sortSessions(rows, now, ranks, recentlyDone);
+  // 讓列自己知道要不要畫「剛完成」標記 —— sessionRowHTML 只拿得到 session，
+  // 拿不到這一輪算出來的集合，所以在這裡掛上去（keyed diff 比對的是產出的
+  // HTML 字串，所以標記消失時那一列會正確地就地更新）。
+  renderSessions._done = recentlyDone;
 
   reconcileSessionList(el, byProv);
 
@@ -1126,6 +1176,7 @@ function openSession(id, preserveMode = false, focusInput = true) {
   clearTimeout(snapshotRetry);
   if (state.stopStream) { state.stopStream(); state.stopStream = null; }
   state.current = id;
+  markDoneSeen(id);            // 打開了 → 「剛完成」標記已看見（同 App 的 markSeen）
   if (resumePreference()) rememberWork(id);
   state.cards = []; state.latestSeq = 0; bodyHtmlCache.clear(); busyStartAt = 0;
   if (!preserveMode) window.PocketConsoleMode?.set("agents");
