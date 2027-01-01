@@ -261,6 +261,9 @@ async function leaveConsole(broadcast = false) {
     localStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(LOGOUT_EVENT);
+    // 押著沒送的訊息不留在登出後的機器上(內容是使用者打的字)。
+    holdQueues.clear();
+    try { localStorage.removeItem(QUEUE_KEY); } catch (_) {}
     state.token = null;
     location.replace("/console?signin=1");
   } catch (_) {
@@ -1127,7 +1130,7 @@ function showHome() {
   state.busy = false; state.phase = "idle"; bodyHtmlCache.clear(); syncBusyBar(false);
   syncControls();
   writeHash(null);
-  for (const id of ["stream-head", "approval", "cards", "composer", "delivery", "atts"]) $(id).classList.add("hidden");
+  for (const id of ["stream-head", "approval", "cards", "composer", "delivery", "atts", "queued"]) $(id).classList.add("hidden");
   $("cards").replaceChildren();
   $("main").classList.add("at-home");
   $("handoff").classList.remove("hidden");
@@ -1189,6 +1192,7 @@ function openSession(id, preserveMode = false, focusInput = true) {
   $("composer").classList.remove("hidden");
   setStreamHealth("連線中", true);
   showDraft(id);
+  renderQueue();               // 換對話 → 押件清單跟著換(上一條的不能留在畫面上)
   const s = state.sessions.find((x) => x.id === id) || {};
   $("sh-provider").textContent = PROVIDER_LABEL[s.provider] || s.provider || "";
   $("sh-name").textContent = s.title || id;
@@ -2390,6 +2394,9 @@ function updateStatusChip(phase, meta = {}) {
     else if (!busyStartAt) busyStartAt = Date.now();
   } else busyStartAt = 0;
   syncBusyBar(working);
+  // 閒下來就放行押著的訊息 —— 與 App 的 drainNext 同一個位置、同一套判斷
+  // (讀的是畫面上那個忙碌狀態,不是另一份)。drainQueue 自己擋 locked 與重入。
+  if (!working) void drainQueue(state.current);
   // 回合完成(忙→不忙、非鎖定、非需你處理):完成音＋通知(分頁隱藏才發通知)。
   if (wasBusy && !state.busy && !locked && phase !== "needs_input" && phase !== "waiting_approval") {
     resetForceStop();                         // 停止已自然達成,收掉強制停止升級
@@ -2497,6 +2504,174 @@ function finishInput(id, d, notice) {
   showDraft(id);
 }
 
+// 佇列:忙碌時押在 console 這一端,而不是直接丟進主機的佇列。
+//
+// 機主 2027-01-02 回報:「排入佇列都不知道啥時才會真的排進去,然後正在佇列的
+// 訊息也看不見」。根因是兩種佇列被混成同一句話:
+//   ‧ 主機佇列 —— 以前 console 的唯一行為。POST 出去、bridge 回 `queued`,
+//     訊息已經在主機手上 → 看不見,**也取消不掉**。App 的 QueuedStrip 對人格
+//     那條線同樣只傳 nil(不給取消鈕),就是這個理由:「client 無法安全取消」。
+//   ‧ 本機佇列 —— App 的 CC / CX 走的路:忙碌時不往對面貼字,押在 client 端
+//     (StudioSendLedger 的 `.queuedLocal`),閒下來再一則一則放行。押著的東西
+//     看得見、取消得掉。
+// console 照抄第二種。第一種保留成「立刻送出」那顆鈕 —— 按下去就是交給主機,
+// 而且**講明按了之後不能取消**,而不是讓人在不知情的狀況下掉進去。
+//
+// 附件不押:`d.atts` 是 data URL(單檔可到 8MB),押著就得進 localStorage,
+// 會撐爆配額。帶附件的訊息維持舊行為直送主機佇列 —— 比「押著但重新整理就
+// 沒了」誠實。
+const QUEUE_KEY = "pocket-console-queue";
+const QUEUE_MAX = 20;                  // 每條 session 的押件上限(防呆,不是配額)
+const QUEUE_TEXT_MAX = 20000;          // 單則上限;超過就不押(localStorage 配額)
+const holdQueues = new Map();          // session id → [{cid, content, text, at}]
+const draining = new Set();            // 正在放行的 session(防重入)
+let holdQueuesLoaded = false;
+
+// 押件只存純文字,所以整份放 localStorage 是安全的;讀失敗就當沒有(壞掉的
+// 快取不該讓整個 console 開不起來)。
+function loadHoldQueues() {
+  if (holdQueuesLoaded) return;
+  holdQueuesLoaded = true;
+  try {
+    const raw = JSON.parse(localStorage.getItem(QUEUE_KEY));
+    if (!raw || typeof raw !== "object") return;
+    for (const [id, items] of Object.entries(raw)) {
+      if (!Array.isArray(items)) continue;
+      const clean = items.filter(it => it && typeof it.cid === "string"
+        && typeof it.content === "string").slice(0, QUEUE_MAX);
+      if (clean.length) holdQueues.set(id, clean);
+    }
+  } catch (_) { /* 壞掉的快取 = 沒有佇列 */ }
+}
+
+function saveHoldQueues() {
+  try {
+    const out = {};
+    for (const [id, items] of holdQueues) if (items.length) out[id] = items;
+    if (Object.keys(out).length) localStorage.setItem(QUEUE_KEY, JSON.stringify(out));
+    else localStorage.removeItem(QUEUE_KEY);
+  } catch (_) { /* 配額滿/隱私模式:佇列退回只活在這個分頁,功能照舊 */ }
+}
+
+function queueFor(id) {
+  loadHoldQueues();
+  if (!holdQueues.has(id)) holdQueues.set(id, []);
+  return holdQueues.get(id);
+}
+function queueDepth(id) { return id ? queueFor(id).length : 0; }
+
+// 人話要回答的是「什麼時候才會真的送出去」,不是「有東西在排隊」。
+function queueLabel(n) {
+  if (n <= 0) return "";
+  return n > 1
+    ? "已押著 " + n + " 則 · 這輪執行完依序送出"
+    : "已押著 1 則 · 這輪執行完才送出";
+}
+
+// 押不押得住:只有「看得到狀態而且正在忙」的那條 session 才押。帶附件、
+// 被別人佔用(locked)、不是當前這條 → 維持舊行為直送。
+function shouldHold(id, hasAtts) {
+  if (!id || hasAtts) return false;
+  if (id !== state.current) return false;
+  if (state.statusMeta && state.statusMeta.locked) return false;
+  return state.busy === true || state.phase === "queued";
+}
+
+// 回傳 false = 沒押住(上限/太長),呼叫端要退回直送,不能靜默吃掉。
+function holdMessage(id, item) {
+  const q = queueFor(id);
+  if (q.length >= QUEUE_MAX) return false;
+  if (typeof item.content !== "string" || item.content.length > QUEUE_TEXT_MAX) return false;
+  q.push(item);
+  saveHoldQueues();
+  return true;
+}
+
+// cid 省略 = 整條清空。回傳真的被取消的則數(呼叫端用來決定要不要出提示)。
+function cancelQueued(id, cid) {
+  const q = queueFor(id);
+  const before = q.length;
+  if (cid === undefined) q.length = 0;
+  else {
+    const i = q.findIndex(it => it.cid === cid);
+    if (i >= 0) q.splice(i, 1);
+  }
+  if (q.length !== before) saveHoldQueues();
+  return before - q.length;
+}
+
+function takeNextQueued(id) {
+  const q = queueFor(id);
+  const item = q.shift();
+  if (item) saveHoldQueues();
+  return item || null;
+}
+
+// 押著的訊息要**看得見**。刻意不塞進卡片流:那條路是 keyed diff 的熱路徑
+// (renderCards 會把任何不在 key 表裡的節點移掉),而且押件根本不是主機的卡片,
+// 混進去等於在逐字稿裡偽造一則還沒發生的訊息。放在輸入框正上方,跟 App 的
+// QueuedStrip 同一個位置、同一套說法。
+function renderQueue() {
+  const box = $("queued");
+  if (!box) return;
+  const id = state.current;
+  const items = id ? queueFor(id) : [];
+  box.classList.toggle("hidden", !items.length);
+  if (!items.length) return;
+  $("queued-label").textContent = queueLabel(items.length);
+  const list = $("queued-list");
+  list.innerHTML = items.map((it, i) =>
+    '<li class="queued-item"><span class="queued-n">' + (i + 1) + "</span>" +
+    '<span class="queued-text" title="' + esc(it.content) + '">' + esc(it.content) + "</span>" +
+    '<button type="button" class="queued-x" data-cid="' + esc(it.cid) +
+    '" title="取消這則" aria-label="取消這則">×</button></li>').join("");
+  list.querySelectorAll(".queued-x").forEach((b) =>
+    b.addEventListener("click", () => {
+      if (cancelQueued(id, b.dataset.cid)) toast("已取消 1 則(沒有送出去)");
+      renderQueue();
+    }));
+}
+
+// 閒下來放行押著的訊息,一次一則。`force` = 使用者按了「立刻送出」,不等閒置
+// (等於明示改走主機佇列)。
+//
+// 為什麼「送達狀態不明」就停:那一則可能其實已經在對面跑了,這時再放行第二則
+// 會把順序弄反,而且使用者正被問「要不要重送」。停下來等人決定。
+async function drainQueue(id, force = false) {
+  if (!id || signingOut || draining.has(id) || !queueDepth(id)) return;
+  if (!canUse("input")) return;
+  draining.add(id);
+  try {
+    const d = draftFor(id);
+    while (queueDepth(id)) {
+      if (d.pending || d.reading) break;
+      if (!force && (id !== state.current || state.busy || state.phase === "queued"
+                     || (state.statusMeta && state.statusMeta.locked))) break;
+      const item = takeNextQueued(id);
+      if (!item) break;
+      renderQueue();
+      const p = { cid: item.cid, phase: "sending", startedAt: Date.now(), content: item.content };
+      d.pending = p; d.notice = "送出中…"; showDraft(id);
+      await postInput(id, d, p);
+      if (d.pending === p) break;   // 還在追蹤(狀態不明)→ 不疊第二則
+    }
+  } finally {
+    draining.delete(id);
+    renderQueue();
+  }
+}
+
+// 「立刻送出」:把押著的全部交給主機排隊。必須先講明代價 —— 進了主機佇列就
+// 取消不掉了(這正是本機佇列存在的理由),所以這裡問一次再動手。
+function flushQueue() {
+  const id = state.current;
+  const n = queueDepth(id);
+  if (!n) return;
+  if (!confirm("立刻把這 " + n + " 則交給主機排隊?\n\n主機會在目前這輪之後依序執行。"
+             + "交出去之後就**不能再取消**（只能中斷執行中的那一輪）。")) return;
+  void drainQueue(id, true);
+}
+
 function confirmEcho(id, cards) {
   const d = draftFor(id);
   if (d.pending && cards.some(c => c.role === "user" && c.body?.client_id === d.pending.cid)) {
@@ -2537,6 +2712,17 @@ async function sendInput(text) {
   if (!navigator.onLine) { d.notice = "目前離線，訊息尚未送出"; showDraft(id); return; }
   const cid = crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(
     new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
+  // 忙碌中 → 押在這一端(看得見、取消得掉),而不是丟進主機佇列。押不住
+  // (到上限/太長)就退回直送,並說清楚為什麼 —— 靜默直送才是原本那個坑。
+  if (shouldHold(id, d.atts.length > 0)) {
+    if (holdMessage(id, { cid, content, at: Date.now() })) {
+      d.text = ""; d.quote = "";
+      d.notice = "已押著,這輪執行完才送出(可取消)";
+      showDraft(id); renderQueue();
+      return;
+    }
+    toast("本機佇列已滿或這則太長,改為直接交給主機排隊(不能取消)", true);
+  }
   // content(含引文)掛在 pending 上 —— 「重新送出」要帶**同一份**組好的內容,
   // 不能在重送時從 d.quote 重組(使用者可能已清掉引文列)。
   const p = { cid, phase: "sending", startedAt: Date.now(), content };
@@ -2817,6 +3003,12 @@ function wire() {
   });
   $("check-delivery").addEventListener("click", checkDelivery);
   $("retry-delivery").addEventListener("click", retryDelivery);
+  $("queued-flush").addEventListener("click", flushQueue);
+  $("queued-clear").addEventListener("click", () => {
+    const n = cancelQueued(state.current);
+    if (n) toast("已取消 " + n + " 則(都沒有送出去)");
+    renderQueue();
+  });
   $("forget-delivery").addEventListener("click", () => {
     const id = state.current, d = draftFor(id);
     if (["unknown", "verifying"].includes(d.pending?.phase) && confirm("指令可能已在執行。結束追蹤並清空這則草稿？不會重送或停止工作。"))

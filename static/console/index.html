@@ -217,6 +217,18 @@
         <button type="button" id="check-delivery" class="btn-ghost">確認送達</button>
         <button type="button" id="forget-delivery" class="btn-ghost">結束追蹤</button>
       </div>
+      <!-- 本機佇列(機主 2027-01-02 回報「排入佇列都不知道啥時才會真的排進去,
+           正在佇列的訊息也看不見」)。押在這一端、還沒送出去的訊息列在這裡,
+           每則都能單獨取消;「立刻送出」是明示地改走主機佇列。 -->
+      <div id="queued" class="queued hidden" role="status" aria-live="polite">
+        <div class="queued-head">
+          <span class="queued-icon" aria-hidden="true">⏳</span>
+          <span id="queued-label" class="queued-label"></span>
+          <button type="button" id="queued-flush" class="btn-ghost">立刻送出</button>
+          <button type="button" id="queued-clear" class="btn-ghost queued-danger">全部取消</button>
+        </div>
+        <ul id="queued-list" class="queued-list"></ul>
+      </div>
       <div id="atts" class="atts hidden"></div>
       <!-- 語音輸入(工單 #30 P3-2)。**預設隱藏**,只有瀏覽器真的有
            SpeechRecognition 才由 app.js 打開 —— 按了沒反應比沒有這顆鈕更糟。 -->
